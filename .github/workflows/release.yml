@@ -11,7 +11,7 @@ on:
         required: false
         default: ""
       notes:
-        description: "可选：自定义更新说明（留空则自动读取 Tag 附注或最新 commit）"
+        description: "可选：自定义更新说明（留空则优先读取 RELEASE_NOTES.md，其次 Tag 附注或最新 commit）"
         required: false
         default: ""
 
@@ -30,8 +30,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-tags: true
 
       - name: Resolve release tag
         id: meta
@@ -82,8 +80,11 @@ jobs:
             [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
             $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
-            # 更新说明优先级：手动输入 notes > 附注标签内容（轻量标签会自动返回 commit） > 最新 commit
+            # 更新说明优先级：手动输入 notes > RELEASE_NOTES.md > 附注标签内容 > 最新 commit
             $notes = if ($null -ne $env:INPUT_NOTES) { $env:INPUT_NOTES.Trim() } else { "" }
+            if ([string]::IsNullOrWhiteSpace($notes) -and (Test-Path -LiteralPath "RELEASE_NOTES.md")) {
+              $notes = (Get-Content -LiteralPath "RELEASE_NOTES.md" -Raw -Encoding utf8).Replace("`r`n", "`n").Trim()
+            }
             if ([string]::IsNullOrWhiteSpace($notes)) {
               $tagExists = git rev-parse -q --verify "refs/tags/$tag" 2>$null
               if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($tagExists)) {
