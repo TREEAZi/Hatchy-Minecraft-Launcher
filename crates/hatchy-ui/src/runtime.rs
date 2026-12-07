@@ -1,0 +1,3388 @@
+//! 后台 Tokio Runtime 与 GPUI 异步事件通道桥接层（Phase 5 全功能版）。
+//!
+//! 新增能力：
+//! - 微软登录后头像改为后台非阻塞下载（`MsAvatarUpdated`）
+//! - 游戏目录实时扫描 `versions/`（`ScanGameDir`）
+//! - 加载器版本查询与三步安装（支持暂停 / 继续 / 取消控制）
+//! - Modrinth 模组/整合包搜索、自动前置安装与 `.mrpack` 导入
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use async_channel::{Receiver, Sender};
+use hatchy_core::auth::{
+    Account, AccountType, CapeTextureData, DeviceCodeInfo, MinecraftProfile, SkinTextureData,
+    StoredYggdrasilSecret, YggdrasilAuthSession, YggdrasilProfile, authenticate_yggdrasil,
+    build_authlib_jvm_args, builtin_client_id, complete_minecraft_auth,
+    download_mojang_texture_bytes, ensure_authlib_injector_jar, fetch_minecraft_profile,
+    fetch_player_avatar_png, hide_active_minecraft_cape, is_valid_png_file, poll_microsoft_token,
+    refresh_microsoft_token, render_cape_card_preview_png, request_device_code,
+    resolve_yggdrasil_api_root, save_avatar_from_skin_bytes, set_active_minecraft_cape,
+    upload_minecraft_skin, validate_or_refresh_yggdrasil,
+};
+use hatchy_core::download::{
+    DownloadControl, DownloadEvent, DownloadScheduler, DownloadTask, MirrorSource,
+    build_http_client, install_version, test_http_proxy,
+};
+use hatchy_core::instance::{
+    ModFileEntry, ScannedVersion, VersionSettings, apply_shared_resource_links_to_version,
+    scan_game_dir_versions,
+};
+use hatchy_core::java::{
+    JavaInstallation, discover_java_installations, download_temurin_jre, probe_java_executable,
+};
+use hatchy_core::launch::{
+    GameEvent, GameHandle, GameLogStream, LaunchOptions, prepare_launch, spawn_game,
+};
+use hatchy_core::loader::{
+    LoaderKind, LoaderVersionOption, install_instance_with_loader, list_loader_versions,
+};
+use hatchy_core::meta::{VersionManifest, fetch_version_manifest};
+use hatchy_core::platform::{
+    CurseForgeFile, CurseForgeModHit, LocalModUpdateInfo, MCMOD_CACHE_MAX_AGE_SECS, McmodDatabase,
+    ModrinthProjectType, ModrinthSearchHit, ModrinthVersion, apply_local_mod_update,
+    check_local_mods_updates, download_curseforge_file_with_dependencies, fetch_cached_remote_icon,
+    fetch_curseforge_mods_by_ids, fetch_project_meta_map, fetch_project_slug_title_map,
+    import_mrpack, install_mod_version_with_dependencies, install_mod_with_dependencies,
+    is_mcmod_cache_stale, list_curseforge_mod_files_page, list_project_versions,
+    list_project_versions_filtered, load_cached_mcmod_database, refresh_mcmod_database,
+    search_curseforge_mods_page, search_modrinth_page,
+};
+use hatchy_storage::{
+    DownloadMirror, delete_refresh_token, delete_yggdrasil_token, load_refresh_token,
+    load_yggdrasil_token, save_refresh_token, save_yggdrasil_token, unix_now_secs,
+};
+use tokio::sync::mpsc;
+use tracing::{error, info, warn};
+
+use crate::state::{DetailDependencyMeta, ModDownloadSource};
+
+/// UI 发往后台 Tokio 核心引擎的异步指令。
+#[derive(Debug, Clone)]
+pub enum CoreCommand {
+    /// 扫描本机全部可用 Java 运行时
+    ScanJava,
+    /// 探测用户手动浏览选择的单个 Java 可执行文件（写入全局设置）
+    ProbeJavaPath(PathBuf),
+    /// 探测用户为当前独立管理版本手动浏览选择的 Java 可执行文件（仅写入该版本独立设置）
+    ProbeVersionJavaPath(PathBuf),
+    /// 校验并自动补全指定版本缺失或损坏的核心文件、Libraries、Assets 与 Natives
+    VerifyVersionIntegrity {
+        game_dir: PathBuf,
+        version_name: String,
+        mirror: DownloadMirror,
+        concurrency: usize,
+    },
+    /// 实时扫描指定游戏目录的 `versions/` 文件夹
+    ScanGameDir { game_dir: PathBuf },
+    /// 拉取可下载的 Minecraft 官方/镜像版本总清单
+    FetchVersionManifest { mirror: DownloadMirror },
+    /// 拉取目标 MC 版本对应的模组加载器版本列表
+    FetchLoaderVersions {
+        mc_version: String,
+        loader_kind: LoaderKind,
+    },
+    /// 三步向导最终执行：安装原版或带加载器的自定义命名实例（支持暂停/继续/取消）
+    InstallWithLoader {
+        game_dir: PathBuf,
+        mc_version: String,
+        loader_kind: LoaderKind,
+        loader_version: Option<String>,
+        instance_name: String,
+        mirror: DownloadMirror,
+        concurrency: usize,
+    },
+    /// 暂停当前下载安装任务
+    PauseDownload,
+    /// 继续当前下载安装任务
+    ResumeDownload,
+    /// 取消当前下载安装任务
+    CancelDownload,
+    /// Modrinth 分页搜索模组或资源
+    SearchModrinth {
+        query: String,
+        project_type: ModrinthProjectType,
+        mc_version: Option<String>,
+        loader: Option<LoaderKind>,
+        offset: usize,
+        append: bool,
+    },
+    /// 动态分批流式拉取 Modrinth 项目的全部发布版本（首屏先拉最新/预选版本秒开，后台逐批补齐剩余历史版本）
+    FetchModrinthProjectVersions {
+        project_id: String,
+        request_id: u64,
+        /// 已按「外部预选优先 + 最新倒序」排列的已知游戏版本列表
+        known_mc_versions: Vec<String>,
+    },
+    /// 离开 Modrinth 项目详情页时中止仍在进行的后台分批拉取
+    CancelModrinthVersionsFetch,
+    /// 精确下载用户在模组详情页选定的某个 Release 版本（按勾选前置集合递归下载匹配前置）
+    InstallModrinthModVersion {
+        version: ModrinthVersion,
+        title: String,
+        preferred_mc_version: Option<String>,
+        preferred_loader: Option<LoaderKind>,
+        /// 用户勾选需要随主模组一并递归下载的前置项目 ID 集合（空集合表示仅下载主模组）
+        selected_dep_project_ids: HashSet<String>,
+        mods_dir: PathBuf,
+        /// 可选主模组中文译名（开启 `[中文名]原文件名` 且命中词库时传入）
+        root_zh_name: Option<String>,
+        /// 用户在另存为对话框中最终确认的主文件名（优先于默认命名规则）
+        root_custom_filename: Option<String>,
+        /// 若启用前置模组中文重命名则传入 MC 百科词库快照
+        mcmod_db_for_deps: Option<Arc<McmodDatabase>>,
+    },
+    /// 自动从 Adoptium 下载并解压缺失的 Eclipse Temurin JRE
+    DownloadAutoJava {
+        major_version: u32,
+        runtimes_dir: PathBuf,
+    },
+    /// 下载 Modrinth 模组至用户选择的保存目录（可选是否递归下载 required 前置依赖）
+    InstallModrinthMod {
+        project_id: String,
+        title: String,
+        mc_version: Option<String>,
+        loader: Option<LoaderKind>,
+        include_dependencies: bool,
+        mods_dir: PathBuf,
+    },
+    /// 从 Modrinth 下载整合包 `.mrpack` 并一键导入为独立实例（自动选最新）
+    InstallModrinthModpack {
+        project_id: String,
+        title: String,
+        game_dir: PathBuf,
+        mirror: DownloadMirror,
+        concurrency: usize,
+    },
+    /// 从 Modrinth 整合包详情页导入用户选定的精确 Release 版本 `.mrpack`
+    InstallModrinthModpackVersion {
+        version: ModrinthVersion,
+        title: String,
+        game_dir: PathBuf,
+        mirror: DownloadMirror,
+        concurrency: usize,
+    },
+    /// 批量计算本地 Mod SHA1 并通过 Modrinth 反查项目信息与兼容更新
+    CheckLocalModUpdates {
+        version_dir: PathBuf,
+        mods: Vec<ModFileEntry>,
+        mc_version: String,
+        loader_kind: LoaderKind,
+    },
+    /// 执行单条或批量本地 Mod 更新替换（保留 `.disabled` 启停状态）
+    UpdateLocalMods {
+        game_dir: PathBuf,
+        version_dir: PathBuf,
+        items: Vec<(PathBuf, ModrinthVersion)>,
+        /// 是否启用 `[中文名]原文件名` 重命名
+        rename_with_zh: bool,
+        /// MC 百科词库快照（用于查询目标更新模组的中文译名）
+        mcmod_db: Option<Arc<McmodDatabase>>,
+    },
+    /// 从本地 `.mrpack` 文件导入为独立实例
+    ImportLocalMrpack {
+        mrpack_path: PathBuf,
+        game_dir: PathBuf,
+        mirror: DownloadMirror,
+        concurrency: usize,
+    },
+    /// 发起微软 OAuth 2.0 Device Code 正版登录流程
+    StartMicrosoftDeviceLogin { avatars_dir: PathBuf },
+    /// 自动从系统钥匙串读取 Refresh Token 执行静默续期
+    SilentRefreshMicrosoft {
+        account_uuid: String,
+        avatars_dir: PathBuf,
+    },
+    /// 直接从 Mojang 官方皮肤文件拉取并在本地绘制单/双层正版头像 PNG
+    FetchMicrosoftAvatar {
+        uuid: String,
+        skin_url: Option<String>,
+        avatars_dir: PathBuf,
+    },
+    /// 清除已删除账号的系统钥匙串 Refresh Token
+    DeleteMicrosoftCredential { account_uuid: String },
+    /// 测试全局 HTTP/HTTPS 网络代理连通性
+    TestHttpProxy { proxy_url: Option<String> },
+    /// Authlib-Injector 外置皮肤站登录
+    AuthenticateYggdrasil {
+        server_url: String,
+        username: String,
+        password: String,
+    },
+    /// 多角色外置账号选择具体角色并保存凭据到系统钥匙串
+    SelectYggdrasilProfile {
+        session: YggdrasilAuthSession,
+        profile: YggdrasilProfile,
+    },
+    /// 启动器启动或启动游戏前静默校验/刷新外置皮肤站令牌
+    SilentRefreshYggdrasil {
+        account_id: String,
+        username: String,
+        uuid: String,
+        api_root: String,
+        server_name: String,
+    },
+    /// 删除外置皮肤站账号的系统钥匙串凭据
+    DeleteYggdrasilCredential { account_id: String },
+    /// CurseForge 分页模组检索
+    SearchCurseForge {
+        api_key: String,
+        query: String,
+        mc_version: Option<String>,
+        loader: Option<LoaderKind>,
+        offset: usize,
+        append: bool,
+    },
+    /// 打开 CurseForge 模组详情页时逐页动态流式拉取该模组的全部发布文件（所有游戏版本与加载器）
+    FetchCurseForgeFiles {
+        api_key: String,
+        mod_id: u64,
+        request_id: u64,
+        preferred_mc_version: Option<String>,
+        preferred_loader: Option<LoaderKind>,
+    },
+    /// 离开 CurseForge 模组详情页时中止仍在进行的后台分页拉取
+    CancelCurseForgeFilesFetch,
+    /// 后台并发下载并缓存远程模组/资源图标
+    FetchRemoteIcons {
+        urls: Vec<String>,
+        cache_dir: PathBuf,
+    },
+    /// 下载指定的 CurseForge 模组文件（按勾选前置集合递归下载匹配前置）
+    DownloadCurseForgeFile {
+        api_key: String,
+        file: CurseForgeFile,
+        title: String,
+        preferred_mc_version: Option<String>,
+        preferred_loader: Option<LoaderKind>,
+        /// 用户勾选需要随主模组一并递归下载的前置模组 ID 集合（空集合表示仅下载主模组）
+        selected_dep_mod_ids: HashSet<u64>,
+        dest_dir: PathBuf,
+        /// 可选中文译名（开启 `[中文名]原文件名` 且命中词库时传入）
+        zh_name: Option<String>,
+        /// 用户在另存为对话框中最终确认的保存文件名（优先于默认命名规则）
+        custom_filename: Option<String>,
+        /// 若启用前置模组中文重命名则传入 MC 百科词库快照
+        mcmod_db_for_deps: Option<Arc<McmodDatabase>>,
+    },
+    /// 批量拉取模组详情页前置模组的名称、slug 与图标（Modrinth / CurseForge 统一指令）
+    FetchModDependenciesMeta {
+        source: ModDownloadSource,
+        request_id: u64,
+        /// CurseForge 查询需要 API Key；Modrinth 留空
+        api_key: Option<String>,
+        dep_ids: Vec<String>,
+    },
+    /// 初始化加载并按需联网刷新 MC 百科开源映射词库
+    SyncMcmodDatabase {
+        cache_dir: PathBuf,
+        force_refresh: bool,
+    },
+    /// 同步全局共享资源目录策略给后台引擎（用于新版本安装、整合包导入与启动兜底自动建立 Junction）
+    UpdateSharedResourcePolicy {
+        enabled: bool,
+        shared_dirs: BTreeMap<String, PathBuf>,
+    },
+    /// 校验资源并启动游戏
+    LaunchGame {
+        mc_dir: PathBuf,
+        game_dir: PathBuf,
+        version_name: String,
+        account: Account,
+        authlib_server_url: Option<String>,
+        authlib_cache_dir: Option<PathBuf>,
+        java_path: Option<PathBuf>,
+        memory_mb: u32,
+        mirror: DownloadMirror,
+        concurrency: usize,
+    },
+    /// 优雅停止当前运行中的游戏进程（发送窗口关闭信号，超时自动兜底强杀）
+    StopGame,
+    /// 立即强制终止当前运行中的游戏进程
+    ForceStopGame,
+    /// 拉取微软正版玩家完整皮肤与披风档案，并下载缓存 3D 预览所需纹理（同时基于官方皮肤本地刷新头像）
+    FetchWardrobeProfile {
+        uuid: String,
+        access_token: String,
+        avatars_dir: PathBuf,
+        cache_dir: PathBuf,
+    },
+    /// 上传/同步皮肤 PNG 与手臂模型至微软正版账号（同时刷新头像缓存与 3D 纹理）
+    UploadMinecraftSkin {
+        uuid: String,
+        access_token: String,
+        variant: String,
+        png_bytes: Vec<u8>,
+        filename: String,
+        avatars_dir: PathBuf,
+        cache_dir: PathBuf,
+    },
+    /// 装备或隐藏微软正版披风（`cape_id = Some(id)` 装备，`None` 隐藏）
+    SetMinecraftCape {
+        uuid: String,
+        access_token: String,
+        cape_id: Option<String>,
+        cache_dir: PathBuf,
+    },
+}
+
+/// 后台下载进度快照（供标题栏胶囊与下载安装详情页共享展示）。
+#[derive(Debug, Clone)]
+pub struct DownloadTaskSnapshot {
+    pub instance_name: String,
+    pub stage: String,
+    pub percent: u8,
+    pub speed_bps: u64,
+    pub done_files: usize,
+    pub total_files: usize,
+    pub paused: bool,
+}
+
+impl DownloadTaskSnapshot {
+    pub fn pill_text(&self) -> String {
+        if self.paused {
+            format!("已暂停 {} · {}%", self.instance_name, self.percent)
+        } else if self.speed_bps > 0 {
+            format!(
+                "下载 {} · {}% · {}",
+                self.instance_name,
+                self.percent,
+                format_speed(self.speed_bps)
+            )
+        } else {
+            format!("安装 {} · {}%", self.instance_name, self.percent)
+        }
+    }
+}
+
+/// 后台核心引擎推回 GPUI 主线程的结构化事件。
+#[derive(Debug, Clone)]
+pub enum CoreEvent {
+    JavaDiscovered(Vec<JavaInstallation>),
+    JavaProbed(Result<JavaInstallation, String>),
+    VersionJavaProbed(Result<JavaInstallation, String>),
+    VersionIntegrityChecked {
+        version_name: String,
+        result: Result<(usize, usize, usize), String>,
+    },
+    GameDirScanned {
+        game_dir: PathBuf,
+        versions: Vec<ScannedVersion>,
+    },
+    ManifestLoaded(VersionManifest),
+    ManifestFailed(String),
+    LoaderVersionsLoaded {
+        mc_version: String,
+        loader_kind: LoaderKind,
+        versions: Vec<LoaderVersionOption>,
+    },
+    LoaderVersionsFailed {
+        mc_version: String,
+        loader_kind: LoaderKind,
+        error: String,
+    },
+    DownloadUpdated(Option<DownloadTaskSnapshot>),
+    InstallCompleted {
+        game_dir: PathBuf,
+        instance_name: String,
+        downloaded_files: usize,
+        skipped_files: usize,
+    },
+    InstallCancelled {
+        instance_name: String,
+    },
+    InstallFailed {
+        instance_name: String,
+        error: String,
+    },
+    ModrinthSearchLoaded {
+        project_type: ModrinthProjectType,
+        hits: Vec<ModrinthSearchHit>,
+        total_hits: usize,
+        append: bool,
+    },
+    ModrinthSearchFailed {
+        project_type: ModrinthProjectType,
+        error: String,
+        append: bool,
+    },
+    ModrinthProjectVersionsLoaded {
+        project_id: String,
+        request_id: u64,
+        versions: Vec<ModrinthVersion>,
+        append: bool,
+        loaded_batches: usize,
+        total_batches: usize,
+        finished: bool,
+    },
+    ModrinthProjectVersionsFailed {
+        project_id: String,
+        request_id: u64,
+        error: String,
+        append: bool,
+    },
+    JavaDownloadProgress {
+        major: u32,
+        stage: String,
+        percent: u8,
+    },
+    JavaDownloadCompleted(Result<JavaInstallation, String>),
+    ModrinthModInstalled {
+        title: String,
+        files: Vec<String>,
+    },
+    ModrinthModFailed {
+        title: String,
+        error: String,
+    },
+    LocalModUpdatesChecked {
+        version_dir: PathBuf,
+        result: Result<HashMap<PathBuf, LocalModUpdateInfo>, String>,
+    },
+    LocalModsUpdated {
+        game_dir: PathBuf,
+        version_dir: PathBuf,
+        updated_count: usize,
+        failed: Vec<String>,
+    },
+    MsDeviceCodeReady(DeviceCodeInfo),
+    MsAuthSucceeded {
+        account: Account,
+        expires_at: i64,
+        skin_url: Option<String>,
+        silent: bool,
+    },
+    MsAvatarUpdated {
+        uuid: String,
+        avatar_path: PathBuf,
+    },
+    MsAvatarFailed {
+        uuid: String,
+        error: String,
+    },
+    MsAuthFailed {
+        silent: bool,
+        error: String,
+    },
+    ProxyTested(Result<u128, String>),
+    YggdrasilChooseProfile(YggdrasilAuthSession),
+    YggdrasilAuthSucceeded {
+        account: Account,
+        account_id: String,
+        api_root: String,
+        server_name: String,
+        silent: bool,
+    },
+    YggdrasilAuthFailed {
+        silent: bool,
+        error: String,
+    },
+    CurseForgeSearchLoaded {
+        hits: Vec<CurseForgeModHit>,
+        total_count: usize,
+        append: bool,
+    },
+    CurseForgeSearchFailed {
+        error: String,
+        append: bool,
+    },
+    CurseForgeFilesLoaded {
+        mod_id: u64,
+        request_id: u64,
+        files: Vec<CurseForgeFile>,
+        total_count: usize,
+        /// `false` 为首页到达，`true` 为后续分页增量合并
+        append: bool,
+        /// 是否已拉取完该模组的全部发布文件
+        finished: bool,
+    },
+    CurseForgeFilesFailed {
+        mod_id: u64,
+        request_id: u64,
+        error: String,
+        append: bool,
+    },
+    /// 远程模组/资源图标缓存完成通知
+    RemoteIconCached {
+        url: String,
+        path: PathBuf,
+    },
+    /// 模组详情页前置模组元信息批量查询完成
+    ModDependenciesMetaLoaded {
+        source: ModDownloadSource,
+        request_id: u64,
+        items: Vec<DetailDependencyMeta>,
+    },
+    /// MC 百科开源映射词库加载或联网刷新完成
+    McmodDatabaseLoaded {
+        db: Arc<McmodDatabase>,
+        from_network: bool,
+        manual: bool,
+    },
+    /// MC 百科开源映射词库同步失败
+    McmodDatabaseFailed {
+        error: String,
+        manual: bool,
+    },
+    LaunchStageChanged {
+        stage: String,
+        progress: f32,
+    },
+    GameStarted {
+        pid: u32,
+        mc_dir: PathBuf,
+        version_name: String,
+        account_uuid: String,
+        account_name: String,
+        started_at: i64,
+    },
+    /// 游戏运行中每 60 秒触发一次的游玩时长心跳（用于 SQLite 防丢增量落盘）
+    GamePlaytimeTick {
+        elapsed_secs: u64,
+    },
+    GameLogLine {
+        is_stderr: bool,
+        line: String,
+    },
+    GameExited {
+        exit_code: Option<i32>,
+        elapsed_secs: u64,
+        /// 是否由用户通过启动器主动停止，为 `true` 时不判定为游戏崩溃
+        user_stopped: bool,
+    },
+    LaunchFailed(String),
+    /// 正版皮肤与披风档案及 3D 预览纹理拉取/修改完成
+    WardrobeProfileLoaded {
+        uuid: String,
+        profile: MinecraftProfile,
+        skin_texture: Option<Arc<SkinTextureData>>,
+        /// 当前云端激活皮肤的原始 PNG 字节（便于仅切换手臂模型后一键同步到云端）
+        skin_png_bytes: Option<Vec<u8>>,
+        cape_texture: Option<Arc<CapeTextureData>>,
+        /// `cape_id -> 本地缓存的披风正面卡片预览 PNG 路径`
+        cape_previews: HashMap<String, PathBuf>,
+        /// 操作成功时的可选提示文案（静默刷新为 `None`）
+        notice: Option<String>,
+    },
+    /// 皮肤或披风拉取/修改失败
+    WardrobeActionFailed {
+        uuid: String,
+        error: String,
+    },
+}
+
+/// GPUI 与后台 Tokio 核心之间的跨线程桥接句柄。
+#[derive(Clone)]
+pub struct CoreBridge {
+    cmd_tx: Sender<CoreCommand>,
+}
+
+impl CoreBridge {
+    pub fn start() -> (Self, Receiver<CoreEvent>) {
+        let (cmd_tx, cmd_rx) = async_channel::unbounded::<CoreCommand>();
+        let (event_tx, event_rx) = async_channel::unbounded::<CoreEvent>();
+
+        std::thread::Builder::new()
+            .name("hatchy-core-runtime".to_string())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        error!(error = %err, "初始化后台 Tokio 运行时失败");
+                        return;
+                    }
+                };
+
+                runtime.block_on(run_command_loop(cmd_rx, event_tx));
+            })
+            .expect("创建 hatchy-core-runtime 后台线程失败");
+
+        (Self { cmd_tx }, event_rx)
+    }
+
+    pub fn send(&self, cmd: CoreCommand) {
+        if let Err(err) = self.cmd_tx.send_blocking(cmd) {
+            warn!(error = %err, "向核心引擎发送指令失败");
+        }
+    }
+}
+
+/// 后台引擎持有的全局共享资源自动联接策略快照。
+#[derive(Debug, Clone, Default)]
+struct SharedResourcePolicy {
+    enabled: bool,
+    dirs: BTreeMap<String, PathBuf>,
+}
+
+/// 若全局已开启「新版本自动建立资源链接」，则对目标版本隔离目录执行无损自动 Junction 联接。
+fn maybe_auto_link_version(
+    policy_slot: &Arc<RwLock<SharedResourcePolicy>>,
+    version_dir: &std::path::Path,
+) {
+    let policy = match policy_slot.read() {
+        Ok(g) => g.clone(),
+        Err(_) => return,
+    };
+    if !policy.enabled || policy.dirs.is_empty() {
+        return;
+    }
+    let summary = apply_shared_resource_links_to_version(version_dir, &policy.dirs);
+    if summary.linked > 0 {
+        info!(
+            version_dir = %version_dir.display(),
+            linked = summary.linked,
+            skipped = summary.skipped,
+            "已为新版本自动建立共享资源 Junction 联接"
+        );
+    }
+}
+
+async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEvent>) {
+    // 后台周期性清理过期启动器日志（每 6 小时检查一次，删除超过 7 天的历史日志）
+    tokio::spawn(crate::logging::run_periodic_log_cleanup(
+        crate::logging::default_launcher_logs_dir(),
+    ));
+
+    let active_game: Arc<Mutex<Option<GameHandle>>> = Arc::new(Mutex::new(None));
+    let active_download_ctrl: Arc<Mutex<Option<DownloadControl>>> = Arc::new(Mutex::new(None));
+    let active_mr_detail_req = Arc::new(AtomicU64::new(0));
+    let active_cf_detail_req = Arc::new(AtomicU64::new(0));
+    let shared_policy: Arc<RwLock<SharedResourcePolicy>> =
+        Arc::new(RwLock::new(SharedResourcePolicy::default()));
+
+    while let Ok(cmd) = cmd_rx.recv().await {
+        match cmd {
+            CoreCommand::ScanJava => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let list = discover_java_installations(None).await;
+                    info!(count = list.len(), "后台 Java 扫描完成");
+                    let _ = tx.send(CoreEvent::JavaDiscovered(list)).await;
+                });
+            }
+            CoreCommand::ProbeJavaPath(path) => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let res = probe_java_executable(&path)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(CoreEvent::JavaProbed(res)).await;
+                });
+            }
+            CoreCommand::ProbeVersionJavaPath(path) => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let res = probe_java_executable(&path)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(CoreEvent::VersionJavaProbed(res)).await;
+                });
+            }
+            CoreCommand::VerifyVersionIntegrity {
+                game_dir,
+                version_name,
+                mirror,
+                concurrency,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let res = async {
+                        let client = build_http_client()?;
+                        let source = to_mirror_source(mirror);
+                        let (dl_tx, dl_rx) = mpsc::unbounded_channel::<DownloadEvent>();
+                        let dummy_ctrl = DownloadControl::new();
+                        let bridge = spawn_download_progress_bridge(
+                            version_name.clone(),
+                            format!("校验补全 {version_name} 文件..."),
+                            dl_rx,
+                            dummy_ctrl,
+                            tx.clone(),
+                            false,
+                        );
+                        let report = install_version(
+                            &client,
+                            &source,
+                            &game_dir,
+                            &version_name,
+                            concurrency,
+                            Some(dl_tx),
+                        )
+                        .await?;
+                        let _ = bridge.await;
+                        Ok::<_, anyhow::Error>((
+                            report.download_summary.downloaded_files,
+                            report.download_summary.skipped_files,
+                            report.extracted_natives,
+                        ))
+                    }
+                    .await
+                    .map_err(|e| e.to_string());
+
+                    let _ = tx.send(CoreEvent::DownloadUpdated(None)).await;
+                    let _ = tx
+                        .send(CoreEvent::VersionIntegrityChecked {
+                            version_name,
+                            result: res,
+                        })
+                        .await;
+                });
+            }
+            CoreCommand::ScanGameDir { game_dir } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let dir_clone = game_dir.clone();
+                    let versions =
+                        tokio::task::spawn_blocking(move || scan_game_dir_versions(&dir_clone))
+                            .await
+                            .unwrap_or_default();
+                    info!(
+                        dir = %game_dir.display(),
+                        count = versions.len(),
+                        "实时扫描游戏目录 versions/ 完成"
+                    );
+                    let _ = tx
+                        .send(CoreEvent::GameDirScanned { game_dir, versions })
+                        .await;
+                });
+            }
+            CoreCommand::FetchVersionManifest { mirror } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let source = to_mirror_source(mirror);
+                    match build_http_client() {
+                        Ok(client) => match fetch_version_manifest(&client, &source).await {
+                            Ok(manifest) => {
+                                let _ = tx.send(CoreEvent::ManifestLoaded(manifest)).await;
+                            }
+                            Err(err) => {
+                                let _ = tx.send(CoreEvent::ManifestFailed(err.to_string())).await;
+                            }
+                        },
+                        Err(err) => {
+                            let _ = tx.send(CoreEvent::ManifestFailed(err.to_string())).await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::FetchLoaderVersions {
+                mc_version,
+                loader_kind,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    match build_http_client() {
+                        Ok(client) => {
+                            match list_loader_versions(&client, &mc_version, loader_kind).await {
+                                Ok(versions) => {
+                                    let _ = tx
+                                        .send(CoreEvent::LoaderVersionsLoaded {
+                                            mc_version,
+                                            loader_kind,
+                                            versions,
+                                        })
+                                        .await;
+                                }
+                                Err(err) => {
+                                    let _ = tx
+                                        .send(CoreEvent::LoaderVersionsFailed {
+                                            mc_version,
+                                            loader_kind,
+                                            error: err.to_string(),
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(CoreEvent::LoaderVersionsFailed {
+                                    mc_version,
+                                    loader_kind,
+                                    error: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::InstallWithLoader {
+                game_dir,
+                mc_version,
+                loader_kind,
+                loader_version,
+                instance_name,
+                mirror,
+                concurrency,
+            } => {
+                let ctrl = DownloadControl::new();
+                if let Ok(mut guard) = active_download_ctrl.lock() {
+                    *guard = Some(ctrl.clone());
+                }
+                let tx = event_tx.clone();
+                let ctrl_slot = active_download_ctrl.clone();
+                let policy_slot = shared_policy.clone();
+                tokio::spawn(async move {
+                    let res = execute_loader_install(
+                        game_dir.clone(),
+                        mc_version,
+                        loader_kind,
+                        loader_version,
+                        instance_name.clone(),
+                        mirror,
+                        concurrency,
+                        ctrl,
+                        tx.clone(),
+                    )
+                    .await;
+
+                    if let Ok(mut guard) = ctrl_slot.lock() {
+                        *guard = None;
+                    }
+                    let _ = tx.send(CoreEvent::DownloadUpdated(None)).await;
+
+                    match res {
+                        Ok((downloaded, skipped)) => {
+                            // 钩子 1：新安装核心/加载器完成后，立即按全局规则自动建立空/缺失资源的 Junction 链接
+                            let ver_dir = game_dir.join("versions").join(&instance_name);
+                            maybe_auto_link_version(&policy_slot, &ver_dir);
+                            // 先重扫目录确保版本及最新链接统计进入全局映射，再发完成事件激活新版本
+                            let versions = scan_game_dir_versions(&game_dir);
+                            let _ = tx
+                                .send(CoreEvent::GameDirScanned {
+                                    game_dir: game_dir.clone(),
+                                    versions,
+                                })
+                                .await;
+                            let _ = tx
+                                .send(CoreEvent::InstallCompleted {
+                                    game_dir,
+                                    instance_name,
+                                    downloaded_files: downloaded,
+                                    skipped_files: skipped,
+                                })
+                                .await;
+                        }
+                        Err(err)
+                            if err
+                                .downcast_ref::<hatchy_core::CoreError>()
+                                .is_some_and(|e| {
+                                    matches!(e, hatchy_core::CoreError::Cancelled)
+                                }) =>
+                        {
+                            let versions = scan_game_dir_versions(&game_dir);
+                            let _ = tx
+                                .send(CoreEvent::GameDirScanned { game_dir, versions })
+                                .await;
+                            let _ = tx.send(CoreEvent::InstallCancelled { instance_name }).await;
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(CoreEvent::InstallFailed {
+                                    instance_name,
+                                    error: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::PauseDownload => {
+                if let Ok(guard) = active_download_ctrl.lock()
+                    && let Some(ctrl) = guard.as_ref()
+                {
+                    ctrl.pause();
+                }
+            }
+            CoreCommand::ResumeDownload => {
+                if let Ok(guard) = active_download_ctrl.lock()
+                    && let Some(ctrl) = guard.as_ref()
+                {
+                    ctrl.resume();
+                }
+            }
+            CoreCommand::CancelDownload => {
+                if let Ok(guard) = active_download_ctrl.lock()
+                    && let Some(ctrl) = guard.as_ref()
+                {
+                    ctrl.cancel();
+                }
+            }
+            CoreCommand::SearchModrinth {
+                query,
+                project_type,
+                mc_version,
+                loader,
+                offset,
+                append,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    match build_http_client() {
+                        Ok(client) => match search_modrinth_page(
+                            &client,
+                            &query,
+                            project_type,
+                            mc_version.as_deref(),
+                            loader,
+                            offset,
+                            24,
+                        )
+                        .await
+                        {
+                            Ok((hits, total_hits)) => {
+                                let _ = tx
+                                    .send(CoreEvent::ModrinthSearchLoaded {
+                                        project_type,
+                                        hits,
+                                        total_hits,
+                                        append,
+                                    })
+                                    .await;
+                            }
+                            Err(err) => {
+                                let _ = tx
+                                    .send(CoreEvent::ModrinthSearchFailed {
+                                        project_type,
+                                        error: err.to_string(),
+                                        append,
+                                    })
+                                    .await;
+                            }
+                        },
+                        Err(err) => {
+                            let _ = tx
+                                .send(CoreEvent::ModrinthSearchFailed {
+                                    project_type,
+                                    error: err.to_string(),
+                                    append,
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::CancelModrinthVersionsFetch => {
+                active_mr_detail_req.store(0, Ordering::SeqCst);
+            }
+            CoreCommand::FetchModrinthProjectVersions {
+                project_id,
+                request_id,
+                known_mc_versions,
+            } => {
+                active_mr_detail_req.store(request_id, Ordering::SeqCst);
+                let tx = event_tx.clone();
+                let req_guard = Arc::clone(&active_mr_detail_req);
+                tokio::spawn(async move {
+                    let client = match build_http_client() {
+                        Ok(c) => c,
+                        Err(err) => {
+                            let _ = tx
+                                .send(CoreEvent::ModrinthProjectVersionsFailed {
+                                    project_id,
+                                    request_id,
+                                    error: err.to_string(),
+                                    append: false,
+                                })
+                                .await;
+                            return;
+                        }
+                    };
+
+                    // 无法拆分游戏版本时回退单次全量拉取
+                    if known_mc_versions.len() <= 2 {
+                        match list_project_versions(&client, &project_id, None, None).await {
+                            Ok(versions) => {
+                                if req_guard.load(Ordering::SeqCst) == request_id {
+                                    let _ = tx
+                                        .send(CoreEvent::ModrinthProjectVersionsLoaded {
+                                            project_id,
+                                            request_id,
+                                            versions,
+                                            append: false,
+                                            loaded_batches: 1,
+                                            total_batches: 1,
+                                            finished: true,
+                                        })
+                                        .await;
+                                }
+                            }
+                            Err(err) => {
+                                let _ = tx
+                                    .send(CoreEvent::ModrinthProjectVersionsFailed {
+                                        project_id,
+                                        request_id,
+                                        error: err.to_string(),
+                                        append: false,
+                                    })
+                                    .await;
+                            }
+                        }
+                        return;
+                    }
+
+                    // 切分动态批次：第 1 批仅拉前 2 个游戏版本（预选版本/最新正式版）秒开首屏，其余每 4 个版本 1 批流式补齐
+                    let first_batch = known_mc_versions[..2].to_vec();
+                    let rest_batches: Vec<Vec<String>> = known_mc_versions[2..]
+                        .chunks(4)
+                        .map(|c| c.to_vec())
+                        .collect();
+                    let total_batches = 1 + rest_batches.len();
+
+                    match list_project_versions_filtered(&client, &project_id, &first_batch, None)
+                        .await
+                    {
+                        Ok(first_vers) => {
+                            if req_guard.load(Ordering::SeqCst) != request_id {
+                                return;
+                            }
+                            let _ = tx
+                                .send(CoreEvent::ModrinthProjectVersionsLoaded {
+                                    project_id: project_id.clone(),
+                                    request_id,
+                                    versions: first_vers,
+                                    append: false,
+                                    loaded_batches: 1,
+                                    total_batches,
+                                    finished: rest_batches.is_empty(),
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(CoreEvent::ModrinthProjectVersionsFailed {
+                                    project_id,
+                                    request_id,
+                                    error: err.to_string(),
+                                    append: false,
+                                })
+                                .await;
+                            return;
+                        }
+                    }
+
+                    if rest_batches.is_empty() {
+                        return;
+                    }
+
+                    let sem = Arc::new(tokio::sync::Semaphore::new(3));
+                    let mut set = tokio::task::JoinSet::new();
+                    for (batch_idx, batch) in rest_batches.into_iter().enumerate() {
+                        let client = client.clone();
+                        let pid = project_id.clone();
+                        let sem = Arc::clone(&sem);
+                        let guard = Arc::clone(&req_guard);
+                        set.spawn(async move {
+                            let Ok(_permit) = sem.acquire_owned().await else {
+                                return (batch_idx, Vec::new());
+                            };
+                            if guard.load(Ordering::SeqCst) != request_id {
+                                return (batch_idx, Vec::new());
+                            }
+                            let res =
+                                match list_project_versions_filtered(&client, &pid, &batch, None)
+                                    .await
+                                {
+                                    Ok(v) => v,
+                                    Err(_) => {
+                                        tokio::time::sleep(Duration::from_millis(500)).await;
+                                        if guard.load(Ordering::SeqCst) != request_id {
+                                            return (batch_idx, Vec::new());
+                                        }
+                                        list_project_versions_filtered(&client, &pid, &batch, None)
+                                            .await
+                                            .unwrap_or_default()
+                                    }
+                                };
+                            (batch_idx, res)
+                        });
+                    }
+
+                    // 保持 3 并发拉取速度，但按版本批次顺序（新 → 旧）缓冲依次推送至 UI，避免旧版本抢先到达后被新版本插队
+                    let mut completed = 1usize;
+                    let mut next_emit_idx = 0usize;
+                    let mut pending_batches: std::collections::BTreeMap<
+                        usize,
+                        Vec<ModrinthVersion>,
+                    > = std::collections::BTreeMap::new();
+                    while let Some(joined) = set.join_next().await {
+                        if req_guard.load(Ordering::SeqCst) != request_id {
+                            set.abort_all();
+                            return;
+                        }
+                        if let Ok((batch_idx, versions)) = joined {
+                            pending_batches.insert(batch_idx, versions);
+                        }
+                        while let Some(versions) = pending_batches.remove(&next_emit_idx) {
+                            next_emit_idx += 1;
+                            completed += 1;
+                            let finished = completed >= total_batches;
+                            let _ = tx
+                                .send(CoreEvent::ModrinthProjectVersionsLoaded {
+                                    project_id: project_id.clone(),
+                                    request_id,
+                                    versions,
+                                    append: true,
+                                    loaded_batches: completed,
+                                    total_batches,
+                                    finished,
+                                })
+                                .await;
+                        }
+                    }
+                    // 兜底冲刷可能因异常任务遗留的尾批，确保最终必发 finished = true
+                    while let Some((_, versions)) = pending_batches.pop_first() {
+                        completed += 1;
+                        let finished = pending_batches.is_empty();
+                        let _ = tx
+                            .send(CoreEvent::ModrinthProjectVersionsLoaded {
+                                project_id: project_id.clone(),
+                                request_id,
+                                versions,
+                                append: true,
+                                loaded_batches: completed.min(total_batches),
+                                total_batches,
+                                finished,
+                            })
+                            .await;
+                    }
+                    if completed < total_batches {
+                        let _ = tx
+                            .send(CoreEvent::ModrinthProjectVersionsLoaded {
+                                project_id: project_id.clone(),
+                                request_id,
+                                versions: Vec::new(),
+                                append: true,
+                                loaded_batches: total_batches,
+                                total_batches,
+                                finished: true,
+                            })
+                            .await;
+                    }
+                });
+            }
+            CoreCommand::InstallModrinthModVersion {
+                version,
+                title,
+                preferred_mc_version,
+                preferred_loader,
+                selected_dep_project_ids,
+                mods_dir,
+                root_zh_name,
+                root_custom_filename,
+                mcmod_db_for_deps,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let dep_filter =
+                        (!selected_dep_project_ids.is_empty()).then_some(&selected_dep_project_ids);
+                    match build_http_client() {
+                        Ok(client) => match install_mod_version_with_dependencies(
+                            &client,
+                            &version,
+                            preferred_mc_version.as_deref(),
+                            preferred_loader,
+                            dep_filter,
+                            &mods_dir,
+                            None,
+                            root_zh_name.as_deref(),
+                            root_custom_filename.as_deref(),
+                            mcmod_db_for_deps.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(files) => {
+                                let _ = tx
+                                    .send(CoreEvent::ModrinthModInstalled { title, files })
+                                    .await;
+                            }
+                            Err(err) => {
+                                let _ = tx
+                                    .send(CoreEvent::ModrinthModFailed {
+                                        title,
+                                        error: err.to_string(),
+                                    })
+                                    .await;
+                            }
+                        },
+                        Err(err) => {
+                            let _ = tx
+                                .send(CoreEvent::ModrinthModFailed {
+                                    title,
+                                    error: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::DownloadAutoJava {
+                major_version,
+                runtimes_dir,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let res = match build_http_client() {
+                        Ok(client) => {
+                            let tx_prog = tx.clone();
+                            download_temurin_jre(
+                                &client,
+                                major_version,
+                                &runtimes_dir,
+                                move |stage, percent| {
+                                    let _ = tx_prog.try_send(CoreEvent::JavaDownloadProgress {
+                                        major: major_version,
+                                        stage: stage.to_string(),
+                                        percent,
+                                    });
+                                },
+                            )
+                            .await
+                            .map_err(|e| e.to_string())
+                        }
+                        Err(err) => Err(err.to_string()),
+                    };
+                    let _ = tx.send(CoreEvent::JavaDownloadCompleted(res)).await;
+                });
+            }
+            CoreCommand::InstallModrinthMod {
+                project_id,
+                title,
+                mc_version,
+                loader,
+                include_dependencies,
+                mods_dir,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    match build_http_client() {
+                        Ok(client) => match install_mod_with_dependencies(
+                            &client,
+                            &project_id,
+                            mc_version.as_deref(),
+                            loader,
+                            include_dependencies,
+                            &mods_dir,
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(files) => {
+                                let _ = tx
+                                    .send(CoreEvent::ModrinthModInstalled { title, files })
+                                    .await;
+                            }
+                            Err(err) => {
+                                let _ = tx
+                                    .send(CoreEvent::ModrinthModFailed {
+                                        title,
+                                        error: err.to_string(),
+                                    })
+                                    .await;
+                            }
+                        },
+                        Err(err) => {
+                            let _ = tx
+                                .send(CoreEvent::ModrinthModFailed {
+                                    title,
+                                    error: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::InstallModrinthModpack {
+                project_id,
+                title,
+                game_dir,
+                mirror,
+                concurrency,
+            } => {
+                let ctrl = DownloadControl::new();
+                if let Ok(mut guard) = active_download_ctrl.lock() {
+                    *guard = Some(ctrl.clone());
+                }
+                let tx = event_tx.clone();
+                let ctrl_slot = active_download_ctrl.clone();
+                let policy_slot = shared_policy.clone();
+                tokio::spawn(async move {
+                    let res = execute_online_mrpack_install(
+                        &project_id,
+                        &title,
+                        &game_dir,
+                        mirror,
+                        concurrency,
+                        ctrl,
+                        tx.clone(),
+                    )
+                    .await;
+                    if let Ok(mut guard) = ctrl_slot.lock() {
+                        *guard = None;
+                    }
+                    let _ = tx.send(CoreEvent::DownloadUpdated(None)).await;
+                    match res {
+                        Ok(inst_name) => {
+                            // 钩子 2a：在线整合包导入完成后，仅对整合包未自带文件的空/缺失资源目录自动建立 Junction
+                            let ver_dir = game_dir.join("versions").join(&inst_name);
+                            maybe_auto_link_version(&policy_slot, &ver_dir);
+                            let versions = scan_game_dir_versions(&game_dir);
+                            let _ = tx
+                                .send(CoreEvent::GameDirScanned {
+                                    game_dir: game_dir.clone(),
+                                    versions,
+                                })
+                                .await;
+                            let _ = tx
+                                .send(CoreEvent::InstallCompleted {
+                                    game_dir,
+                                    instance_name: inst_name,
+                                    downloaded_files: 0,
+                                    skipped_files: 0,
+                                })
+                                .await;
+                        }
+                        Err(err)
+                            if err
+                                .downcast_ref::<hatchy_core::CoreError>()
+                                .is_some_and(|e| {
+                                    matches!(e, hatchy_core::CoreError::Cancelled)
+                                }) =>
+                        {
+                            let versions = scan_game_dir_versions(&game_dir);
+                            let _ = tx
+                                .send(CoreEvent::GameDirScanned { game_dir, versions })
+                                .await;
+                            let _ = tx
+                                .send(CoreEvent::InstallCancelled {
+                                    instance_name: title,
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(CoreEvent::InstallFailed {
+                                    instance_name: title,
+                                    error: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::InstallModrinthModpackVersion {
+                version,
+                title,
+                game_dir,
+                mirror,
+                concurrency,
+            } => {
+                let ctrl = DownloadControl::new();
+                if let Ok(mut guard) = active_download_ctrl.lock() {
+                    *guard = Some(ctrl.clone());
+                }
+                let tx = event_tx.clone();
+                let ctrl_slot = active_download_ctrl.clone();
+                let policy_slot = shared_policy.clone();
+                tokio::spawn(async move {
+                    let res = execute_mrpack_version_install(
+                        &version,
+                        &title,
+                        &game_dir,
+                        mirror,
+                        concurrency,
+                        ctrl,
+                        tx.clone(),
+                    )
+                    .await;
+                    if let Ok(mut guard) = ctrl_slot.lock() {
+                        *guard = None;
+                    }
+                    let _ = tx.send(CoreEvent::DownloadUpdated(None)).await;
+                    match res {
+                        Ok(inst_name) => {
+                            // 钩子 2b：指定版本整合包导入完成后，仅对空/缺失资源目录自动建立 Junction
+                            let ver_dir = game_dir.join("versions").join(&inst_name);
+                            maybe_auto_link_version(&policy_slot, &ver_dir);
+                            let versions = scan_game_dir_versions(&game_dir);
+                            let _ = tx
+                                .send(CoreEvent::GameDirScanned {
+                                    game_dir: game_dir.clone(),
+                                    versions,
+                                })
+                                .await;
+                            let _ = tx
+                                .send(CoreEvent::InstallCompleted {
+                                    game_dir,
+                                    instance_name: inst_name,
+                                    downloaded_files: 0,
+                                    skipped_files: 0,
+                                })
+                                .await;
+                        }
+                        Err(err)
+                            if err
+                                .downcast_ref::<hatchy_core::CoreError>()
+                                .is_some_and(|e| {
+                                    matches!(e, hatchy_core::CoreError::Cancelled)
+                                }) =>
+                        {
+                            let versions = scan_game_dir_versions(&game_dir);
+                            let _ = tx
+                                .send(CoreEvent::GameDirScanned { game_dir, versions })
+                                .await;
+                            let _ = tx
+                                .send(CoreEvent::InstallCancelled {
+                                    instance_name: title,
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(CoreEvent::InstallFailed {
+                                    instance_name: title,
+                                    error: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::CheckLocalModUpdates {
+                version_dir,
+                mods,
+                mc_version,
+                loader_kind,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let result = match build_http_client() {
+                        Ok(client) => {
+                            check_local_mods_updates(&client, &mods, &mc_version, loader_kind)
+                                .await
+                                .map_err(|e| e.to_string())
+                        }
+                        Err(err) => Err(err.to_string()),
+                    };
+                    let _ = tx
+                        .send(CoreEvent::LocalModUpdatesChecked {
+                            version_dir,
+                            result,
+                        })
+                        .await;
+                });
+            }
+            CoreCommand::UpdateLocalMods {
+                game_dir,
+                version_dir,
+                items,
+                rename_with_zh,
+                mcmod_db,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let client = match build_http_client() {
+                        Ok(c) => c,
+                        Err(err) => {
+                            let _ = tx
+                                .send(CoreEvent::LocalModsUpdated {
+                                    game_dir,
+                                    version_dir,
+                                    updated_count: 0,
+                                    failed: vec![err.to_string()],
+                                })
+                                .await;
+                            return;
+                        }
+                    };
+                    // 若开启中文译名前缀，先批量获取待更新项目的 slug/title 查表匹配中文译名
+                    let project_meta = if rename_with_zh && mcmod_db.is_some() {
+                        let pids: Vec<String> = items
+                            .iter()
+                            .map(|(_, ver)| ver.project_id.clone())
+                            .collect::<std::collections::HashSet<_>>()
+                            .into_iter()
+                            .collect();
+                        fetch_project_slug_title_map(&client, &pids).await
+                    } else {
+                        HashMap::new()
+                    };
+
+                    let mut updated_count = 0usize;
+                    let mut failed = Vec::new();
+                    for (old_path, new_ver) in items {
+                        let zh_name = if rename_with_zh {
+                            mcmod_db.as_deref().and_then(|db| {
+                                let (slug, title) = project_meta.get(&new_ver.project_id)?;
+                                db.lookup_modrinth_mod(slug, title)
+                                    .and_then(|e| e.localized_zh_name())
+                            })
+                        } else {
+                            None
+                        };
+                        match apply_local_mod_update(
+                            &client,
+                            &old_path,
+                            &new_ver,
+                            zh_name,
+                            rename_with_zh,
+                        )
+                        .await
+                        {
+                            Ok(_) => updated_count += 1,
+                            Err(err) => {
+                                let name = old_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("mod");
+                                failed.push(format!("{name}: {err}"));
+                            }
+                        }
+                    }
+                    let versions = scan_game_dir_versions(&game_dir);
+                    let _ = tx
+                        .send(CoreEvent::GameDirScanned {
+                            game_dir: game_dir.clone(),
+                            versions,
+                        })
+                        .await;
+                    let _ = tx
+                        .send(CoreEvent::LocalModsUpdated {
+                            game_dir,
+                            version_dir,
+                            updated_count,
+                            failed,
+                        })
+                        .await;
+                });
+            }
+            CoreCommand::ImportLocalMrpack {
+                mrpack_path,
+                game_dir,
+                mirror,
+                concurrency,
+            } => {
+                let ctrl = DownloadControl::new();
+                if let Ok(mut guard) = active_download_ctrl.lock() {
+                    *guard = Some(ctrl.clone());
+                }
+                let tx = event_tx.clone();
+                let ctrl_slot = active_download_ctrl.clone();
+                let policy_slot = shared_policy.clone();
+                tokio::spawn(async move {
+                    let client = match build_http_client() {
+                        Ok(c) => c,
+                        Err(err) => {
+                            let _ = tx
+                                .send(CoreEvent::InstallFailed {
+                                    instance_name: "mrpack".into(),
+                                    error: err.to_string(),
+                                })
+                                .await;
+                            return;
+                        }
+                    };
+                    let source = to_mirror_source(mirror);
+                    let (dl_tx, dl_rx) = mpsc::unbounded_channel();
+                    let bridge = spawn_download_progress_bridge(
+                        "导入整合包".into(),
+                        "正在解析并并发下载整合包内容...".into(),
+                        dl_rx,
+                        ctrl.clone(),
+                        tx.clone(),
+                        false,
+                    );
+                    let res = import_mrpack(
+                        &client,
+                        &source,
+                        &mrpack_path,
+                        &game_dir,
+                        None,
+                        concurrency,
+                        Some(ctrl),
+                        Some(dl_tx),
+                    )
+                    .await;
+                    let _ = bridge.await;
+                    if let Ok(mut guard) = ctrl_slot.lock() {
+                        *guard = None;
+                    }
+                    let _ = tx.send(CoreEvent::DownloadUpdated(None)).await;
+
+                    match res {
+                        Ok(inst_name) => {
+                            // 钩子 2c：本地 .mrpack 导入完成后，自动为未自带文件的空/缺失资源目录建立 Junction
+                            let ver_dir = game_dir.join("versions").join(&inst_name);
+                            maybe_auto_link_version(&policy_slot, &ver_dir);
+                            let versions = scan_game_dir_versions(&game_dir);
+                            let _ = tx
+                                .send(CoreEvent::GameDirScanned {
+                                    game_dir: game_dir.clone(),
+                                    versions,
+                                })
+                                .await;
+                            let _ = tx
+                                .send(CoreEvent::InstallCompleted {
+                                    game_dir,
+                                    instance_name: inst_name,
+                                    downloaded_files: 0,
+                                    skipped_files: 0,
+                                })
+                                .await;
+                        }
+                        Err(hatchy_core::CoreError::Cancelled) => {
+                            let versions = scan_game_dir_versions(&game_dir);
+                            let _ = tx
+                                .send(CoreEvent::GameDirScanned { game_dir, versions })
+                                .await;
+                            let _ = tx
+                                .send(CoreEvent::InstallCancelled {
+                                    instance_name: "mrpack".into(),
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(CoreEvent::InstallFailed {
+                                    instance_name: "mrpack".into(),
+                                    error: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::StartMicrosoftDeviceLogin { avatars_dir } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = execute_ms_device_login(avatars_dir, tx.clone()).await {
+                        warn!(error = %err, "微软 Device Code 登录失败");
+                        let _ = tx
+                            .send(CoreEvent::MsAuthFailed {
+                                silent: false,
+                                error: err.to_string(),
+                            })
+                            .await;
+                    }
+                });
+            }
+            CoreCommand::SilentRefreshMicrosoft {
+                account_uuid,
+                avatars_dir,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    if let Err(err) =
+                        execute_ms_silent_refresh(account_uuid, avatars_dir, tx.clone()).await
+                    {
+                        warn!(error = %err, "微软令牌自动静默续期失败");
+                        let _ = tx
+                            .send(CoreEvent::MsAuthFailed {
+                                silent: true,
+                                error: err.to_string(),
+                            })
+                            .await;
+                    }
+                });
+            }
+            CoreCommand::FetchMicrosoftAvatar {
+                uuid,
+                skin_url,
+                avatars_dir,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    match build_http_client() {
+                        Ok(client) => {
+                            match fetch_player_avatar_png(
+                                &client,
+                                &uuid,
+                                skin_url.as_deref(),
+                                &avatars_dir,
+                            )
+                            .await
+                            {
+                                Ok(avatar_path) => {
+                                    let _ = tx
+                                        .send(CoreEvent::MsAvatarUpdated { uuid, avatar_path })
+                                        .await;
+                                }
+                                Err(err) => {
+                                    warn!(uuid = %uuid, error = %err, "独立拉取微软正版头像失败");
+                                    let _ = tx
+                                        .send(CoreEvent::MsAvatarFailed {
+                                            uuid,
+                                            error: err.to_string(),
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(CoreEvent::MsAvatarFailed {
+                                    uuid,
+                                    error: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::DeleteMicrosoftCredential { account_uuid } => {
+                tokio::task::spawn_blocking(move || {
+                    let _ = delete_refresh_token(&account_uuid);
+                });
+            }
+            CoreCommand::TestHttpProxy { proxy_url } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let res = test_http_proxy(proxy_url.as_deref())
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(CoreEvent::ProxyTested(res)).await;
+                });
+            }
+            CoreCommand::AuthenticateYggdrasil {
+                server_url,
+                username,
+                password,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let res = async {
+                        let client = build_http_client()?;
+                        let session =
+                            authenticate_yggdrasil(&client, &server_url, &username, &password)
+                                .await?;
+                        if let Some(prof) = session.selected_profile.clone() {
+                            finalize_yggdrasil_profile(session, prof, false, tx.clone()).await?;
+                        } else if session.available_profiles.len() == 1 {
+                            let prof = session.available_profiles[0].clone();
+                            finalize_yggdrasil_profile(session, prof, false, tx.clone()).await?;
+                        } else {
+                            let _ = tx.send(CoreEvent::YggdrasilChooseProfile(session)).await;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    }
+                    .await;
+                    if let Err(err) = res {
+                        let _ = tx
+                            .send(CoreEvent::YggdrasilAuthFailed {
+                                silent: false,
+                                error: err.to_string(),
+                            })
+                            .await;
+                    }
+                });
+            }
+            CoreCommand::SelectYggdrasilProfile { session, profile } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    if let Err(err) =
+                        finalize_yggdrasil_profile(session, profile, false, tx.clone()).await
+                    {
+                        let _ = tx
+                            .send(CoreEvent::YggdrasilAuthFailed {
+                                silent: false,
+                                error: err.to_string(),
+                            })
+                            .await;
+                    }
+                });
+            }
+            CoreCommand::SilentRefreshYggdrasil {
+                account_id,
+                username,
+                uuid,
+                api_root,
+                server_name,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let res = async {
+                        let id_read = account_id.clone();
+                        let saved =
+                            tokio::task::spawn_blocking(move || load_yggdrasil_token(&id_read))
+                                .await??;
+                        let Some(raw) = saved else {
+                            anyhow::bail!("系统钥匙串中未找到外置登录令牌，请重新登录");
+                        };
+                        let secret = StoredYggdrasilSecret::from_json(&raw)?;
+                        let client = build_http_client()?;
+                        let (new_access, new_client, new_prof) = validate_or_refresh_yggdrasil(
+                            &client,
+                            &api_root,
+                            &secret.access_token,
+                            &secret.client_token,
+                            None,
+                        )
+                        .await?;
+                        let updated_secret = StoredYggdrasilSecret {
+                            access_token: new_access.clone(),
+                            client_token: new_client,
+                            api_root: api_root.clone(),
+                        };
+                        let payload = updated_secret.to_json()?;
+                        let id_write = account_id.clone();
+                        tokio::task::spawn_blocking(move || {
+                            save_yggdrasil_token(&id_write, &payload)
+                        })
+                        .await??;
+
+                        let final_name = new_prof
+                            .as_ref()
+                            .map(|p| p.name.clone())
+                            .unwrap_or(username);
+                        let account = Account {
+                            username: final_name,
+                            uuid,
+                            access_token: new_access,
+                            account_type: AccountType::AuthlibInjector,
+                        };
+                        let _ = tx
+                            .send(CoreEvent::YggdrasilAuthSucceeded {
+                                account,
+                                account_id,
+                                api_root,
+                                server_name,
+                                silent: true,
+                            })
+                            .await;
+                        Ok::<_, anyhow::Error>(())
+                    }
+                    .await;
+                    if let Err(err) = res {
+                        let _ = tx
+                            .send(CoreEvent::YggdrasilAuthFailed {
+                                silent: true,
+                                error: err.to_string(),
+                            })
+                            .await;
+                    }
+                });
+            }
+            CoreCommand::DeleteYggdrasilCredential { account_id } => {
+                tokio::task::spawn_blocking(move || {
+                    let _ = delete_yggdrasil_token(&account_id);
+                });
+            }
+            CoreCommand::SearchCurseForge {
+                api_key,
+                query,
+                mc_version,
+                loader,
+                offset,
+                append,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let res = async {
+                        let client = build_http_client()?;
+                        search_curseforge_mods_page(
+                            &client,
+                            &api_key,
+                            &query,
+                            mc_version.as_deref(),
+                            loader,
+                            offset,
+                            24,
+                        )
+                        .await
+                    }
+                    .await;
+                    match res {
+                        Ok((hits, total_count)) => {
+                            let _ = tx
+                                .send(CoreEvent::CurseForgeSearchLoaded {
+                                    hits,
+                                    total_count,
+                                    append,
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(CoreEvent::CurseForgeSearchFailed {
+                                    error: err.to_string(),
+                                    append,
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::CancelCurseForgeFilesFetch => {
+                active_cf_detail_req.store(0, Ordering::SeqCst);
+            }
+            CoreCommand::FetchCurseForgeFiles {
+                api_key,
+                mod_id,
+                request_id,
+                preferred_mc_version,
+                preferred_loader,
+            } => {
+                active_cf_detail_req.store(request_id, Ordering::SeqCst);
+                let tx = event_tx.clone();
+                let req_guard = Arc::clone(&active_cf_detail_req);
+                tokio::spawn(async move {
+                    let client = match build_http_client() {
+                        Ok(c) => c,
+                        Err(err) => {
+                            let _ = tx
+                                .send(CoreEvent::CurseForgeFilesFailed {
+                                    mod_id,
+                                    request_id,
+                                    error: err.to_string(),
+                                    append: false,
+                                })
+                                .await;
+                            return;
+                        }
+                    };
+
+                    // 1. 若外部预选了 MC 版本或加载器，与全量第 1 页并发竞速：谁先返回先秒开首屏，另一路紧随补齐
+                    let has_pref_filter = preferred_mc_version.is_some()
+                        || preferred_loader.is_some_and(|l| l != LoaderKind::Vanilla);
+                    let mut first_sent = false;
+                    let mut total_count = 0usize;
+                    let mut first_all_empty = false;
+
+                    if has_pref_filter {
+                        let mut head_set = tokio::task::JoinSet::new();
+                        {
+                            let client = client.clone();
+                            let api_key = api_key.clone();
+                            let pref_mc = preferred_mc_version.clone();
+                            head_set.spawn(async move {
+                                let res = list_curseforge_mod_files_page(
+                                    &client,
+                                    &api_key,
+                                    mod_id,
+                                    pref_mc.as_deref(),
+                                    preferred_loader,
+                                    0,
+                                    50,
+                                )
+                                .await;
+                                (true, res)
+                            });
+                        }
+                        {
+                            let client = client.clone();
+                            let api_key = api_key.clone();
+                            head_set.spawn(async move {
+                                let res = list_curseforge_mod_files_page(
+                                    &client, &api_key, mod_id, None, None, 0, 50,
+                                )
+                                .await;
+                                (false, res)
+                            });
+                        }
+
+                        let mut last_err: Option<String> = None;
+                        while let Some(joined) = head_set.join_next().await {
+                            if req_guard.load(Ordering::SeqCst) != request_id {
+                                head_set.abort_all();
+                                return;
+                            }
+                            if let Ok((is_pref, res)) = joined {
+                                match res {
+                                    Ok((files, count)) => {
+                                        if !is_pref {
+                                            total_count = count;
+                                            first_all_empty = files.is_empty();
+                                        } else if total_count == 0 {
+                                            total_count = count;
+                                        }
+                                        let is_append = first_sent;
+                                        first_sent = true;
+                                        let _ = tx
+                                            .send(CoreEvent::CurseForgeFilesLoaded {
+                                                mod_id,
+                                                request_id,
+                                                files,
+                                                total_count,
+                                                append: is_append,
+                                                finished: false,
+                                            })
+                                            .await;
+                                    }
+                                    Err(err) => {
+                                        last_err = Some(err.to_string());
+                                    }
+                                }
+                            }
+                        }
+
+                        if !first_sent {
+                            let _ = tx
+                                .send(CoreEvent::CurseForgeFilesFailed {
+                                    mod_id,
+                                    request_id,
+                                    error: last_err
+                                        .unwrap_or_else(|| "拉取文件列表失败".to_string()),
+                                    append: false,
+                                })
+                                .await;
+                            return;
+                        }
+                    } else {
+                        match list_curseforge_mod_files_page(
+                            &client, &api_key, mod_id, None, None, 0, 50,
+                        )
+                        .await
+                        {
+                            Ok((files, count)) => {
+                                if req_guard.load(Ordering::SeqCst) != request_id {
+                                    return;
+                                }
+                                total_count = count;
+                                first_all_empty = files.is_empty();
+                                let has_more = total_count > 50 && !first_all_empty;
+                                let _ = tx
+                                    .send(CoreEvent::CurseForgeFilesLoaded {
+                                        mod_id,
+                                        request_id,
+                                        files,
+                                        total_count,
+                                        append: false,
+                                        finished: !has_more,
+                                    })
+                                    .await;
+                                if !has_more {
+                                    return;
+                                }
+                            }
+                            Err(err) => {
+                                let _ = tx
+                                    .send(CoreEvent::CurseForgeFilesFailed {
+                                        mod_id,
+                                        request_id,
+                                        error: err.to_string(),
+                                        append: false,
+                                    })
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
+
+                    let remaining_offsets: Vec<usize> = if total_count > 50 && !first_all_empty {
+                        (50..total_count.min(10_000)).step_by(50).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if remaining_offsets.is_empty() {
+                        let _ = tx
+                            .send(CoreEvent::CurseForgeFilesLoaded {
+                                mod_id,
+                                request_id,
+                                files: Vec::new(),
+                                total_count,
+                                append: true,
+                                finished: true,
+                            })
+                            .await;
+                        return;
+                    }
+
+                    // 2. 4 并发逐页拉取，按页码顺序缓冲依次推送 UI，最大程度减少旧页抢先到达造成的前排插队
+                    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+                    let total_pages = remaining_offsets.len();
+                    let mut set = tokio::task::JoinSet::new();
+                    for (page_idx, offset) in remaining_offsets.into_iter().enumerate() {
+                        let client = client.clone();
+                        let api_key = api_key.clone();
+                        let sem = Arc::clone(&sem);
+                        let guard = Arc::clone(&req_guard);
+                        set.spawn(async move {
+                            let Ok(_permit) = sem.acquire_owned().await else {
+                                return (page_idx, Vec::new());
+                            };
+                            if guard.load(Ordering::SeqCst) != request_id {
+                                return (page_idx, Vec::new());
+                            }
+                            let files = match list_curseforge_mod_files_page(
+                                &client, &api_key, mod_id, None, None, offset, 50,
+                            )
+                            .await
+                            {
+                                Ok((files, _)) => files,
+                                Err(_) => {
+                                    tokio::time::sleep(Duration::from_millis(650)).await;
+                                    if guard.load(Ordering::SeqCst) != request_id {
+                                        return (page_idx, Vec::new());
+                                    }
+                                    list_curseforge_mod_files_page(
+                                        &client, &api_key, mod_id, None, None, offset, 50,
+                                    )
+                                    .await
+                                    .map(|(files, _)| files)
+                                    .unwrap_or_default()
+                                }
+                            };
+                            (page_idx, files)
+                        });
+                    }
+
+                    let mut done_pages = 0usize;
+                    let mut next_emit_idx = 0usize;
+                    let mut pending_pages: std::collections::BTreeMap<usize, Vec<CurseForgeFile>> =
+                        std::collections::BTreeMap::new();
+                    while let Some(joined) = set.join_next().await {
+                        if req_guard.load(Ordering::SeqCst) != request_id {
+                            set.abort_all();
+                            return;
+                        }
+                        if let Ok((page_idx, page_files)) = joined {
+                            pending_pages.insert(page_idx, page_files);
+                        }
+                        while let Some(page_files) = pending_pages.remove(&next_emit_idx) {
+                            next_emit_idx += 1;
+                            done_pages += 1;
+                            let finished = done_pages >= total_pages;
+                            let _ = tx
+                                .send(CoreEvent::CurseForgeFilesLoaded {
+                                    mod_id,
+                                    request_id,
+                                    files: page_files,
+                                    total_count,
+                                    append: true,
+                                    finished,
+                                })
+                                .await;
+                        }
+                    }
+                    while let Some((_, page_files)) = pending_pages.pop_first() {
+                        done_pages += 1;
+                        let finished = pending_pages.is_empty();
+                        let _ = tx
+                            .send(CoreEvent::CurseForgeFilesLoaded {
+                                mod_id,
+                                request_id,
+                                files: page_files,
+                                total_count,
+                                append: true,
+                                finished,
+                            })
+                            .await;
+                    }
+                    if done_pages < total_pages {
+                        let _ = tx
+                            .send(CoreEvent::CurseForgeFilesLoaded {
+                                mod_id,
+                                request_id,
+                                files: Vec::new(),
+                                total_count,
+                                append: true,
+                                finished: true,
+                            })
+                            .await;
+                    }
+                });
+            }
+            CoreCommand::FetchRemoteIcons { urls, cache_dir } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let Ok(client) = build_http_client() else {
+                        return;
+                    };
+                    let sem = Arc::new(tokio::sync::Semaphore::new(8));
+                    let mut set = tokio::task::JoinSet::new();
+                    for url in urls {
+                        let client = client.clone();
+                        let cache_dir = cache_dir.clone();
+                        let tx = tx.clone();
+                        let sem = Arc::clone(&sem);
+                        set.spawn(async move {
+                            let Ok(_permit) = sem.acquire_owned().await else {
+                                return;
+                            };
+                            if let Ok(path) =
+                                fetch_cached_remote_icon(&client, &url, &cache_dir).await
+                            {
+                                let _ = tx.send(CoreEvent::RemoteIconCached { url, path }).await;
+                            }
+                        });
+                    }
+                    while set.join_next().await.is_some() {}
+                });
+            }
+            CoreCommand::DownloadCurseForgeFile {
+                api_key,
+                file,
+                title,
+                preferred_mc_version,
+                preferred_loader,
+                selected_dep_mod_ids,
+                dest_dir,
+                zh_name,
+                custom_filename,
+                mcmod_db_for_deps,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let res = async {
+                        let client = build_http_client()?;
+                        download_curseforge_file_with_dependencies(
+                            &client,
+                            &api_key,
+                            &file,
+                            preferred_mc_version.as_deref(),
+                            preferred_loader,
+                            &selected_dep_mod_ids,
+                            &dest_dir,
+                            zh_name.as_deref(),
+                            custom_filename.as_deref(),
+                            mcmod_db_for_deps.as_deref(),
+                        )
+                        .await
+                    }
+                    .await;
+                    match res {
+                        Ok(files) => {
+                            let _ = tx
+                                .send(CoreEvent::ModrinthModInstalled { title, files })
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(CoreEvent::ModrinthModFailed {
+                                    title,
+                                    error: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::FetchModDependenciesMeta {
+                source,
+                request_id,
+                api_key,
+                dep_ids,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let items = match build_http_client() {
+                        Ok(client) => match source {
+                            ModDownloadSource::Modrinth => {
+                                fetch_project_meta_map(&client, &dep_ids)
+                                    .await
+                                    .into_values()
+                                    .map(|m| DetailDependencyMeta {
+                                        id: m.id,
+                                        slug: m.slug,
+                                        name: m.title,
+                                        icon_url: m.icon_url,
+                                    })
+                                    .collect()
+                            }
+                            ModDownloadSource::CurseForge => {
+                                let key = api_key.as_deref().unwrap_or("");
+                                let ids: Vec<u64> = dep_ids
+                                    .iter()
+                                    .filter_map(|s| s.parse::<u64>().ok())
+                                    .collect();
+                                fetch_curseforge_mods_by_ids(&client, key, &ids)
+                                    .await
+                                    .into_values()
+                                    .map(|m| DetailDependencyMeta {
+                                        id: m.id.to_string(),
+                                        slug: m.slug,
+                                        name: m.name,
+                                        icon_url: m.icon_url,
+                                    })
+                                    .collect()
+                            }
+                        },
+                        Err(_) => Vec::new(),
+                    };
+                    let _ = tx
+                        .send(CoreEvent::ModDependenciesMetaLoaded {
+                            source,
+                            request_id,
+                            items,
+                        })
+                        .await;
+                });
+            }
+            CoreCommand::SyncMcmodDatabase {
+                cache_dir,
+                force_refresh,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    // 1. 若本地已有缓存，先秒级加载内存索引让 UI 立即生效
+                    let cache_for_read = cache_dir.clone();
+                    let cached = tokio::task::spawn_blocking(move || {
+                        let db = load_cached_mcmod_database(&cache_for_read);
+                        let stale = is_mcmod_cache_stale(&cache_for_read, MCMOD_CACHE_MAX_AGE_SECS);
+                        (db, stale)
+                    })
+                    .await
+                    .unwrap_or((None, true));
+
+                    let (cached_db, is_stale) = cached;
+                    if let Some(db) = cached_db {
+                        let _ = tx
+                            .send(CoreEvent::McmodDatabaseLoaded {
+                                db: Arc::new(db),
+                                from_network: false,
+                                manual: false,
+                            })
+                            .await;
+                    }
+
+                    // 2. 缓存缺失、过期或用户手动刷新时，从多镜像源后台更新
+                    if force_refresh || is_stale {
+                        let res = async {
+                            let client = build_http_client()?;
+                            refresh_mcmod_database(&client, &cache_dir).await
+                        }
+                        .await;
+                        match res {
+                            Ok(db) => {
+                                let _ = tx
+                                    .send(CoreEvent::McmodDatabaseLoaded {
+                                        db: Arc::new(db),
+                                        from_network: true,
+                                        manual: force_refresh,
+                                    })
+                                    .await;
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "同步 MC 百科开源映射词库失败");
+                                let _ = tx
+                                    .send(CoreEvent::McmodDatabaseFailed {
+                                        error: err.to_string(),
+                                        manual: force_refresh,
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                });
+            }
+            CoreCommand::UpdateSharedResourcePolicy {
+                enabled,
+                shared_dirs,
+            } => {
+                if let Ok(mut guard) = shared_policy.write() {
+                    guard.enabled = enabled;
+                    guard.dirs = shared_dirs;
+                }
+            }
+            CoreCommand::LaunchGame {
+                mc_dir,
+                game_dir,
+                version_name,
+                account,
+                authlib_server_url,
+                authlib_cache_dir,
+                java_path,
+                memory_mb,
+                mirror,
+                concurrency,
+            } => {
+                let tx = event_tx.clone();
+                let game_slot = active_game.clone();
+                let policy_slot = shared_policy.clone();
+                tokio::spawn(async move {
+                    // 钩子 3：游戏启动前兜底自动建立 Junction（兼容外部启动器安装的新版本，尊重单版本解链排除标记）
+                    maybe_auto_link_version(&policy_slot, &game_dir);
+                    if let Err(err) = execute_launch_flow(
+                        mc_dir,
+                        game_dir,
+                        version_name,
+                        account,
+                        authlib_server_url,
+                        authlib_cache_dir,
+                        java_path,
+                        memory_mb,
+                        mirror,
+                        concurrency,
+                        tx.clone(),
+                        game_slot,
+                    )
+                    .await
+                    {
+                        error!(error = %err, "游戏启动失败");
+                        let _ = tx.send(CoreEvent::DownloadUpdated(None)).await;
+                        let _ = tx.send(CoreEvent::LaunchFailed(err.to_string())).await;
+                    }
+                });
+            }
+            CoreCommand::StopGame => {
+                if let Ok(guard) = active_game.lock()
+                    && let Some(handle) = guard.as_ref()
+                {
+                    handle.stop();
+                }
+            }
+            CoreCommand::ForceStopGame => {
+                if let Ok(guard) = active_game.lock()
+                    && let Some(handle) = guard.as_ref()
+                {
+                    handle.force_kill();
+                }
+            }
+            CoreCommand::FetchWardrobeProfile {
+                uuid,
+                access_token,
+                avatars_dir,
+                cache_dir,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let res = async {
+                        let client = build_http_client()?;
+                        let profile = fetch_minecraft_profile(&client, &access_token).await?;
+                        let (skin_tex, skin_png, cape_tex, cape_previews) =
+                            load_wardrobe_textures(&profile, &cache_dir).await;
+                        anyhow::Ok((profile, skin_tex, skin_png, cape_tex, cape_previews))
+                    }
+                    .await;
+                    match res {
+                        Ok((
+                            profile,
+                            skin_texture,
+                            skin_png_bytes,
+                            cape_texture,
+                            cape_previews,
+                        )) => {
+                            if let Some(ref skin_bytes) = skin_png_bytes
+                                && let Ok(avatar_path) =
+                                    save_avatar_from_skin_bytes(&uuid, skin_bytes, &avatars_dir)
+                                        .await
+                            {
+                                let _ = tx
+                                    .send(CoreEvent::MsAvatarUpdated {
+                                        uuid: uuid.clone(),
+                                        avatar_path,
+                                    })
+                                    .await;
+                            }
+                            let _ = tx
+                                .send(CoreEvent::WardrobeProfileLoaded {
+                                    uuid,
+                                    profile,
+                                    skin_texture,
+                                    skin_png_bytes,
+                                    cape_texture,
+                                    cape_previews,
+                                    notice: None,
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            warn!(uuid = %uuid, error = %err, "拉取正版皮肤与披风档案失败");
+                            let _ = tx
+                                .send(CoreEvent::WardrobeActionFailed {
+                                    uuid,
+                                    error: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::UploadMinecraftSkin {
+                uuid,
+                access_token,
+                variant,
+                png_bytes,
+                filename,
+                avatars_dir,
+                cache_dir,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let res = async {
+                        let client = build_http_client()?;
+                        let profile = upload_minecraft_skin(
+                            &client,
+                            &access_token,
+                            &variant,
+                            &png_bytes,
+                            &filename,
+                        )
+                        .await?;
+                        let local_skin_tex = SkinTextureData::from_png_bytes(&png_bytes)
+                            .ok()
+                            .map(Arc::new);
+                        let (remote_skin_tex, remote_skin_png, cape_tex, cape_previews) =
+                            load_wardrobe_textures(&profile, &cache_dir).await;
+                        let skin_tex = local_skin_tex.or(remote_skin_tex);
+                        let skin_png = Some(png_bytes).or(remote_skin_png);
+
+                        // 上传皮肤成功后直接基于当前皮肤 PNG 在本地重绘单/双层头像（零多余网络请求）
+                        if let Some(ref skin_bytes) = skin_png {
+                            let uuid_av = uuid.clone();
+                            let bytes_av = skin_bytes.clone();
+                            let tx_av = tx.clone();
+                            tokio::spawn(async move {
+                                if let Ok(avatar_path) =
+                                    save_avatar_from_skin_bytes(&uuid_av, &bytes_av, &avatars_dir)
+                                        .await
+                                {
+                                    let _ = tx_av
+                                        .send(CoreEvent::MsAvatarUpdated {
+                                            uuid: uuid_av,
+                                            avatar_path,
+                                        })
+                                        .await;
+                                }
+                            });
+                        }
+                        anyhow::Ok((profile, skin_tex, skin_png, cape_tex, cape_previews))
+                    }
+                    .await;
+                    match res {
+                        Ok((
+                            profile,
+                            skin_texture,
+                            skin_png_bytes,
+                            cape_texture,
+                            cape_previews,
+                        )) => {
+                            let _ = tx
+                                .send(CoreEvent::WardrobeProfileLoaded {
+                                    uuid,
+                                    profile,
+                                    skin_texture,
+                                    skin_png_bytes,
+                                    cape_texture,
+                                    cape_previews,
+                                    notice: Some("皮肤与手臂模型已同步至 Mojang 云端".to_string()),
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            warn!(uuid = %uuid, error = %err, "同步正版皮肤失败");
+                            let _ = tx
+                                .send(CoreEvent::WardrobeActionFailed {
+                                    uuid,
+                                    error: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::SetMinecraftCape {
+                uuid,
+                access_token,
+                cape_id,
+                cache_dir,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let res = async {
+                        let client = build_http_client()?;
+                        let (profile, msg) = match &cape_id {
+                            Some(cid) => {
+                                let p =
+                                    set_active_minecraft_cape(&client, &access_token, cid).await?;
+                                let alias = p
+                                    .active_cape()
+                                    .map(|c| c.alias.clone())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| "选定披风".to_string());
+                                (p, format!("已佩戴披风「{alias}」"))
+                            }
+                            None => {
+                                let p = hide_active_minecraft_cape(&client, &access_token).await?;
+                                (p, "已隐藏当前披风".to_string())
+                            }
+                        };
+                        let (skin_tex, skin_png, cape_tex, cape_previews) =
+                            load_wardrobe_textures(&profile, &cache_dir).await;
+                        anyhow::Ok((profile, skin_tex, skin_png, cape_tex, cape_previews, msg))
+                    }
+                    .await;
+                    match res {
+                        Ok((
+                            profile,
+                            skin_texture,
+                            skin_png_bytes,
+                            cape_texture,
+                            cape_previews,
+                            msg,
+                        )) => {
+                            let _ = tx
+                                .send(CoreEvent::WardrobeProfileLoaded {
+                                    uuid,
+                                    profile,
+                                    skin_texture,
+                                    skin_png_bytes,
+                                    cape_texture,
+                                    cape_previews,
+                                    notice: Some(msg),
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            warn!(uuid = %uuid, error = %err, "切换正版披风失败");
+                            let _ = tx
+                                .send(CoreEvent::WardrobeActionFailed {
+                                    uuid,
+                                    error: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// 下载并解码当前激活皮肤、激活披风与全部已拥有披风的卡片预览图（自动优先升级 HTTPS 与复用本地缓存）。
+async fn load_wardrobe_textures(
+    profile: &MinecraftProfile,
+    cache_dir: &PathBuf,
+) -> (
+    Option<Arc<SkinTextureData>>,
+    Option<Vec<u8>>,
+    Option<Arc<CapeTextureData>>,
+    HashMap<String, PathBuf>,
+) {
+    let _ = tokio::fs::create_dir_all(cache_dir).await;
+    let Ok(client) = build_http_client() else {
+        return (None, None, None, HashMap::new());
+    };
+
+    let skin_png_bytes = if let Some(active_skin) = profile.active_skin() {
+        download_mojang_texture_bytes(&client, &active_skin.url).await
+    } else {
+        None
+    };
+    let skin_tex = skin_png_bytes
+        .as_deref()
+        .and_then(|bytes| SkinTextureData::from_png_bytes(bytes).ok())
+        .map(Arc::new);
+
+    let mut active_cape_tex = None;
+    let mut cape_previews = HashMap::new();
+    for cape in &profile.capes {
+        let safe_id: String = cape
+            .id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let preview_path = cache_dir.join(format!("cape_card_{safe_id}.png"));
+        let raw_path = cache_dir.join(format!("cape_raw_{safe_id}.png"));
+
+        let raw_bytes = if is_valid_png_file(&raw_path) {
+            tokio::fs::read(&raw_path).await.ok()
+        } else {
+            let fetched = download_mojang_texture_bytes(&client, &cape.url).await;
+            if let Some(ref b) = fetched {
+                let _ = tokio::fs::write(&raw_path, b).await;
+            }
+            fetched
+        };
+
+        if let Some(bytes) = raw_bytes {
+            if cape.is_active()
+                && let Ok(parsed) = CapeTextureData::from_png_bytes(&bytes)
+            {
+                active_cape_tex = Some(Arc::new(parsed));
+            }
+            if is_valid_png_file(&preview_path) {
+                cape_previews.insert(cape.id.clone(), preview_path);
+            } else if let Ok(card_png) = render_cape_card_preview_png(&bytes)
+                && tokio::fs::write(&preview_path, card_png).await.is_ok()
+            {
+                cape_previews.insert(cape.id.clone(), preview_path);
+            }
+        }
+    }
+
+    (skin_tex, skin_png_bytes, active_cape_tex, cape_previews)
+}
+
+async fn execute_ms_device_login(
+    avatars_dir: PathBuf,
+    event_tx: Sender<CoreEvent>,
+) -> anyhow::Result<()> {
+    let client_id = builtin_client_id()?;
+    let client = build_http_client()?;
+    let device_code = request_device_code(&client, client_id).await?;
+    let _ = event_tx
+        .send(CoreEvent::MsDeviceCodeReady(device_code.clone()))
+        .await;
+
+    let ms_token = poll_microsoft_token(&client, client_id, &device_code).await?;
+    let session = complete_minecraft_auth(&client, ms_token).await?;
+
+    let uuid_for_kr = session.account.uuid.clone();
+    let rt_for_kr = session.refresh_token.clone();
+    tokio::task::spawn_blocking(move || save_refresh_token(&uuid_for_kr, &rt_for_kr)).await??;
+
+    let expires_at = unix_now_secs().saturating_add(session.mc_expires_in.max(3600) as i64);
+    let uuid_avatar = session.account.uuid.clone();
+    let skin_url_avatar = session.skin_url.clone();
+
+    // 立即通知 UI 登录成功，不被头像网络下载阻塞！
+    let _ = event_tx
+        .send(CoreEvent::MsAuthSucceeded {
+            account: session.account,
+            expires_at,
+            skin_url: session.skin_url,
+            silent: false,
+        })
+        .await;
+
+    // 后台非阻塞直连 Mojang 官方获取皮肤文件并在本地绘制单/双层头像，就绪后静默局部刷新
+    let tx_avatar = event_tx.clone();
+    tokio::spawn(async move {
+        match fetch_player_avatar_png(
+            &client,
+            &uuid_avatar,
+            skin_url_avatar.as_deref(),
+            &avatars_dir,
+        )
+        .await
+        {
+            Ok(avatar_path) => {
+                let _ = tx_avatar
+                    .send(CoreEvent::MsAvatarUpdated {
+                        uuid: uuid_avatar,
+                        avatar_path,
+                    })
+                    .await;
+            }
+            Err(err) => {
+                warn!(uuid = %uuid_avatar, error = %err, "登录后下载正版头像失败");
+                let _ = tx_avatar
+                    .send(CoreEvent::MsAvatarFailed {
+                        uuid: uuid_avatar,
+                        error: err.to_string(),
+                    })
+                    .await;
+            }
+        }
+    });
+
+    Ok(())
+}
+
+async fn execute_ms_silent_refresh(
+    account_uuid: String,
+    avatars_dir: PathBuf,
+    event_tx: Sender<CoreEvent>,
+) -> anyhow::Result<()> {
+    let client_id = builtin_client_id()?;
+    let uuid_read = account_uuid.clone();
+    let saved_rt = tokio::task::spawn_blocking(move || load_refresh_token(&uuid_read)).await??;
+    let Some(refresh_token) = saved_rt else {
+        anyhow::bail!("系统钥匙串中未找到 Refresh Token，请重新登录微软账号");
+    };
+
+    let client = build_http_client()?;
+    let ms_token = refresh_microsoft_token(&client, client_id, &refresh_token).await?;
+    let session = complete_minecraft_auth(&client, ms_token).await?;
+
+    let uuid_write = session.account.uuid.clone();
+    let rt_write = session.refresh_token.clone();
+    tokio::task::spawn_blocking(move || save_refresh_token(&uuid_write, &rt_write)).await??;
+
+    let expires_at = unix_now_secs().saturating_add(session.mc_expires_in.max(3600) as i64);
+    let uuid_avatar = session.account.uuid.clone();
+    let skin_url_avatar = session.skin_url.clone();
+
+    let _ = event_tx
+        .send(CoreEvent::MsAuthSucceeded {
+            account: session.account,
+            expires_at,
+            skin_url: session.skin_url,
+            silent: true,
+        })
+        .await;
+
+    let tx_avatar = event_tx.clone();
+    tokio::spawn(async move {
+        match fetch_player_avatar_png(
+            &client,
+            &uuid_avatar,
+            skin_url_avatar.as_deref(),
+            &avatars_dir,
+        )
+        .await
+        {
+            Ok(avatar_path) => {
+                let _ = tx_avatar
+                    .send(CoreEvent::MsAvatarUpdated {
+                        uuid: uuid_avatar,
+                        avatar_path,
+                    })
+                    .await;
+            }
+            Err(err) => {
+                warn!(uuid = %uuid_avatar, error = %err, "静默续期后下载正版头像失败");
+                let _ = tx_avatar
+                    .send(CoreEvent::MsAvatarFailed {
+                        uuid: uuid_avatar,
+                        error: err.to_string(),
+                    })
+                    .await;
+            }
+        }
+    });
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_loader_install(
+    game_dir: PathBuf,
+    mc_version: String,
+    loader_kind: LoaderKind,
+    loader_version: Option<String>,
+    instance_name: String,
+    mirror: DownloadMirror,
+    concurrency: usize,
+    control: DownloadControl,
+    event_tx: Sender<CoreEvent>,
+) -> anyhow::Result<(usize, usize)> {
+    tokio::fs::create_dir_all(&game_dir).await?;
+    let client = build_http_client()?;
+    let source = to_mirror_source(mirror);
+    let (dl_tx, dl_rx) = mpsc::unbounded_channel::<DownloadEvent>();
+
+    let stage_hint = if loader_kind == LoaderKind::Vanilla {
+        format!("正在安装原版 {mc_version} 核心与资源...")
+    } else {
+        format!(
+            "正在配置 {} 并补全 {mc_version} 核心与依赖...",
+            loader_kind.display_name()
+        )
+    };
+
+    let _ = event_tx
+        .send(CoreEvent::DownloadUpdated(Some(DownloadTaskSnapshot {
+            instance_name: instance_name.clone(),
+            stage: stage_hint.clone(),
+            percent: 2,
+            speed_bps: 0,
+            done_files: 0,
+            total_files: 0,
+            paused: false,
+        })))
+        .await;
+
+    let bridge_task = spawn_download_progress_bridge(
+        instance_name.clone(),
+        stage_hint,
+        dl_rx,
+        control.clone(),
+        event_tx.clone(),
+        false,
+    );
+
+    let report = install_instance_with_loader(
+        &client,
+        &source,
+        &game_dir,
+        &mc_version,
+        loader_kind,
+        loader_version.as_deref(),
+        &instance_name,
+        concurrency,
+        Some(control),
+        Some(dl_tx),
+    )
+    .await?;
+
+    let _ = bridge_task.await;
+    Ok((
+        report.download_summary.downloaded_files,
+        report.download_summary.skipped_files,
+    ))
+}
+
+async fn execute_online_mrpack_install(
+    project_id: &str,
+    title: &str,
+    game_dir: &std::path::Path,
+    mirror: DownloadMirror,
+    concurrency: usize,
+    control: DownloadControl,
+    event_tx: Sender<CoreEvent>,
+) -> anyhow::Result<String> {
+    let client = build_http_client()?;
+    let versions = list_project_versions(&client, project_id, None, None).await?;
+    let latest = versions
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("未找到可下载的整合包版本"))?;
+    execute_mrpack_version_install(
+        &latest,
+        title,
+        game_dir,
+        mirror,
+        concurrency,
+        control,
+        event_tx,
+    )
+    .await
+}
+
+async fn execute_mrpack_version_install(
+    version: &ModrinthVersion,
+    title: &str,
+    game_dir: &std::path::Path,
+    mirror: DownloadMirror,
+    concurrency: usize,
+    control: DownloadControl,
+    event_tx: Sender<CoreEvent>,
+) -> anyhow::Result<String> {
+    let client = build_http_client()?;
+    let file = version
+        .primary_file()
+        .ok_or_else(|| anyhow::anyhow!("整合包缺少 .mrpack 主文件"))?;
+
+    let cache_dir = game_dir.join(".hatchy-installer-cache");
+    tokio::fs::create_dir_all(&cache_dir).await?;
+    let mrpack_path = cache_dir.join(&file.filename);
+
+    let _ = event_tx
+        .send(CoreEvent::DownloadUpdated(Some(DownloadTaskSnapshot {
+            instance_name: title.to_string(),
+            stage: format!("正在下载整合包 {} ...", file.filename),
+            percent: 5,
+            speed_bps: 0,
+            done_files: 0,
+            total_files: 1,
+            paused: false,
+        })))
+        .await;
+
+    let run_res: anyhow::Result<String> = async {
+        DownloadScheduler::new(client.clone(), 1)
+            .with_control(Some(control.clone()))
+            .run(
+                vec![DownloadTask {
+                    name: file.filename.clone(),
+                    url: file.url.clone(),
+                    fallback_url: None,
+                    dest: mrpack_path.clone(),
+                    sha1: file.hashes.get("sha1").cloned(),
+                    size: (file.size > 0).then_some(file.size),
+                }],
+                None,
+            )
+            .await?;
+
+        let source = to_mirror_source(mirror);
+        let (dl_tx, dl_rx) = mpsc::unbounded_channel();
+        let bridge = spawn_download_progress_bridge(
+            title.to_string(),
+            format!("正在安装整合包 {title} 依赖与 Mod..."),
+            dl_rx,
+            control.clone(),
+            event_tx,
+            false,
+        );
+
+        let inst_name = import_mrpack(
+            &client,
+            &source,
+            &mrpack_path,
+            game_dir,
+            Some(title),
+            concurrency,
+            Some(control),
+            Some(dl_tx),
+        )
+        .await?;
+        let _ = bridge.await;
+        Ok(inst_name)
+    }
+    .await;
+
+    // 无论导入成功、失败或取消，自动清理 .mrpack 临时缓存目录
+    let _ = tokio::fs::remove_dir_all(&cache_dir).await;
+    run_res
+}
+
+async fn finalize_yggdrasil_profile(
+    session: YggdrasilAuthSession,
+    profile: YggdrasilProfile,
+    silent: bool,
+    event_tx: Sender<CoreEvent>,
+) -> anyhow::Result<()> {
+    let client = build_http_client()?;
+    // 若登录阶段尚未绑定 selectedProfile（多角色账号），通过 /authserver/refresh 绑定所选角色
+    let (access_token, client_token) = if session
+        .selected_profile
+        .as_ref()
+        .is_some_and(|p| p.id.eq_ignore_ascii_case(&profile.id))
+    {
+        (session.access_token.clone(), session.client_token.clone())
+    } else {
+        let (new_at, new_ct, _) = validate_or_refresh_yggdrasil(
+            &client,
+            &session.api_root,
+            &session.access_token,
+            &session.client_token,
+            Some(&profile),
+        )
+        .await?;
+        (new_at, new_ct)
+    };
+
+    let dashed_uuid = profile.dashed_uuid();
+    let account_id = format!("yggdrasil-{dashed_uuid}");
+    let secret = StoredYggdrasilSecret {
+        access_token: access_token.clone(),
+        client_token,
+        api_root: session.api_root.clone(),
+    };
+    let payload = secret.to_json()?;
+    let id_for_kr = account_id.clone();
+    tokio::task::spawn_blocking(move || save_yggdrasil_token(&id_for_kr, &payload)).await??;
+
+    let account = Account {
+        username: profile.name,
+        uuid: dashed_uuid,
+        access_token,
+        account_type: AccountType::AuthlibInjector,
+    };
+
+    let _ = event_tx
+        .send(CoreEvent::YggdrasilAuthSucceeded {
+            account,
+            account_id,
+            api_root: session.api_root,
+            server_name: session.server_name,
+            silent,
+        })
+        .await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_launch_flow(
+    mc_dir: PathBuf,
+    game_dir: PathBuf,
+    version_name: String,
+    account: Account,
+    authlib_server_url: Option<String>,
+    authlib_cache_dir: Option<PathBuf>,
+    java_path: Option<PathBuf>,
+    memory_mb: u32,
+    mirror: DownloadMirror,
+    concurrency: usize,
+    event_tx: Sender<CoreEvent>,
+    game_slot: Arc<Mutex<Option<GameHandle>>>,
+) -> anyhow::Result<()> {
+    let _ = event_tx
+        .send(CoreEvent::LaunchStageChanged {
+            stage: format!("1/3 正在校验 {version_name} 依赖与资源完整性（SHA1）..."),
+            progress: 0.12,
+        })
+        .await;
+
+    let client = build_http_client()?;
+    let source = to_mirror_source(mirror);
+    let (dl_tx, dl_rx) = mpsc::unbounded_channel::<DownloadEvent>();
+    let dummy_ctrl = DownloadControl::new();
+
+    let bridge_task = spawn_download_progress_bridge(
+        version_name.clone(),
+        format!("校验 {version_name} 资源..."),
+        dl_rx,
+        dummy_ctrl,
+        event_tx.clone(),
+        true,
+    );
+
+    install_version(
+        &client,
+        &source,
+        &mc_dir,
+        &version_name,
+        concurrency,
+        Some(dl_tx),
+    )
+    .await?;
+    let _ = bridge_task.await;
+    let _ = event_tx.send(CoreEvent::DownloadUpdated(None)).await;
+
+    let _ = event_tx
+        .send(CoreEvent::LaunchStageChanged {
+            stage: "2/3 正在准备严格隔离目录、匹配 Java 与拼装 JVM 参数...".to_string(),
+            progress: 0.80,
+        })
+        .await;
+
+    // 读取单版本独立配置并与全局设置合并（单版本未设置项自动继承全局）
+    let ver_settings = VersionSettings::load_or_default(&game_dir);
+    let effective_memory = ver_settings.max_memory_mb.unwrap_or(memory_mb);
+    let effective_java = ver_settings.resolve_java_path(java_path);
+    let window_size = ver_settings.resolved_window_size();
+    let fullscreen = ver_settings.fullscreen;
+    let mut extra_jvm_args = Vec::new();
+
+    // 若当前使用 Authlib-Injector 外置皮肤站账号，自动准备 authlib-injector.jar 并注入 -javaagent
+    if account.account_type == AccountType::AuthlibInjector
+        && let Some(api_root) = authlib_server_url
+    {
+        let _ = event_tx
+            .send(CoreEvent::LaunchStageChanged {
+                stage: "2/3 正在准备 Authlib-Injector 外置登录组件...".to_string(),
+                progress: 0.84,
+            })
+            .await;
+        let cache_dir = authlib_cache_dir.unwrap_or_else(|| mc_dir.join(".hatchy-authlib"));
+        let jar_path = ensure_authlib_injector_jar(&client, &cache_dir).await?;
+        let prefetched = resolve_yggdrasil_api_root(&client, &api_root)
+            .await
+            .ok()
+            .map(|m| m.prefetched_base64);
+        extra_jvm_args.extend(build_authlib_jvm_args(
+            &jar_path,
+            &api_root,
+            prefetched.as_deref(),
+        ));
+    }
+
+    extra_jvm_args.extend(ver_settings.parsed_jvm_args());
+
+    let mc_dir_event = mc_dir.clone();
+    let account_uuid_event = account.uuid.clone();
+    let account_name_event = account.username.clone();
+
+    let options = LaunchOptions {
+        mc_dir,
+        game_dir,
+        version_id: version_name.clone(),
+        account,
+        java_path: effective_java,
+        max_memory_mb: effective_memory,
+        min_memory_mb: None,
+        window_size,
+        fullscreen,
+        extra_jvm_args,
+    };
+
+    let prepared = prepare_launch(&options).await?;
+
+    let _ = event_tx
+        .send(CoreEvent::LaunchStageChanged {
+            stage: format!(
+                "3/3 咔嚓！破壳拉起 {version_name}（{}）...",
+                prepared.java.display_label()
+            ),
+            progress: 0.96,
+        })
+        .await;
+
+    let (handle, mut game_rx) = spawn_game(&prepared)?;
+    let pid = handle.pid;
+    if let Ok(mut guard) = game_slot.lock() {
+        *guard = Some(handle);
+    }
+
+    let play_started_instant = Instant::now();
+    let play_started_unix = unix_now_secs();
+    let _ = event_tx
+        .send(CoreEvent::GameStarted {
+            pid,
+            mc_dir: mc_dir_event,
+            version_name: version_name.clone(),
+            account_uuid: account_uuid_event,
+            account_name: account_name_event,
+            started_at: play_started_unix,
+        })
+        .await;
+
+    // 每 60 秒向 UI 发送一次心跳以增量落盘 SQLite，防止强杀或断电丢失游戏时长
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(60));
+    heartbeat.tick().await; // 跳过首次立即触发
+
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                let elapsed_secs = play_started_instant.elapsed().as_secs();
+                let _ = event_tx.send(CoreEvent::GamePlaytimeTick { elapsed_secs }).await;
+            }
+            maybe_ev = game_rx.recv() => {
+                let Some(ev) = maybe_ev else {
+                    break;
+                };
+                match ev {
+                    GameEvent::Started { .. } => {}
+                    GameEvent::Log { stream, line } => {
+                        let _ = event_tx
+                            .send(CoreEvent::GameLogLine {
+                                is_stderr: matches!(stream, GameLogStream::Stderr),
+                                line,
+                            })
+                            .await;
+                    }
+                    GameEvent::Exited {
+                        exit_code,
+                        user_stopped,
+                    } => {
+                        if let Ok(mut guard) = game_slot.lock() {
+                            *guard = None;
+                        }
+                        let elapsed_secs = play_started_instant.elapsed().as_secs();
+                        let _ = event_tx
+                            .send(CoreEvent::GameExited {
+                                exit_code,
+                                elapsed_secs,
+                                user_stopped,
+                            })
+                            .await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn spawn_download_progress_bridge(
+    instance_name: String,
+    stage: String,
+    mut dl_rx: mpsc::UnboundedReceiver<DownloadEvent>,
+    control: DownloadControl,
+    ui_tx: Sender<CoreEvent>,
+    emit_launch_stage: bool,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut total_files = 1usize;
+        let mut done_files = 0usize;
+        let mut total_bytes = 0u64;
+        let mut processed_bytes = 0u64;
+        let mut window_downloaded_bytes = 0u64;
+        let mut window_start = Instant::now();
+        let mut current_speed_bps = 0u64;
+        let mut last_emit = Instant::now();
+
+        while let Some(ev) = dl_rx.recv().await {
+            match ev {
+                DownloadEvent::Started {
+                    total_files: tf,
+                    total_bytes: tb,
+                } => {
+                    total_files = tf.max(1);
+                    total_bytes = tb;
+                    let _ = ui_tx
+                        .send(CoreEvent::DownloadUpdated(Some(DownloadTaskSnapshot {
+                            instance_name: instance_name.clone(),
+                            stage: stage.clone(),
+                            percent: 0,
+                            speed_bps: 0,
+                            done_files: 0,
+                            total_files,
+                            paused: control.is_paused(),
+                        })))
+                        .await;
+                }
+                DownloadEvent::FileSkipped { bytes, .. } => {
+                    done_files += 1;
+                    processed_bytes = processed_bytes.saturating_add(bytes);
+                }
+                DownloadEvent::FileProgress {
+                    downloaded_delta, ..
+                } => {
+                    processed_bytes = processed_bytes.saturating_add(downloaded_delta);
+                    window_downloaded_bytes =
+                        window_downloaded_bytes.saturating_add(downloaded_delta);
+                }
+                DownloadEvent::FileCompleted { .. } => {
+                    done_files += 1;
+                }
+                DownloadEvent::Finished { .. } => {
+                    break;
+                }
+                _ => {}
+            }
+
+            let elapsed = window_start.elapsed().as_secs_f64();
+            if elapsed >= 0.4 {
+                current_speed_bps = (window_downloaded_bytes as f64 / elapsed) as u64;
+                window_downloaded_bytes = 0;
+                window_start = Instant::now();
+            }
+
+            if last_emit.elapsed().as_millis() >= 120 || done_files >= total_files {
+                last_emit = Instant::now();
+                let percent = processed_bytes
+                    .saturating_mul(100)
+                    .checked_div(total_bytes)
+                    .unwrap_or_else(|| {
+                        (done_files as u64).saturating_mul(100) / (total_files as u64)
+                    })
+                    .min(100) as u8;
+
+                let paused = control.is_paused();
+                let speed = if paused { 0 } else { current_speed_bps };
+
+                let _ = ui_tx
+                    .send(CoreEvent::DownloadUpdated(Some(DownloadTaskSnapshot {
+                        instance_name: instance_name.clone(),
+                        stage: stage.clone(),
+                        percent,
+                        speed_bps: speed,
+                        done_files,
+                        total_files,
+                        paused,
+                    })))
+                    .await;
+
+                if emit_launch_stage {
+                    let stage_progress = 0.15 + (percent as f32 / 100.0) * 0.55;
+                    let speed_str = if speed > 0 {
+                        format!(" · {}", format_speed(speed))
+                    } else {
+                        String::new()
+                    };
+                    let _ = ui_tx
+                        .send(CoreEvent::LaunchStageChanged {
+                            stage: format!(
+                                "1/3 校验与补全资源 ({done_files}/{total_files} · {percent}%{speed_str})..."
+                            ),
+                            progress: stage_progress,
+                        })
+                        .await;
+                }
+            }
+        }
+    })
+}
+
+fn to_mirror_source(mirror: DownloadMirror) -> MirrorSource {
+    match mirror {
+        DownloadMirror::Bmclapi => MirrorSource::Bmclapi,
+        DownloadMirror::Official => MirrorSource::Official,
+    }
+}
+
+pub fn format_speed(bps: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let val = bps as f64;
+    if val >= MB {
+        format!("{:.1} MB/s", val / MB)
+    } else if val >= KB {
+        format!("{:.0} KB/s", val / KB)
+    } else {
+        format!("{bps} B/s")
+    }
+}

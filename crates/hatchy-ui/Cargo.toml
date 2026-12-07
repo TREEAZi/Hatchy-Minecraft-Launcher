@@ -1,0 +1,23 @@
+[package]
+name = "hatchy-ui"
+description = "Hatchy GPUI 原生界面应用"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+gpui-kit.workspace = true
+hatchy-core.workspace = true
+hatchy-storage.workspace = true
+image.workspace = true
+smallvec.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

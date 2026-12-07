@@ -1,0 +1,677 @@
+//! 左侧导航栏组件（Phase 6：支持在「全局导航」与「版本独立管理专属菜单」之间动态切换）。
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::{
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, Window, div, img,
+    prelude::FluentBuilder as _, px,
+};
+use hatchy_storage::StoredAccountKind;
+
+use crate::app::HatchyApp;
+use crate::components::motion::{page_enter, pulsing_status_dot, spring_px};
+use crate::components::pixel_art::{
+    pixel_chick_hatched, pixel_egg_crack, pixel_egg_idle, pixel_player_avatar,
+};
+use crate::state::{AppRoute, HatchLaunchState, VersionManageTab};
+
+/// 渲染左侧边栏：当进入某版本的独立管理模式时，自动切换为该版本的专属管理菜单（带平滑切入过渡）。
+pub fn render_sidebar(
+    app: &HatchyApp,
+    window: &mut Window,
+    cx: &mut Context<HatchyApp>,
+) -> AnyElement {
+    if app.state.active_route == AppRoute::Instances
+        && let Some(ver) = app.state.managing_version().cloned()
+    {
+        return render_version_manage_sidebar(app, ver, window, cx).into_any_element();
+    }
+    render_global_sidebar(app, window, cx).into_any_element()
+}
+
+/// 版本独立管理模式下的左侧专属菜单。
+fn render_version_manage_sidebar(
+    app: &HatchyApp,
+    ver: hatchy_core::instance::ScannedVersion,
+    window: &mut Window,
+    cx: &mut Context<HatchyApp>,
+) -> impl IntoElement {
+    let colors = app.state.colors();
+    let reduce_motion = app.state.config.reduce_motion;
+    let active_tab = app.state.version_manage_tab;
+    let has_mods_dir = ver.has_mods_dir();
+    let total_mods = ver.stats.enabled_mods + ver.stats.disabled_mods;
+    let saves_count = ver.stats.saves_count;
+
+    // 计算当前激活标签在可见菜单中的行索引，用于驱动左侧弹簧激活指示条（每行 38px + 4px 间距 = 42px）
+    let active_idx: usize = match active_tab {
+        VersionManageTab::Overview => 0,
+        VersionManageTab::Mods => usize::from(has_mods_dir),
+        VersionManageTab::Content => {
+            if has_mods_dir {
+                2
+            } else {
+                1
+            }
+        }
+        VersionManageTab::Settings => {
+            if has_mods_dir {
+                3
+            } else {
+                2
+            }
+        }
+    };
+    let indicator_top = spring_px(
+        "sidebar-ver-active-indicator",
+        (active_idx as f32) * 42.0 + 10.0,
+        window,
+        cx,
+    );
+
+    let tab_item = |id: &'static str,
+                    label: &'static str,
+                    icon: IconName,
+                    tab: VersionManageTab,
+                    badge: Option<String>| {
+        let is_active = tab == active_tab;
+        div()
+            .id(id)
+            .w_full()
+            .h(px(38.))
+            .pl(px(14.))
+            .pr(px(12.))
+            .rounded(px(11.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .border_1()
+            .cursor_pointer()
+            .when(is_active, |this| {
+                this.bg(colors.pill_active)
+                    .border_color(colors.border)
+                    .text_color(colors.text)
+            })
+            .when(!is_active, |this| {
+                this.border_color(gpui_kit::transparent_black())
+                    .text_color(colors.muted)
+                    .hover(|s| s.bg(colors.card_hover).text_color(colors.text))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.switch_version_manage_tab(tab, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(9.))
+                    .child(Icon::new(icon).small())
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .child(label),
+                    ),
+            )
+            .when_some(badge, |this, text| {
+                this.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(6.))
+                        .bg(colors.accent_soft)
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.text)
+                        .child(text),
+                )
+            })
+    };
+
+    div()
+        .w(px(224.))
+        .h_full()
+        .flex_shrink_0()
+        .p(px(12.))
+        .bg(colors.sidebar)
+        .border_r_1()
+        .border_color(colors.border)
+        .flex()
+        .flex_col()
+        .justify_between()
+        .gap(px(12.))
+        .overflow_hidden()
+        .child(page_enter(
+            "sidebar-mode-version-manage",
+            px(-10.),
+            px(0.),
+            reduce_motion,
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                // 顶部返回按钮
+                .child(
+                    div()
+                        .id("ver-sidebar-back")
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(10.))
+                        .bg(colors.card)
+                        .border_1()
+                        .border_color(colors.border)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.text)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(colors.card_hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.exit_version_manage(cx);
+                        }))
+                        .child(Icon::new(IconName::ChevronLeft).xsmall())
+                        .child(match app.state.version_manage_return_route {
+                            AppRoute::Home => "返回主页",
+                            AppRoute::Playtime => "返回游戏时间",
+                            _ => "返回实例列表",
+                        }),
+                )
+                // 当前管理版本标识卡
+                .child(
+                    div()
+                        .w_full()
+                        .p(px(10.))
+                        .rounded(px(11.))
+                        .bg(colors.accent_soft)
+                        .border_1()
+                        .border_color(colors.accent)
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.muted)
+                                .child("正在独立管理版本"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(colors.text)
+                                .truncate()
+                                .child(ver.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(colors.muted)
+                                .truncate()
+                                .child(format!("MC {} · {}", ver.mc_version, ver.loader_display())),
+                        ),
+                )
+                // 版本独立管理菜单项（左侧附带 120fps 弹簧滑移激活指示条）
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(tab_item(
+                            "ver-nav-overview",
+                            "版本概览",
+                            IconName::LayoutDashboard,
+                            VersionManageTab::Overview,
+                            None,
+                        ))
+                        .when(has_mods_dir, |this| {
+                            this.child(tab_item(
+                                "ver-nav-mods",
+                                "模组管理",
+                                IconName::Blocks,
+                                VersionManageTab::Mods,
+                                Some(total_mods.to_string()),
+                            ))
+                        })
+                        .child(tab_item(
+                            "ver-nav-content",
+                            "存档与资源",
+                            IconName::Folder,
+                            VersionManageTab::Content,
+                            Some(saves_count.to_string()),
+                        ))
+                        .child(tab_item(
+                            "ver-nav-settings",
+                            "版本设置",
+                            IconName::Settings,
+                            VersionManageTab::Settings,
+                            None,
+                        ))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(4.))
+                                .top(indicator_top)
+                                .w(px(3.))
+                                .h(px(18.))
+                                .rounded(px(999.))
+                                .bg(colors.accent),
+                        ),
+                ),
+        ))
+}
+
+/// 全局主导航侧边栏。
+fn render_global_sidebar(
+    app: &HatchyApp,
+    window: &mut Window,
+    cx: &mut Context<HatchyApp>,
+) -> impl IntoElement {
+    let colors = app.state.colors();
+    let reduce_motion = app.state.config.reduce_motion;
+    let active_route = app.state.active_route;
+    let version_count = app.state.total_versions_count().to_string();
+    let is_running = matches!(
+        app.state.launch_state,
+        HatchLaunchState::Running { .. } | HatchLaunchState::Stopping { .. }
+    );
+    let has_bg_download = app.state.active_download.is_some();
+
+    // 计算当前激活导航项在可见列表中的索引（每行 38px + 4px 间距 = 42px）
+    let active_idx: usize = match active_route {
+        AppRoute::Home => 0,
+        AppRoute::Instances => 1,
+        AppRoute::Download => 2,
+        AppRoute::Playtime => 3,
+        AppRoute::Wardrobe => 4,
+        #[cfg(debug_assertions)]
+        AppRoute::Logs => 5,
+        #[cfg(not(debug_assertions))]
+        AppRoute::Logs => 0,
+        #[cfg(debug_assertions)]
+        AppRoute::Settings => 6,
+        #[cfg(not(debug_assertions))]
+        AppRoute::Settings => 5,
+    };
+    let indicator_top = spring_px(
+        "sidebar-global-active-indicator",
+        (active_idx as f32) * 42.0 + 10.0,
+        window,
+        cx,
+    );
+
+    let (acc_name, acc_sub, acc_dot, acc_avatar) = if let Some(acc) = app.state.active_account() {
+        let (sub, dot) = match acc.kind {
+            StoredAccountKind::Microsoft => ("微软正版账号".to_string(), colors.mint),
+            StoredAccountKind::AuthlibInjector => {
+                let server = acc
+                    .auth_server_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("皮肤站");
+                (format!("外置 · {server}"), colors.beak)
+            }
+            StoredAccountKind::Offline => ("离线本地账号".to_string(), colors.muted),
+        };
+        let avatar = if let Some(path) = &acc.avatar_path
+            && path.is_file()
+        {
+            img(path.clone())
+                .w(px(36.))
+                .h(px(36.))
+                .rounded(px(9.))
+                .object_fit(ObjectFit::Contain)
+                .with_fallback(|| pixel_player_avatar(36.0).into_any_element())
+                .into_any_element()
+        } else {
+            pixel_player_avatar(36.0).into_any_element()
+        };
+        (acc.username.clone(), sub, dot, avatar)
+    } else {
+        (
+            app.state.config.player_name.clone(),
+            "离线本地账号".to_string(),
+            colors.muted,
+            pixel_player_avatar(36.0).into_any_element(),
+        )
+    };
+
+    let (mascot_title, mascot_sub, mascot_icon) = match &app.state.launch_state {
+        HatchLaunchState::Idle => (
+            "小鸡正在打盹",
+            "点击右侧 Hatch! 唤醒",
+            pixel_egg_idle(24.0).into_any_element(),
+        ),
+        HatchLaunchState::Launching { .. } => (
+            "咔嚓咔嚓！",
+            "小鸡正在努力破壳...",
+            pixel_egg_crack(24.0).into_any_element(),
+        ),
+        HatchLaunchState::Running { .. } => (
+            "破壳成功啦！",
+            "祝你在方块世界玩得开心",
+            pixel_chick_hatched(24.0).into_any_element(),
+        ),
+        HatchLaunchState::Stopping { .. } => (
+            "正在收尾归巢...",
+            "等待游戏安全保存并退出",
+            pixel_chick_hatched(24.0).into_any_element(),
+        ),
+    };
+
+    div()
+        .w(px(224.))
+        .h_full()
+        .flex_shrink_0()
+        .p(px(12.))
+        .bg(colors.sidebar)
+        .border_r_1()
+        .border_color(colors.border)
+        .flex()
+        .flex_col()
+        .justify_between()
+        .gap(px(12.))
+        .child(page_enter(
+            "sidebar-mode-global",
+            px(8.),
+            px(0.),
+            reduce_motion,
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .id("sidebar-account-card")
+                        .w_full()
+                        .p(px(10.))
+                        .rounded(px(12.))
+                        .bg(colors.card)
+                        .border_1()
+                        .border_color(colors.border)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(colors.card_hover))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_account_modal(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .h(px(36.))
+                                .rounded(px(9.))
+                                .overflow_hidden()
+                                .flex_shrink_0()
+                                .child(acc_avatar),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors.text)
+                                        .truncate()
+                                        .child(acc_name),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .child(
+                                            div().w(px(6.)).h(px(6.)).rounded(px(999.)).bg(acc_dot),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(colors.muted)
+                                                .truncate()
+                                                .child(acc_sub),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            Icon::new(IconName::ChevronDown)
+                                .xsmall()
+                                .text_color(colors.muted),
+                        ),
+                )
+                .child({
+                    let nav_list = div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(nav_item(
+                            "nav-home",
+                            "主页",
+                            IconName::LayoutDashboard,
+                            AppRoute::Home,
+                            active_route,
+                            None,
+                            false,
+                            app,
+                            cx,
+                        ))
+                        .child(nav_item(
+                            "nav-instances",
+                            "实例管理",
+                            IconName::Folder,
+                            AppRoute::Instances,
+                            active_route,
+                            Some((version_count, colors.accent_soft, colors.text)),
+                            false,
+                            app,
+                            cx,
+                        ))
+                        .child(nav_item(
+                            "nav-download",
+                            "下载中心",
+                            IconName::ArrowDown,
+                            AppRoute::Download,
+                            active_route,
+                            None,
+                            has_bg_download,
+                            app,
+                            cx,
+                        ))
+                        .child(nav_item(
+                            "nav-playtime",
+                            "游戏时间",
+                            IconName::Zap,
+                            AppRoute::Playtime,
+                            active_route,
+                            None,
+                            is_running,
+                            app,
+                            cx,
+                        ))
+                        .child(nav_item(
+                            "nav-wardrobe",
+                            "皮肤与披风",
+                            IconName::Blocks,
+                            AppRoute::Wardrobe,
+                            active_route,
+                            None,
+                            false,
+                            app,
+                            cx,
+                        ));
+                    // 仅在 Debug 构建下显示「运行日志」导航菜单，Release 构建自动隐藏
+                    #[cfg(debug_assertions)]
+                    let nav_list = nav_list.child(nav_item(
+                        "nav-logs",
+                        "运行日志",
+                        IconName::SquareTerminal,
+                        AppRoute::Logs,
+                        active_route,
+                        is_running.then(|| ("LIVE".to_string(), colors.mint_soft, colors.mint)),
+                        false,
+                        app,
+                        cx,
+                    ));
+                    nav_list
+                        .child(nav_item(
+                            "nav-settings",
+                            "设置",
+                            IconName::Settings,
+                            AppRoute::Settings,
+                            active_route,
+                            None,
+                            false,
+                            app,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(4.))
+                                .top(indicator_top)
+                                .w(px(3.))
+                                .h(px(18.))
+                                .rounded(px(999.))
+                                .bg(colors.accent),
+                        )
+                }),
+        ))
+        .child(
+            div()
+                .p(px(10.))
+                .rounded(px(12.))
+                .bg(colors.card)
+                .border_1()
+                .border_color(colors.border)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .child(mascot_icon)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.text)
+                                .child(mascot_title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(colors.muted)
+                                .truncate()
+                                .child(mascot_sub),
+                        ),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nav_item(
+    id: &'static str,
+    label: &'static str,
+    icon: IconName,
+    route: AppRoute,
+    active_route: AppRoute,
+    badge: Option<(String, gpui_kit::Hsla, gpui_kit::Hsla)>,
+    show_dot: bool,
+    app: &HatchyApp,
+    cx: &mut Context<HatchyApp>,
+) -> impl IntoElement {
+    let colors = app.state.colors();
+    let is_active = route == active_route;
+
+    div()
+        .id(id)
+        .w_full()
+        .h(px(38.))
+        .pl(px(14.))
+        .pr(px(12.))
+        .rounded(px(11.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .border_1()
+        .cursor_pointer()
+        .when(is_active, |this| {
+            this.bg(colors.pill_active)
+                .border_color(colors.border)
+                .text_color(colors.text)
+        })
+        .when(!is_active, |this| {
+            this.border_color(gpui_kit::transparent_black())
+                .text_color(colors.muted)
+                .hover(|s| s.bg(colors.card_hover).text_color(colors.text))
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.switch_route(route, cx);
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(9.))
+                .child(Icon::new(icon).small())
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .child(label),
+                ),
+        )
+        .when_some(badge, |this, (text, bg, fg)| {
+            this.child(
+                div()
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded(px(6.))
+                    .bg(bg)
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg)
+                    .child(text),
+            )
+        })
+        .when(show_dot, |this| {
+            this.child(pulsing_status_dot(
+                SharedString::from(format!("{id}-active-dot")),
+                7.0,
+                colors.beak,
+                true,
+                app.state.config.reduce_motion,
+            ))
+        })
+}
