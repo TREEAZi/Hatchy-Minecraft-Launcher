@@ -37,7 +37,11 @@ pub fn default_launcher_logs_dir() -> PathBuf {
 
 /// 初始化桌面端结构化日志系统：落盘 `.hatchy/logs/hatchy-YYYY-MM-DD.log` 并立即清理过期旧日志。
 pub fn init_launcher_logging() -> PathBuf {
-    let logs_dir = default_launcher_logs_dir();
+    init_launcher_logging_in_dir(default_launcher_logs_dir())
+}
+
+/// 在指定日志目录初始化结构化日志系统（供无头自举更新器将日志精确写入 `<work-dir>/.hatchy/logs`）。
+pub fn init_launcher_logging_in_dir(logs_dir: PathBuf) -> PathBuf {
     let _ = fs::create_dir_all(&logs_dir);
     let cleaned =
         cleanup_expired_logs(&logs_dir, DEFAULT_LOG_RETENTION_DAYS, DEFAULT_MAX_LOG_FILES);

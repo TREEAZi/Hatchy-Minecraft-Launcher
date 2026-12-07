@@ -22,6 +22,7 @@ use hatchy_core::platform::{
     ModrinthSearchHit, ModrinthVersion,
 };
 use hatchy_core::system::{SystemMemoryInfo, query_system_memory};
+use hatchy_core::updater::AvailableUpdate;
 use hatchy_storage::{
     AccountStore, AppConfig, PlaytimeDashboardSnapshot, PlaytimeRange, PlaytimeRepository,
     SavedSkinEntry, SkinLibraryRepository, SkinModelVariant, StoredAccount, StoredAccountKind,
@@ -397,6 +398,55 @@ pub enum LogFilter {
     Error,
 }
 
+/// 启动器自动更新状态机。
+#[derive(Debug, Clone, Default)]
+pub enum AppUpdateState {
+    /// 尚未检查或已忽略当前提示
+    #[default]
+    Idle,
+    /// 正在联网检查更新清单
+    Checking { manual: bool },
+    /// 已确认为最新版本
+    UpToDate { checked_at: i64 },
+    /// 检测到可下载的新版本
+    Available(AvailableUpdate),
+    /// 正在下载并校验更新包
+    Downloading {
+        update: AvailableUpdate,
+        downloaded: u64,
+        total: Option<u64>,
+        speed_bps: u64,
+        stage: String,
+    },
+    /// 更新包已通过 SHA-256 校验并解压就绪，等待重启应用
+    ReadyToInstall {
+        update: AvailableUpdate,
+        stage_dir: PathBuf,
+        stage_exe: PathBuf,
+    },
+    /// 检查或下载阶段发生错误（界面仅展示经 `brief_ui_error` 收口的简短提示）
+    Error {
+        message: String,
+        last_update: Option<AvailableUpdate>,
+    },
+}
+
+impl AppUpdateState {
+    /// 提取当前关联的可用更新详情（若存在）。
+    pub fn available_update(&self) -> Option<&AvailableUpdate> {
+        match self {
+            Self::Available(u)
+            | Self::Downloading { update: u, .. }
+            | Self::ReadyToInstall { update: u, .. } => Some(u),
+            Self::Error {
+                last_update: Some(u),
+                ..
+            } => Some(u),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum HatchLaunchState {
     #[default]
@@ -584,6 +634,10 @@ pub struct AppState {
     pub pending_wardrobe_action: Option<PendingWardrobeAction>,
     /// SQLite 本地皮肤收藏库条目列表
     pub saved_skins: Vec<SavedSkinEntry>,
+    /// 启动器自动更新状态机
+    pub app_update_state: AppUpdateState,
+    /// 全局自动更新详情弹窗是否可见
+    pub update_modal_open: bool,
 }
 
 impl AppState {
@@ -830,6 +884,8 @@ impl AppState {
             wardrobe: init_wardrobe,
             pending_wardrobe_action: None,
             saved_skins,
+            app_update_state: AppUpdateState::Idle,
+            update_modal_open: false,
         };
         if state.reconcile_active_version() {
             state.save_config();
@@ -843,6 +899,10 @@ impl AppState {
 
     pub fn launcher_logs_dir(&self) -> PathBuf {
         self.data_dir.join("logs")
+    }
+
+    pub fn updates_dir(&self) -> PathBuf {
+        self.data_dir.join("updates")
     }
 
     pub fn db_path(&self) -> PathBuf {

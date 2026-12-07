@@ -37,6 +37,7 @@ use hatchy_core::platform::{
     CurseForgeFile, CurseForgeModHit, ModrinthProjectType, ModrinthSearchHit, ModrinthVersion,
     builtin_curseforge_api_key, cached_icon_path, format_mod_filename_with_zh,
 };
+use hatchy_core::updater::{AUTO_UPDATE_CHECK_INTERVAL_SECS, normalize_version_str};
 use hatchy_storage::{
     DownloadMirror, NewPlaytimeSession, PlaytimeRange, SkinModelVariant, StoredAccount,
     StoredAccountKind, ThemeMode, unix_now_secs,
@@ -50,16 +51,19 @@ use crate::components::scroll_box::SmoothFocusAnchor;
 use crate::components::sidebar::render_sidebar;
 use crate::components::skin_viewer_3d::Skin3dViewerController;
 use crate::components::title_bar::render_title_bar;
+use crate::components::update_modal::render_update_modal;
 use crate::error_text::brief_ui_error;
 use crate::runtime::{CoreBridge, CoreCommand, CoreEvent};
 use crate::state::{
-    ALL_MC_VERSIONS_LABEL, AccountModalTab, AppRoute, AppState, CurseForgeModDetailState,
-    DownloadCoreStep, DownloadTab, HatchLaunchState, JavaDownloadProgress, LiveMicrosoftSession,
-    MicrosoftLoginState, ModDownloadSource, ModrinthProjectDetailState, PendingGameDirAction,
-    PendingWardrobeAction, UNKNOWN_MC_VERSION_GROUP, VersionManageTab, YggdrasilLoginState,
+    ALL_MC_VERSIONS_LABEL, AccountModalTab, AppRoute, AppState, AppUpdateState,
+    CurseForgeModDetailState, DownloadCoreStep, DownloadTab, HatchLaunchState,
+    JavaDownloadProgress, LiveMicrosoftSession, MicrosoftLoginState, ModDownloadSource,
+    ModrinthProjectDetailState, PendingGameDirAction, PendingWardrobeAction,
+    UNKNOWN_MC_VERSION_GROUP, VersionManageTab, YggdrasilLoginState,
     build_mc_version_dropdown_items, compare_mc_version_desc, default_expanded_mc_groups,
 };
 use crate::theme::apply_hatchy_theme;
+use crate::updater::{NormalStartupNotice, spawn_self_updater};
 use crate::views::download::render_download_view;
 use crate::views::home::render_home_view;
 use crate::views::instances::render_instances_view;
@@ -154,6 +158,7 @@ impl HatchyApp {
     /// 初始化主窗口状态、绑定控件事件订阅，并触发后台初始扫描与自动静默续期。
     pub fn new(
         font_family: Option<&'static str>,
+        startup_notice: NormalStartupNotice,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -400,6 +405,51 @@ impl HatchyApp {
             }
         })
         .detach();
+
+        // 阶段 3 启动反馈：更新成功或失败回滚后，首帧就绪即弹出简短中文轻提示
+        if startup_notice.updated_from.is_some() || startup_notice.update_failed.is_some() {
+            let updated_from = startup_notice.updated_from.clone();
+            let update_failed = startup_notice.update_failed.clone();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(old_ver) = updated_from {
+                        let cur_ver = env!("CARGO_PKG_VERSION");
+                        let msg = format!("已成功更新至 Hatchy v{cur_ver}（原 v{old_ver}）");
+                        app.state.push_log(false, format!("[Updater/INFO] {msg}"));
+                        app.show_toast(msg, cx);
+                    } else if let Some(reason) = update_failed {
+                        app.state.push_log(
+                            true,
+                            format!("[Updater/ERROR] 自动更新失败已回滚：{reason}"),
+                        );
+                        let ui_err = brief_ui_error(
+                            &reason,
+                            "自动更新失败，已保留原版本，请查看日志或手动下载",
+                        );
+                        app.show_toast(ui_err, cx);
+                    }
+                });
+            })
+            .detach();
+        }
+
+        // 启动后后台静默检查更新（受 auto_check_update 开关与 12 小时冷却周期控制）
+        let should_auto_check = state.config.auto_check_update
+            && state.config.last_update_check_at.is_none_or(|last| {
+                unix_now_secs().saturating_sub(last) >= AUTO_UPDATE_CHECK_INTERVAL_SECS
+            });
+        if should_auto_check {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let _ = this.update(cx, |app, cx| {
+                    app.check_for_app_update(false, cx);
+                });
+            })
+            .detach();
+        }
 
         Self {
             state,
@@ -1836,6 +1886,306 @@ impl HatchyApp {
                 self.state.wardrobe.error = Some(ui_err.clone());
                 self.state
                     .push_log(true, format!("[Wardrobe/ERROR] 皮肤/披风操作失败：{error}"));
+                self.show_toast(ui_err, cx);
+            }
+            CoreEvent::AppUpdateChecked { manual, update } => {
+                let now = unix_now_secs();
+                self.state.config.last_update_check_at = Some(now);
+                self.state.save_config();
+
+                match update {
+                    Some(info) => {
+                        let is_skipped = !manual
+                            && self
+                                .state
+                                .config
+                                .skipped_update_version
+                                .as_deref()
+                                .is_some_and(|s| {
+                                    normalize_version_str(s).eq_ignore_ascii_case(&info.version)
+                                });
+                        if is_skipped {
+                            self.state.app_update_state = AppUpdateState::Idle;
+                            self.state.push_log(
+                                false,
+                                format!("[Updater/INFO] 已跳过新版本 v{}", info.version),
+                            );
+                            cx.notify();
+                        } else {
+                            let ver = info.version.clone();
+                            self.state.app_update_state = AppUpdateState::Available(info);
+                            self.state.push_log(
+                                false,
+                                format!("[Updater/INFO] 检测到新版本 Hatchy v{ver}"),
+                            );
+                            if manual {
+                                // 手动检查发现新版本，直接打开详情弹窗
+                                self.state.update_modal_open = true;
+                                cx.notify();
+                            } else {
+                                // 后台自动检查仅在标题栏点亮胶囊并轻提示，不强行打断当前操作
+                                self.show_toast(
+                                    format!("发现 Hatchy 新版本 v{ver}，可点击标题栏更新提示查看"),
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        self.state.app_update_state = AppUpdateState::UpToDate { checked_at: now };
+                        if manual {
+                            self.show_toast(
+                                format!(
+                                    "当前版本 Hatchy v{} 已是最新版本",
+                                    env!("CARGO_PKG_VERSION")
+                                ),
+                                cx,
+                            );
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            CoreEvent::AppUpdateCheckFailed { manual, error } => {
+                self.state
+                    .push_log(true, format!("[Updater/ERROR] 检查更新失败：{error}"));
+                let ui_err = brief_ui_error(&error, "检查更新失败，请检查网络或代理设置");
+                if manual {
+                    let prev_update = self.state.app_update_state.available_update().cloned();
+                    self.state.app_update_state = AppUpdateState::Error {
+                        message: ui_err.clone(),
+                        last_update: prev_update,
+                    };
+                    self.show_toast(ui_err, cx);
+                } else {
+                    if matches!(self.state.app_update_state, AppUpdateState::Checking { .. }) {
+                        self.state.app_update_state = AppUpdateState::Idle;
+                    }
+                    cx.notify();
+                }
+            }
+            CoreEvent::AppUpdateDownloadProgress { version, progress } => {
+                if let AppUpdateState::Downloading {
+                    update,
+                    downloaded,
+                    total,
+                    speed_bps,
+                    stage,
+                } = &mut self.state.app_update_state
+                    && update.version == version
+                {
+                    *downloaded = progress.downloaded;
+                    *total = progress.total;
+                    *speed_bps = progress.speed_bps;
+                    *stage = progress.stage;
+                    cx.notify();
+                }
+            }
+            CoreEvent::AppUpdateReady {
+                update,
+                stage_dir,
+                stage_exe,
+            } => {
+                let ver = update.version.clone();
+                self.state.app_update_state = AppUpdateState::ReadyToInstall {
+                    update,
+                    stage_dir,
+                    stage_exe,
+                };
+                self.state.push_log(
+                    false,
+                    format!("[Updater/INFO] Hatchy v{ver} 更新包已通过 SHA-256 校验并解压就绪"),
+                );
+                let game_active = !matches!(self.state.launch_state, HatchLaunchState::Idle);
+                if game_active {
+                    self.show_toast(
+                        format!("Hatchy v{ver} 更新包已就绪，请退出游戏后再点击重启更新"),
+                        cx,
+                    );
+                } else {
+                    self.show_toast(
+                        format!("Hatchy v{ver} 更新包已就绪，点击「立即重启并更新」即可完成升级"),
+                        cx,
+                    );
+                }
+            }
+            CoreEvent::AppUpdateDownloadCancelled { update } => {
+                let ver = update.version.clone();
+                self.state.app_update_state = AppUpdateState::Available(update);
+                self.state
+                    .push_log(false, format!("[Updater/INFO] 已取消下载 Hatchy v{ver}"));
+                self.show_toast("已取消更新包下载", cx);
+            }
+            CoreEvent::AppUpdateDownloadFailed { update, error } => {
+                self.state.push_log(
+                    true,
+                    format!("[Updater/ERROR] 下载或校验更新包失败：{error}"),
+                );
+                let ui_err = brief_ui_error(&error, "下载或校验更新包失败，请稍后重试");
+                self.state.app_update_state = AppUpdateState::Error {
+                    message: ui_err.clone(),
+                    last_update: Some(update),
+                };
+                self.show_toast(ui_err, cx);
+            }
+        }
+    }
+
+    // ========================================================================
+    // 启动器自动更新（双源检查、下载校验与自举重启）
+    // ========================================================================
+
+    /// 触发启动器更新检查（`manual = true` 为用户点击检查，`false` 为启动静默检查）。
+    pub fn check_for_app_update(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.state.app_update_state,
+            AppUpdateState::Checking { .. } | AppUpdateState::Downloading { .. }
+        ) {
+            if manual {
+                self.show_toast("当前正在检查或下载更新，请稍候", cx);
+            }
+            return;
+        }
+        // 若已有就绪包，手动点击直接打开弹窗方便立即重启
+        if manual
+            && matches!(
+                self.state.app_update_state,
+                AppUpdateState::ReadyToInstall { .. }
+            )
+        {
+            self.state.update_modal_open = true;
+            cx.notify();
+            return;
+        }
+
+        self.state.app_update_state = AppUpdateState::Checking { manual };
+        self.bridge.send(CoreCommand::CheckAppUpdate {
+            manual,
+            current_version: env!("CARGO_PKG_VERSION").to_string(),
+        });
+        cx.notify();
+    }
+
+    /// 切换「启动时自动检查更新」开关并持久化至 `config.toml`。
+    pub fn toggle_auto_check_update(&mut self, cx: &mut Context<Self>) {
+        self.state.config.auto_check_update = !self.state.config.auto_check_update;
+        self.state.save_config();
+        let enabled = self.state.config.auto_check_update;
+        self.show_toast(
+            if enabled {
+                "已开启启动时自动检查更新"
+            } else {
+                "已关闭启动时自动检查更新"
+            },
+            cx,
+        );
+    }
+
+    /// 打开全局自动更新详情弹窗。
+    pub fn open_update_modal(&mut self, cx: &mut Context<Self>) {
+        if self.state.app_update_state.available_update().is_some() {
+            self.state.update_modal_open = true;
+            cx.notify();
+        }
+    }
+
+    /// 关闭全局自动更新详情弹窗（不影响后台下载进度与就绪状态）。
+    pub fn close_update_modal(&mut self, cx: &mut Context<Self>) {
+        self.state.update_modal_open = false;
+        cx.notify();
+    }
+
+    /// 开始下载并校验当前检测到的新版本更新包。
+    pub fn start_app_update_download(&mut self, cx: &mut Context<Self>) {
+        let Some(update) = self.state.app_update_state.available_update().cloned() else {
+            return;
+        };
+        if matches!(
+            self.state.app_update_state,
+            AppUpdateState::Downloading { .. } | AppUpdateState::ReadyToInstall { .. }
+        ) {
+            return;
+        }
+
+        let total = (update.size > 0).then_some(update.size);
+        let updates_dir = self.state.updates_dir();
+        self.state.app_update_state = AppUpdateState::Downloading {
+            update: update.clone(),
+            downloaded: 0,
+            total,
+            speed_bps: 0,
+            stage: "正在准备下载更新包...".to_string(),
+        };
+        self.bridge.send(CoreCommand::DownloadAppUpdate {
+            update,
+            updates_dir,
+        });
+        cx.notify();
+    }
+
+    /// 取消正在进行的更新包下载任务。
+    pub fn cancel_app_update_download(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.state.app_update_state,
+            AppUpdateState::Downloading { .. }
+        ) {
+            self.bridge.send(CoreCommand::CancelAppUpdate);
+            cx.notify();
+        }
+    }
+
+    /// 跳过当前提示的新版本（持久化至 `config.toml`，后台自动检查将不再重复提醒该版本）。
+    pub fn skip_available_update_version(&mut self, cx: &mut Context<Self>) {
+        let Some(update) = self.state.app_update_state.available_update().cloned() else {
+            return;
+        };
+        let ver = update.version;
+        self.state.config.skipped_update_version = Some(ver.clone());
+        self.state.save_config();
+        self.state.update_modal_open = false;
+        self.state.app_update_state = AppUpdateState::Idle;
+        self.show_toast(format!("已跳过 v{ver}，后续可在设置页手动检查更新"), cx);
+    }
+
+    /// 阶段 1 -> 阶段 2：检查游戏/下载保护并拉起自举无头更新器，随后优雅退出旧进程。
+    pub fn restart_and_apply_update(&mut self, cx: &mut Context<Self>) {
+        let AppUpdateState::ReadyToInstall {
+            update,
+            stage_dir,
+            stage_exe,
+        } = self.state.app_update_state.clone()
+        else {
+            return;
+        };
+
+        // 保护 1：游戏正在启动/运行/停止中时禁止重启，避免丢失游玩时长与子进程句柄
+        if !matches!(self.state.launch_state, HatchLaunchState::Idle) {
+            self.show_toast("更新包已就绪，请退出游戏后再点击重启更新", cx);
+            return;
+        }
+
+        // 保护 2：存在未完成的资源或 Java 下载任务时提醒稍候
+        if self.state.active_download.is_some() || self.state.java_download.is_some() {
+            self.show_toast("当前有正在进行的下载任务，请等待完成后再重启更新", cx);
+            return;
+        }
+
+        match spawn_self_updater(&stage_dir, &stage_exe, env!("CARGO_PKG_VERSION")) {
+            Ok(()) => {
+                info!(
+                    target_version = %update.version,
+                    "自举更新器已启动，正在优雅关闭旧版主窗口..."
+                );
+                cx.quit();
+            }
+            Err(err) => {
+                self.state
+                    .push_log(true, format!("[Updater/ERROR] 启动自举更新失败：{err:#}"));
+                let ui_err = brief_ui_error(
+                    &err.to_string(),
+                    "当前目录无写入权限或无法拉起更新程序，请手动下载替换",
+                );
                 self.show_toast(ui_err, cx);
             }
         }
@@ -5722,6 +6072,7 @@ impl Render for HatchyApp {
         let sidebar_el = render_sidebar(self, window, cx);
         let account_modal_el = render_account_modal(self, window, cx);
         let empty_dir_modal_el = render_empty_game_dir_modal(self, window, cx);
+        let update_modal_el = render_update_modal(self, window, cx);
 
         div()
             .relative()
@@ -5757,6 +6108,7 @@ impl Render for HatchyApp {
             )
             .when_some(account_modal_el, |this, modal| this.child(modal))
             .when_some(empty_dir_modal_el, |this, modal| this.child(modal))
+            .when_some(update_modal_el, |this, modal| this.child(modal))
             .when(
                 toast_presence.should_render() && !toast_text.is_empty(),
                 |this| {

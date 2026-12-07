@@ -103,12 +103,26 @@ pub fn brief_ui_error(raw: &str, fallback: &str) -> String {
         return "目标文件或目录不存在".to_string();
     }
 
-    // 8. 404 资源不存在
+    // 8. 自动更新完整性 / 清单异常
+    if trimmed.contains("SHA-256") || trimmed.contains("校验不一致") {
+        return "更新包完整性校验失败，请重新下载".to_string();
+    }
+    if trimmed.contains("路径条目")
+        || trimmed.contains("越界路径")
+        || trimmed.contains("安装包结构无效")
+    {
+        return "更新安装包校验异常，请稍后重试".to_string();
+    }
+    if trimmed.contains("所有更新源均不可达") {
+        return "无法连接更新服务器，请检查网络或代理设置".to_string();
+    }
+
+    // 9. 404 资源不存在
     if lower.contains("404") || lower.contains("not found") {
         return "未找到目标资源，请稍后重试".to_string();
     }
 
-    // 9. 若本身是简短且不含技术细节的中文提示，则直接保留，否则回退为 fallback
+    // 10. 若本身是简短且不含技术细节的中文提示，则直接保留，否则回退为 fallback
     let looks_technical = trimmed.contains('\n')
         || trimmed.contains('\r')
         || trimmed.contains('{')

@@ -9,3 +9,4 @@ pub mod scroll_box;
 pub mod sidebar;
 pub mod skin_viewer_3d;
 pub mod title_bar;
+pub mod update_modal;

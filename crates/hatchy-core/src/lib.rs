@@ -9,6 +9,7 @@
 //! - [`loader`]：Fabric / Quilt / NeoForge / Forge 加载器安装
 //! - [`instance`]：实例管理与版本目录隔离
 //! - [`platform`]：Modrinth / CurseForge 平台 API 封装
+//! - [`updater`]：启动器自动更新（双源清单、SHA-256 校验、安全解压与自举替换）
 
 pub mod auth;
 pub mod download;
@@ -20,6 +21,7 @@ pub mod loader;
 pub mod meta;
 pub mod platform;
 pub mod system;
+pub mod updater;
 
 pub use error::{CoreError, Result};
 pub use system::{SystemMemoryInfo, query_system_memory};

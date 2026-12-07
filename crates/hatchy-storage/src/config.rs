@@ -66,9 +66,22 @@ pub struct AppConfig {
     /// 减弱界面过渡动画（开启后联动 GPUI `reduce_motion`，所有动效即时收敛）
     #[serde(default)]
     pub reduce_motion: bool,
+    /// 启动器打开时是否在后台静默自动检查新版本（默认开启，12 小时冷却）
+    #[serde(default = "default_auto_check_update")]
+    pub auto_check_update: bool,
+    /// 用户主动选择跳过的更新版本号（后台静默检查跳过该版本，手动检查不受限）
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
+    /// 最近一次完成自动更新检查的 Unix 秒级时间戳（用于 12 小时冷却节流）
+    #[serde(default)]
+    pub last_update_check_at: Option<i64>,
 }
 
 const fn default_auto_link_shared_resources() -> bool {
+    true
+}
+
+const fn default_auto_check_update() -> bool {
     true
 }
 
@@ -90,6 +103,9 @@ impl Default for AppConfig {
             shared_resource_dirs: BTreeMap::new(),
             auto_link_shared_resources: true,
             reduce_motion: false,
+            auto_check_update: true,
+            skipped_update_version: None,
+            last_update_check_at: None,
         }
     }
 }
@@ -151,6 +167,9 @@ mod tests {
             )]),
             auto_link_shared_resources: true,
             reduce_motion: true,
+            auto_check_update: false,
+            skipped_update_version: Some("0.2.0".into()),
+            last_update_check_at: Some(1_765_123_456),
         };
 
         cfg.save(&path).expect("保存 config.toml 失败");

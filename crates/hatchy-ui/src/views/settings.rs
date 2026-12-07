@@ -24,6 +24,7 @@ use crate::components::motion::{
     sliding_segmented_bar,
 };
 use crate::components::scroll_box::isolated_scroll_y;
+use crate::state::AppUpdateState;
 use crate::theme::hex;
 
 /// 渲染启动器设置页。
@@ -66,6 +67,7 @@ pub fn render_settings_view(
     let download_card = render_download_settings_card(app, window, cx);
     let shared_resources_card = render_shared_resources_card(app, window, cx);
     let launcher_logs_card = render_launcher_logs_card(app, cx);
+    let about_update_card = render_about_update_card(app, window, cx);
 
     let mem_presets: Vec<u32> = [2048u32, 4096, 6144, 8192, 12288, 16384]
         .into_iter()
@@ -575,61 +577,8 @@ pub fn render_settings_view(
         )
         // === 5.5 启动器日志保存与定期清理 ===
         .child(launcher_logs_card)
-        // === 6. 关于 Hatchy 与版本信息 ===
-        .child(
-            div()
-                .p(px(15.))
-                .rounded(px(14.))
-                .bg(colors.card)
-                .border_1()
-                .border_color(colors.border)
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(colors.text)
-                                .child(format!(
-                                    "Hatchy 晓基启动器 v{}",
-                                    env!("CARGO_PKG_VERSION")
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("settings-check-update")
-                        .px(px(11.))
-                        .py(px(5.))
-                        .rounded(px(8.))
-                        .bg(colors.sidebar)
-                        .border_1()
-                        .border_color(colors.border)
-                        .text_size(px(11.5))
-                        .text_color(colors.text)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(colors.card_hover))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_toast(
-                                format!(
-                                    "当前版本 Hatchy v{} 已是最新构建版本",
-                                    env!("CARGO_PKG_VERSION")
-                                ),
-                                cx,
-                            );
-                        }))
-                        .child("检查更新"),
-                ),
-        ),
+        // === 6. 关于 Hatchy 与自动更新 ===
+        .child(about_update_card),
     )
 }
 
@@ -1548,6 +1497,207 @@ fn render_launcher_logs_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> An
                         }))
                         .child("立即清理过期日志"),
                 ),
+        )
+        .into_any_element()
+}
+
+/// 渲染「关于 Hatchy 与自动更新」设置卡片（独立栈帧）。
+#[inline(never)]
+fn render_about_update_card(
+    app: &HatchyApp,
+    window: &mut Window,
+    cx: &mut Context<HatchyApp>,
+) -> AnyElement {
+    let colors = app.state.colors();
+    let checking = matches!(app.state.app_update_state, AppUpdateState::Checking { .. });
+    let has_modal_update = app.state.app_update_state.available_update().is_some();
+    let is_ready = matches!(
+        app.state.app_update_state,
+        AppUpdateState::ReadyToInstall { .. }
+    );
+    let is_downloading = matches!(
+        app.state.app_update_state,
+        AppUpdateState::Downloading { .. }
+    );
+
+    let (status_text, status_color) = match &app.state.app_update_state {
+        AppUpdateState::Idle => (
+            "支持双源静态清单自动检测与无感自举更新".to_string(),
+            colors.muted,
+        ),
+        AppUpdateState::Checking { .. } => ("正在联网检查最新版本...".to_string(), colors.muted),
+        AppUpdateState::UpToDate { .. } => (
+            format!("当前版本 v{} 已是最新版本", env!("CARGO_PKG_VERSION")),
+            colors.mint,
+        ),
+        AppUpdateState::Available(u) => (
+            format!("发现新版本 v{}，点击右侧按钮查看更新日志并下载", u.version),
+            colors.beak,
+        ),
+        AppUpdateState::Downloading {
+            update,
+            downloaded,
+            total,
+            ..
+        } => {
+            let pct = match total {
+                Some(t) if *t > 0 => ((*downloaded).saturating_mul(100) / *t).min(100),
+                _ => 0,
+            };
+            (
+                format!("正在下载 v{} 更新包（{pct}%）...", update.version),
+                colors.beak,
+            )
+        }
+        AppUpdateState::ReadyToInstall { update, .. } => (
+            format!("v{} 更新包已校验就绪，点击即可重启并更新", update.version),
+            colors.mint,
+        ),
+        AppUpdateState::Error { message, .. } => (message.clone(), colors.wattle),
+    };
+
+    let on_toggle_auto_update = cx.listener(|this, _, _, cx| {
+        this.toggle_auto_check_update(cx);
+    });
+    let auto_check_switch = animated_switch_pill(
+        "settings-toggle-auto-update",
+        app.state.config.auto_check_update,
+        "已开启",
+        "已关闭",
+        &colors,
+        window,
+        cx,
+        on_toggle_auto_update,
+    );
+
+    div()
+        .p(px(15.))
+        .rounded(px(14.))
+        .bg(colors.card)
+        .border_1()
+        .border_color(colors.border)
+        .flex()
+        .flex_col()
+        .gap(px(11.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(colors.text)
+                                .child(format!("Hatchy 晓基启动器 v{}", env!("CARGO_PKG_VERSION"))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(status_color)
+                                .child(status_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .when(has_modal_update, |row| {
+                            let btn_label = if is_ready {
+                                "立即重启并更新"
+                            } else if is_downloading {
+                                "查看下载进度"
+                            } else {
+                                "查看更新"
+                            };
+                            row.child(
+                                div()
+                                    .id("settings-open-update-modal")
+                                    .px(px(12.))
+                                    .py(px(5.))
+                                    .rounded(px(8.))
+                                    .bg(colors.accent)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(colors.accent_fg)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(colors.accent_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_update_modal(cx);
+                                    }))
+                                    .child(btn_label),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("settings-check-update")
+                                .px(px(11.))
+                                .py(px(5.))
+                                .rounded(px(8.))
+                                .bg(colors.sidebar)
+                                .border_1()
+                                .border_color(colors.border)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(px(11.5))
+                                .text_color(colors.text)
+                                .when(!checking && !is_downloading, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|s| s.bg(colors.card_hover))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.check_for_app_update(true, cx);
+                                        }))
+                                })
+                                .when(checking, |el| el.child(loading_spinner(colors.text)))
+                                .child(if checking {
+                                    "检查中..."
+                                } else {
+                                    "检查更新"
+                                }),
+                        ),
+                ),
+        )
+        .child(div().w_full().h(px(1.)).bg(colors.border))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.text)
+                                .child("启动时自动检查更新"),
+                        )
+                        .child(
+                            div().text_size(px(11.)).text_color(colors.muted).child(
+                                "每 12 小时在后台静默检查一次新版本，发现更新时在标题栏轻提醒",
+                            ),
+                        ),
+                )
+                .child(auto_check_switch),
         )
         .into_any_element()
 }

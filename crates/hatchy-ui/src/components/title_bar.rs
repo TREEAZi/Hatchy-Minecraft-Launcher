@@ -15,7 +15,7 @@ use hatchy_storage::ThemeMode;
 use crate::app::HatchyApp;
 use crate::components::motion::animated_theme_icon;
 use crate::components::pixel_art::pixel_chick_logo;
-use crate::state::AppRoute;
+use crate::state::{AppRoute, AppUpdateState};
 use crate::theme::hex;
 
 /// 渲染 Hatchy 定制无边框标题栏。
@@ -39,6 +39,22 @@ pub fn render_title_bar(
         .active_download
         .as_ref()
         .map(|snap| snap.pill_text());
+    let update_pill: Option<(String, bool)> = match &app.state.app_update_state {
+        AppUpdateState::Available(u) => Some((format!("发现新版本 v{}", u.version), false)),
+        AppUpdateState::Downloading {
+            downloaded, total, ..
+        } => {
+            let pct = match total {
+                Some(t) if *t > 0 => ((*downloaded).saturating_mul(100) / *t).min(100),
+                _ => 0,
+            };
+            Some((format!("更新下载中 {pct}%"), false))
+        }
+        AppUpdateState::ReadyToInstall { update, .. } => {
+            Some((format!("重启更新 v{}", update.version), true))
+        }
+        _ => None,
+    };
 
     let is_macos = cfg!(target_os = "macos");
     let is_windows = cfg!(target_os = "windows");
@@ -121,6 +137,41 @@ pub fn render_title_bar(
                 .flex_row()
                 .items_center()
                 .gap(px(8.))
+                .when_some(update_pill, |this, (text, is_ready)| {
+                    this.child(
+                        div()
+                            .id("titlebar-update-pill")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(10.))
+                            .py(px(3.))
+                            .rounded(px(999.))
+                            .bg(colors.card)
+                            .border_1()
+                            .border_color(if is_ready { colors.mint } else { colors.accent })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(colors.card_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_update_modal(cx);
+                            }))
+                            .child(
+                                div()
+                                    .w(px(7.))
+                                    .h(px(7.))
+                                    .rounded(px(999.))
+                                    .bg(if is_ready { colors.mint } else { colors.accent }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors.text)
+                                    .child(text),
+                            ),
+                    )
+                })
                 .when_some(download_pill, |this, text| {
                     this.child(
                         div()

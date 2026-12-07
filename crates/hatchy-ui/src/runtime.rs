@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,10 @@ use hatchy_core::platform::{
     is_mcmod_cache_stale, list_curseforge_mod_files_page, list_project_versions,
     list_project_versions_filtered, load_cached_mcmod_database, refresh_mcmod_database,
     search_curseforge_mods_page, search_modrinth_page,
+};
+use hatchy_core::updater::{
+    AvailableUpdate, DEFAULT_UPDATE_MANIFEST_URLS, UpdateDownloadProgress, check_for_update,
+    download_and_stage_update,
 };
 use hatchy_storage::{
     DownloadMirror, delete_refresh_token, delete_yggdrasil_token, load_refresh_token,
@@ -327,6 +331,18 @@ pub enum CoreCommand {
         cape_id: Option<String>,
         cache_dir: PathBuf,
     },
+    /// 检查启动器新版本（双源拉取静态 `latest.json`）
+    CheckAppUpdate {
+        manual: bool,
+        current_version: String,
+    },
+    /// 下载、SHA-256 校验并安全解压启动器更新包到 `.hatchy/updates/`
+    DownloadAppUpdate {
+        update: AvailableUpdate,
+        updates_dir: PathBuf,
+    },
+    /// 取消正在进行的启动器更新包下载
+    CancelAppUpdate,
 }
 
 /// 后台下载进度快照（供标题栏胶囊与下载安装详情页共享展示）。
@@ -572,6 +588,36 @@ pub enum CoreEvent {
         uuid: String,
         error: String,
     },
+    /// 启动器自动更新检查完成
+    AppUpdateChecked {
+        manual: bool,
+        update: Option<AvailableUpdate>,
+    },
+    /// 启动器自动更新检查失败
+    AppUpdateCheckFailed {
+        manual: bool,
+        error: String,
+    },
+    /// 启动器更新包下载/校验实时进度
+    AppUpdateDownloadProgress {
+        version: String,
+        progress: UpdateDownloadProgress,
+    },
+    /// 启动器更新包已通过 SHA-256 校验并安全解压就绪
+    AppUpdateReady {
+        update: AvailableUpdate,
+        stage_dir: PathBuf,
+        stage_exe: PathBuf,
+    },
+    /// 用户主动取消启动器更新下载
+    AppUpdateDownloadCancelled {
+        update: AvailableUpdate,
+    },
+    /// 启动器更新包下载、校验或解压失败
+    AppUpdateDownloadFailed {
+        update: AvailableUpdate,
+        error: String,
+    },
 }
 
 /// GPUI 与后台 Tokio 核心之间的跨线程桥接句柄。
@@ -652,6 +698,7 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
 
     let active_game: Arc<Mutex<Option<GameHandle>>> = Arc::new(Mutex::new(None));
     let active_download_ctrl: Arc<Mutex<Option<DownloadControl>>> = Arc::new(Mutex::new(None));
+    let active_update_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
     let active_mr_detail_req = Arc::new(AtomicU64::new(0));
     let active_cf_detail_req = Arc::new(AtomicU64::new(0));
     let shared_policy: Arc<RwLock<SharedResourcePolicy>> =
@@ -2640,6 +2687,125 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                         }
                     }
                 });
+            }
+            CoreCommand::CheckAppUpdate {
+                manual,
+                current_version,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let res = async {
+                        let client = build_http_client()?;
+                        check_for_update(&client, &current_version, DEFAULT_UPDATE_MANIFEST_URLS)
+                            .await
+                    }
+                    .await;
+
+                    match res {
+                        Ok(update) => {
+                            info!(
+                                manual,
+                                found_version = update.as_ref().map(|u| u.version.as_str()),
+                                "启动器更新检查完成"
+                            );
+                            let _ = tx
+                                .send(CoreEvent::AppUpdateChecked { manual, update })
+                                .await;
+                        }
+                        Err(err) => {
+                            warn!(manual, error = %err, "启动器更新检查失败");
+                            let _ = tx
+                                .send(CoreEvent::AppUpdateCheckFailed {
+                                    manual,
+                                    error: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::DownloadAppUpdate {
+                update,
+                updates_dir,
+            } => {
+                let tx = event_tx.clone();
+                let cancel_slot = Arc::clone(&active_update_cancel);
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                if let Ok(mut guard) = cancel_slot.lock()
+                    && let Some(prev) = guard.replace(Arc::clone(&cancel_flag))
+                {
+                    prev.store(true, Ordering::Relaxed);
+                }
+                tokio::spawn(async move {
+                    let version_for_cb = update.version.clone();
+                    let tx_progress = tx.clone();
+                    let res = async {
+                        let client = build_http_client()?;
+                        download_and_stage_update(
+                            &client,
+                            &update,
+                            &updates_dir,
+                            &cancel_flag,
+                            move |progress| {
+                                let _ =
+                                    tx_progress.try_send(CoreEvent::AppUpdateDownloadProgress {
+                                        version: version_for_cb.clone(),
+                                        progress,
+                                    });
+                            },
+                        )
+                        .await
+                    }
+                    .await;
+
+                    if let Ok(mut guard) = cancel_slot.lock()
+                        && guard
+                            .as_ref()
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &cancel_flag))
+                    {
+                        *guard = None;
+                    }
+
+                    match res {
+                        Ok(staged) => {
+                            info!(
+                                version = %staged.version,
+                                stage_dir = %staged.stage_dir.display(),
+                                "启动器更新包下载校验并解压就绪"
+                            );
+                            let _ = tx
+                                .send(CoreEvent::AppUpdateReady {
+                                    update,
+                                    stage_dir: staged.stage_dir,
+                                    stage_exe: staged.stage_exe,
+                                })
+                                .await;
+                        }
+                        Err(hatchy_core::CoreError::Cancelled) => {
+                            info!(version = %update.version, "用户取消了启动器更新下载");
+                            let _ = tx
+                                .send(CoreEvent::AppUpdateDownloadCancelled { update })
+                                .await;
+                        }
+                        Err(err) => {
+                            warn!(version = %update.version, error = %err, "启动器更新包下载或校验失败");
+                            let _ = tx
+                                .send(CoreEvent::AppUpdateDownloadFailed {
+                                    update,
+                                    error: err.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::CancelAppUpdate => {
+                if let Ok(mut guard) = active_update_cancel.lock()
+                    && let Some(flag) = guard.take()
+                {
+                    flag.store(true, Ordering::Relaxed);
+                    info!("已收到取消启动器更新下载请求");
+                }
             }
         }
     }
