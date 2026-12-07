@@ -412,7 +412,7 @@ pub fn render_update_modal(
                                     } else if bg_download_active {
                                         "更新包已就绪，请等待当前资源下载任务完成后再重启更新"
                                     } else {
-                                        "更新包已通过 SHA-256 校验，点击下方按钮将自动完成替换并重启"
+                                        "更新包已通过 SHA-256 校验，正在自动重启完成更新（也可点击下方按钮立即重启）"
                                     }),
                             )
                             .child(

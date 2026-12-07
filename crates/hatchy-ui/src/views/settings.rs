@@ -1693,7 +1693,7 @@ fn render_about_update_card(
                         )
                         .child(
                             div().text_size(px(11.)).text_color(colors.muted).child(
-                                "每 12 小时在后台静默检查一次新版本，发现更新时在标题栏轻提醒",
+                                "仅在程序启动时后台静默检查新版本，下载准备完毕后自动重启完成更新",
                             ),
                         ),
                 )

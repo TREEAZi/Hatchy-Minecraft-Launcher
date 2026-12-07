@@ -37,7 +37,7 @@ use hatchy_core::platform::{
     CurseForgeFile, CurseForgeModHit, ModrinthProjectType, ModrinthSearchHit, ModrinthVersion,
     builtin_curseforge_api_key, cached_icon_path, format_mod_filename_with_zh,
 };
-use hatchy_core::updater::{AUTO_UPDATE_CHECK_INTERVAL_SECS, normalize_version_str};
+use hatchy_core::updater::normalize_version_str;
 use hatchy_storage::{
     DownloadMirror, NewPlaytimeSession, PlaytimeRange, SkinModelVariant, StoredAccount,
     StoredAccountKind, ThemeMode, unix_now_secs,
@@ -436,12 +436,8 @@ impl HatchyApp {
             .detach();
         }
 
-        // 启动后后台静默检查更新（受 auto_check_update 开关与 12 小时冷却周期控制）
-        let should_auto_check = state.config.auto_check_update
-            && state.config.last_update_check_at.is_none_or(|last| {
-                unix_now_secs().saturating_sub(last) >= AUTO_UPDATE_CHECK_INTERVAL_SECS
-            });
-        if should_auto_check {
+        // 仅在程序启动时后台静默检查一次更新（运行期间不再自动轮询）
+        if state.config.auto_check_update {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let _ = this.update(cx, |app, cx| {
@@ -1998,16 +1994,21 @@ impl HatchyApp {
                     format!("[Updater/INFO] Hatchy v{ver} 更新包已通过 SHA-256 校验并解压就绪"),
                 );
                 let game_active = !matches!(self.state.launch_state, HatchLaunchState::Idle);
+                let bg_download_active =
+                    self.state.active_download.is_some() || self.state.java_download.is_some();
                 if game_active {
                     self.show_toast(
                         format!("Hatchy v{ver} 更新包已就绪，请退出游戏后再点击重启更新"),
                         cx,
                     );
-                } else {
+                } else if bg_download_active {
                     self.show_toast(
-                        format!("Hatchy v{ver} 更新包已就绪，点击「立即重启并更新」即可完成升级"),
+                        format!("Hatchy v{ver} 更新包已就绪，请等待当前下载完成后再重启更新"),
                         cx,
                     );
+                } else {
+                    // 准备完毕且无游戏/下载阻塞时，直接拉起自举更新器并重启
+                    self.restart_and_apply_update(cx);
                 }
             }
             CoreEvent::AppUpdateDownloadCancelled { update } => {
