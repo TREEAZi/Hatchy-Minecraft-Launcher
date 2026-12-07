@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 16 16" shape-rendering="crispEdges">
+  <!-- 纯方块呆萌原版风 NeoForge 小狐狸像素图标（16x16，参考 v1 与 Minecraft 原版狐狸模型，无高光） -->
+  <rect x="2" y="1" width="3" height="1" fill="#6B2A10"/>
+  <rect x="11" y="1" width="3" height="1" fill="#6B2A10"/>
+  <rect x="2" y="2" width="1" height="1" fill="#6B2A10"/>
+  <rect x="3" y="2" width="1" height="1" fill="#EA6C1A"/>
+  <rect x="4" y="2" width="1" height="1" fill="#F3C69F"/>
+  <rect x="11" y="2" width="1" height="1" fill="#F3C69F"/>
+  <rect x="12" y="2" width="1" height="1" fill="#EA6C1A"/>
+  <rect x="13" y="2" width="1" height="1" fill="#6B2A10"/>
+  <rect x="2" y="3" width="1" height="1" fill="#6B2A10"/>
+  <rect x="3" y="3" width="2" height="1" fill="#EA6C1A"/>
+  <rect x="11" y="3" width="2" height="1" fill="#EA6C1A"/>
+  <rect x="13" y="3" width="1" height="1" fill="#6B2A10"/>
+  <rect x="1" y="4" width="14" height="1" fill="#EA6C1A"/>
+  <rect x="1" y="5" width="4" height="1" fill="#EA6C1A"/>
+  <rect x="5" y="5" width="6" height="1" fill="#D95E12"/>
+  <rect x="11" y="5" width="4" height="1" fill="#EA6C1A"/>
+  <rect x="1" y="6" width="14" height="1" fill="#EA6C1A"/>
+  <rect x="1" y="7" width="14" height="1" fill="#EA6C1A"/>
+  <rect x="1" y="8" width="2" height="1" fill="#EA6C1A"/>
+  <rect x="3" y="8" width="1" height="1" fill="#FFFFFF"/>
+  <rect x="4" y="8" width="2" height="1" fill="#262220"/>
+  <rect x="6" y="8" width="5" height="1" fill="#EA6C1A"/>
+  <rect x="11" y="8" width="2" height="1" fill="#262220"/>
+  <rect x="13" y="8" width="1" height="1" fill="#FFFFFF"/>
+  <rect x="14" y="8" width="1" height="1" fill="#EA6C1A"/>
+  <rect x="1" y="9" width="2" height="1" fill="#EA6C1A"/>
+  <rect x="3" y="9" width="1" height="1" fill="#FFFFFF"/>
+  <rect x="4" y="9" width="2" height="1" fill="#262220"/>
+  <rect x="6" y="9" width="5" height="1" fill="#EA6C1A"/>
+  <rect x="11" y="9" width="2" height="1" fill="#262220"/>
+  <rect x="13" y="9" width="1" height="1" fill="#FFFFFF"/>
+  <rect x="14" y="9" width="1" height="1" fill="#EA6C1A"/>
+  <rect x="1" y="10" width="5" height="1" fill="#FFFFFF"/>
+  <rect x="6" y="10" width="4" height="1" fill="#EA6C1A"/>
+  <rect x="10" y="10" width="5" height="1" fill="#FFFFFF"/>
+  <rect x="1" y="11" width="6" height="1" fill="#FFFFFF"/>
+  <rect x="7" y="11" width="2" height="1" fill="#262220"/>
+  <rect x="9" y="11" width="6" height="1" fill="#FFFFFF"/>
+  <rect x="1" y="12" width="4" height="1" fill="#EAE4DC"/>
+  <rect x="5" y="12" width="2" height="1" fill="#FFFFFF"/>
+  <rect x="7" y="12" width="2" height="1" fill="#262220"/>
+  <rect x="9" y="12" width="2" height="1" fill="#FFFFFF"/>
+  <rect x="11" y="12" width="4" height="1" fill="#EAE4DC"/>
+  <rect x="5" y="13" width="6" height="1" fill="#D6CEC4"/>
+</svg>

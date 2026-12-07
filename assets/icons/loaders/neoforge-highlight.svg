@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 16 16" shape-rendering="crispEdges">
+  <!-- 纯方块呆萌原版风 NeoForge 小狐狸像素图标（16x16，柔和高光版，不覆盖原文件） -->
+  <!-- 双耳外轮廓与柔和耳面受光 -->
+  <rect x="2" y="1" width="3" height="1" fill="#6B2A10"/>
+  <rect x="11" y="1" width="3" height="1" fill="#6B2A10"/>
+  <rect x="2" y="2" width="1" height="1" fill="#6B2A10"/>
+  <rect x="3" y="2" width="1" height="1" fill="#F4852E"/>
+  <rect x="4" y="2" width="1" height="1" fill="#F3C69F"/>
+  <rect x="11" y="2" width="1" height="1" fill="#F3C69F"/>
+  <rect x="12" y="2" width="1" height="1" fill="#F4852E"/>
+  <rect x="13" y="2" width="1" height="1" fill="#6B2A10"/>
+  <rect x="2" y="3" width="1" height="1" fill="#6B2A10"/>
+  <rect x="3" y="3" width="1" height="1" fill="#F4852E"/>
+  <rect x="4" y="3" width="1" height="1" fill="#EA6C1A"/>
+  <rect x="11" y="3" width="1" height="1" fill="#EA6C1A"/>
+  <rect x="12" y="3" width="1" height="1" fill="#F4852E"/>
+  <rect x="13" y="3" width="1" height="1" fill="#6B2A10"/>
+  <!-- 额头顶面柔和高光过渡 -->
+  <rect x="1" y="4" width="2" height="1" fill="#EA6C1A"/>
+  <rect x="3" y="4" width="2" height="1" fill="#F4852E"/>
+  <rect x="5" y="4" width="6" height="1" fill="#FA9E4A"/>
+  <rect x="11" y="4" width="2" height="1" fill="#F4852E"/>
+  <rect x="13" y="4" width="2" height="1" fill="#EA6C1A"/>
+  <rect x="1" y="5" width="4" height="1" fill="#EA6C1A"/>
+  <rect x="5" y="5" width="6" height="1" fill="#F4852E"/>
+  <rect x="11" y="5" width="4" height="1" fill="#EA6C1A"/>
+  <rect x="1" y="6" width="14" height="1" fill="#EA6C1A"/>
+  <rect x="1" y="7" width="14" height="1" fill="#EA6C1A"/>
+  <!-- 双眼（保留原版外侧眼白与纯黑呆萌眼珠，无眼神高光） -->
+  <rect x="1" y="8" width="2" height="1" fill="#EA6C1A"/>
+  <rect x="3" y="8" width="1" height="1" fill="#FFFFFF"/>
+  <rect x="4" y="8" width="2" height="1" fill="#262220"/>
+  <rect x="6" y="8" width="5" height="1" fill="#EA6C1A"/>
+  <rect x="11" y="8" width="2" height="1" fill="#262220"/>
+  <rect x="13" y="8" width="1" height="1" fill="#FFFFFF"/>
+  <rect x="14" y="8" width="1" height="1" fill="#EA6C1A"/>
+  <rect x="1" y="9" width="2" height="1" fill="#EA6C1A"/>
+  <rect x="3" y="9" width="1" height="1" fill="#FFFFFF"/>
+  <rect x="4" y="9" width="2" height="1" fill="#262220"/>
+  <rect x="6" y="9" width="5" height="1" fill="#EA6C1A"/>
+  <rect x="11" y="9" width="2" height="1" fill="#262220"/>
+  <rect x="13" y="9" width="1" height="1" fill="#FFFFFF"/>
+  <rect x="14" y="9" width="1" height="1" fill="#EA6C1A"/>
+  <!-- 白色颊毛与小鼻梁高光 -->
+  <rect x="1" y="10" width="5" height="1" fill="#FFFFFF"/>
+  <rect x="6" y="10" width="1" height="1" fill="#EA6C1A"/>
+  <rect x="7" y="10" width="2" height="1" fill="#FA9E4A"/>
+  <rect x="9" y="10" width="1" height="1" fill="#EA6C1A"/>
+  <rect x="10" y="10" width="5" height="1" fill="#FFFFFF"/>
+  <!-- 鼻头左上 1px 微光与下巴阴影 -->
+  <rect x="1" y="11" width="6" height="1" fill="#FFFFFF"/>
+  <rect x="7" y="11" width="1" height="1" fill="#4A4440"/>
+  <rect x="8" y="11" width="1" height="1" fill="#262220"/>
+  <rect x="9" y="11" width="6" height="1" fill="#FFFFFF"/>
+  <rect x="1" y="12" width="4" height="1" fill="#EAE4DC"/>
+  <rect x="5" y="12" width="2" height="1" fill="#FFFFFF"/>
+  <rect x="7" y="12" width="2" height="1" fill="#262220"/>
+  <rect x="9" y="12" width="2" height="1" fill="#FFFFFF"/>
+  <rect x="11" y="12" width="4" height="1" fill="#EAE4DC"/>
+  <rect x="5" y="13" width="6" height="1" fill="#D6CEC4"/>
+</svg>
