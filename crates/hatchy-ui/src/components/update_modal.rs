@@ -7,11 +7,12 @@
 //! - 支持「跳过此版本」与「稍后提醒」
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement, ParentElement,
+    AnyElement, Context, FontWeight, HighlightStyle, InteractiveElement, ParentElement,
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _, px,
-    relative,
+    relative, rems,
 };
 
 use crate::app::HatchyApp;
@@ -111,17 +112,25 @@ pub fn render_update_modal(
         "发现 Hatchy 新版本"
     };
 
-    let notes_lines: Vec<String> = if update.notes.trim().is_empty() {
-        vec!["本次更新包含功能优化与稳定性改进。".to_string()]
+    let notes_markdown = if update.notes.trim().is_empty() {
+        "本次更新包含功能优化与稳定性改进。".to_string()
     } else {
-        update
-            .notes
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(ToString::to_string)
-            .collect()
+        update.notes.trim().to_string()
     };
+
+    // 针对弹窗紧凑空间微调 Markdown 排版间距与标题字号
+    let notes_style = TextViewStyle::default()
+        .paragraph_gap(rems(0.45))
+        .heading_font_size(|level, _| match level {
+            1 => px(15.),
+            2 => px(14.),
+            3 => px(13.),
+            _ => px(12.5),
+        })
+        .inline_code(HighlightStyle {
+            background_color: Some(colors.card),
+            ..Default::default()
+        });
 
     let size_badge = if update.size > 0 {
         Some(format_bytes(update.size))
@@ -308,22 +317,21 @@ pub fn render_update_modal(
                             div()
                                 .id("update-modal-notes")
                                 .w_full()
-                                .max_h(px(180.))
+                                .max_h(px(210.))
                                 .overflow_y_scroll()
                                 .p(px(11.))
                                 .rounded(px(10.))
                                 .bg(colors.sidebar)
                                 .border_1()
                                 .border_color(colors.border)
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.))
-                                .children(notes_lines.into_iter().map(|line| {
-                                    div()
+                                .child(
+                                    TextView::markdown("update-modal-notes-md", notes_markdown)
+                                        .style(notes_style)
+                                        .selectable(true)
+                                        .w_full()
                                         .text_size(px(12.))
-                                        .text_color(colors.text)
-                                        .child(line)
-                                })),
+                                        .text_color(colors.text),
+                                ),
                         ),
                 )
                 // 4. 下载进度条（下载中显示）
