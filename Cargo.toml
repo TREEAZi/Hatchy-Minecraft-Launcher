@@ -1,0 +1,76 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/hatchy-core",
+    "crates/hatchy-storage",
+    "crates/hatchy-cli",
+    "crates/hatchy-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Hatchy Contributors"]
+license = "MIT OR Apache-2.0"
+repository = ""
+rust-version = "1.89"
+
+[workspace.dependencies]
+# 内部工作区 Crate
+hatchy-core = { path = "crates/hatchy-core" }
+hatchy-storage = { path = "crates/hatchy-storage" }
+
+# 异步运行时与并发通道
+tokio = { version = "1", features = ["full"] }
+async-channel = "2"
+smallvec = "1"
+
+# GPUI 原生 GUI 套件（锁定兼容的 gpui + gpui-component + assets 组合）
+gpui-kit = "=0.9.1"
+
+# 网络请求（启用 rustls-tls，避免跨平台 OpenSSL 依赖）
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+
+# 序列化与配置
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# 压缩、图像与哈希校验
+zip = { version = "2", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+flate2 = "1"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+
+# 系统钥匙串、注册表与路径
+keyring = "4"
+directories = "6"
+winreg = "0.55"
+junction = "1"
+sysinfo = "0.31.4"
+
+# 错误处理与日志
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "time"] }
+
+# 命令行解析与终端进度条（供 hatchy-cli 使用）
+clap = { version = "4", features = ["derive"] }
+indicatif = "0.17"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+
+# Debug 开发构建优化：保留完整 debuginfo 与 debug_assertions，同时大幅缩小栈帧并让 GPUI / 3D 渲染流畅不卡顿
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
