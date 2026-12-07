@@ -1691,11 +1691,9 @@ fn render_about_update_card(
                                 .text_color(colors.text)
                                 .child("启动时自动检查更新"),
                         )
-                        .child(
-                            div().text_size(px(11.)).text_color(colors.muted).child(
-                                "仅在程序启动时后台静默检查新版本，下载准备完毕后自动重启完成更新",
-                            ),
-                        ),
+                        .child(div().text_size(px(11.)).text_color(colors.muted).child(
+                            "仅在程序启动时后台静默检查新版本，下载准备完毕后自动重启完成更新",
+                        )),
                 )
                 .child(auto_check_switch),
         )
