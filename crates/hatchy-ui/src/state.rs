@@ -56,10 +56,10 @@ pub struct VersionContentSnapshot {
 pub enum AppRoute {
     #[default]
     Home,
-    Instances,
-    Download,
     Playtime,
     Wardrobe,
+    Instances,
+    Download,
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     Logs,
     Settings,
