@@ -11,7 +11,6 @@ version = "0.1.0"
 edition = "2024"
 authors = ["Hatchy Contributors"]
 license = "MIT OR Apache-2.0"
-repository = ""
 rust-version = "1.89"
 
 [workspace.dependencies]
@@ -39,14 +38,11 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # 压缩、图像与哈希校验
 zip = { version = "2", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
-flate2 = "1"
 md-5 = "0.10"
 sha1 = "0.10"
-sha2 = "0.10"
 
 # 系统钥匙串、注册表与路径
 keyring = "4"
-directories = "6"
 winreg = "0.55"
 junction = "1"
 sysinfo = "0.31.4"
@@ -56,10 +52,6 @@ thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "time"] }
-
-# 命令行解析与终端进度条（供 hatchy-cli 使用）
-clap = { version = "4", features = ["derive"] }
-indicatif = "0.17"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

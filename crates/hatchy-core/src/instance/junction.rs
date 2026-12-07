@@ -592,8 +592,12 @@ fn resolve_final_target_dir(initial: &Path) -> Result<PathBuf> {
 }
 
 fn validate_no_cycle(link_abs: &Path, target_abs: &Path) -> Result<()> {
-    let link_norm = comparable_path_key(link_abs);
-    let target_norm = comparable_path_key(target_abs);
+    // 对联接点与目标路径均规范化其已存在祖先（展开 Windows 8.3 短路径如 RUNNER~1 与上层符号链接），
+    // 确保两端处于同一真实路径空间后再做自链接与父子循环校验。
+    let link_canonical = canonicalize_link_location(link_abs);
+    let target_canonical = canonicalize_existing_ancestor(target_abs);
+    let link_norm = comparable_path_key(&link_canonical);
+    let target_norm = comparable_path_key(&target_canonical);
     if link_norm == target_norm {
         return Err(CoreError::Instance("不能将目录链接到其自身".into()));
     }
@@ -610,10 +614,45 @@ fn validate_no_cycle(link_abs: &Path, target_abs: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 跨平台规范化比对两个目录路径是否指向同一位置（兼容斜杠方向、大小写与 `\\?\` 前缀）。
+/// 规范化联接点自身所在物理位置：若联接点已存在且为 Junction/符号链接，仅规范化其父目录，
+/// 避免把联接点本身穿透解析成旧目标；否则展开其最深已存在祖先目录（兼容 Windows 8.3 短路径）。
+fn canonicalize_link_location(link_abs: &Path) -> PathBuf {
+    if is_junction_or_symlink(link_abs)
+        && let Some(parent) = link_abs.parent()
+        && let Some(name) = link_abs.file_name()
+    {
+        return canonicalize_existing_ancestor(parent).join(name);
+    }
+    canonicalize_existing_ancestor(link_abs)
+}
+
+/// 向上回溯至最深的已存在祖先目录执行 `canonicalize`，再将尚未创建的后代路径组件拼接还原。
+fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path.to_path_buf();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return normalize_windows_device_prefix(path);
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return normalize_windows_device_prefix(path);
+        };
+        cur = parent.to_path_buf();
+    }
+    let mut resolved = std::fs::canonicalize(&cur)
+        .map(|p| normalize_windows_device_prefix(&p))
+        .unwrap_or_else(|_| normalize_windows_device_prefix(&cur));
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
+/// 跨平台规范化比对两个目录路径是否指向同一位置（兼容斜杠方向、大小写、8.3 短路径与 `\\?\` 前缀）。
 pub fn paths_point_to_same_dir(a: &Path, b: &Path) -> bool {
-    let a_res = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
-    let b_res = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    let a_res = canonicalize_existing_ancestor(a);
+    let b_res = canonicalize_existing_ancestor(b);
     paths_equivalent(&a_res, &b_res)
 }
 
@@ -805,17 +844,34 @@ mod tests {
         let dir_sub = dir_a.join("sub");
         std::fs::create_dir_all(&dir_sub).unwrap();
 
-        assert!(
-            create_resource_junction(&dir_a, &dir_a, ExistingDirStrategy::AbortIfNonEmpty).is_err()
-        );
-        assert!(
+        let err_self =
+            create_resource_junction(&dir_a, &dir_a, ExistingDirStrategy::AbortIfNonEmpty)
+                .unwrap_err()
+                .to_string();
+        assert!(err_self.contains("自身"), "意外错误信息：{err_self}");
+
+        let err_child =
             create_resource_junction(&dir_a, &dir_sub, ExistingDirStrategy::AbortIfNonEmpty)
-                .is_err()
-        );
-        assert!(
+                .unwrap_err()
+                .to_string();
+        assert!(err_child.contains("循环"), "意外错误信息：{err_child}");
+
+        let err_parent =
             create_resource_junction(&dir_sub, &dir_a, ExistingDirStrategy::AbortIfNonEmpty)
-                .is_err()
-        );
+                .unwrap_err()
+                .to_string();
+        assert!(err_parent.contains("循环"), "意外错误信息：{err_parent}");
+
+        // 即使目标子目录尚未创建，也必须提前拦截子链父循环
+        let dir_nested_new = dir_sub.join("deep").join("new_link");
+        let err_nested = create_resource_junction(
+            &dir_nested_new,
+            &dir_a,
+            ExistingDirStrategy::AbortIfNonEmpty,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_nested.contains("循环"), "意外错误信息：{err_nested}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
