@@ -7,6 +7,10 @@ authors.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[[bin]]
+name = "hatchy"
+path = "src/main.rs"
+
 [dependencies]
 anyhow.workspace = true
 async-channel.workspace = true

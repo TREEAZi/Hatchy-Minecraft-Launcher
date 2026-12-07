@@ -7,7 +7,7 @@ fn main() {
     // 提升至 8 MB（与 macOS / Linux 主线程默认栈齐平，也是 GPUI/Zed 官方推荐配置）。
     #[cfg(target_os = "windows")]
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        println!("cargo:rustc-link-arg-bin=hatchy-ui=/STACK:8388608");
+        println!("cargo:rustc-link-arg-bin=hatchy=/STACK:8388608");
     }
 
     #[cfg(target_os = "windows")]
@@ -59,8 +59,8 @@ BEGIN
             VALUE "CompanyName", "Hatchy Project"
             VALUE "FileDescription", "Hatchy Minecraft Launcher"
             VALUE "FileVersion", "0.1.0"
-            VALUE "InternalName", "hatchy-ui"
-            VALUE "OriginalFilename", "hatchy-ui.exe"
+            VALUE "InternalName", "hatchy"
+            VALUE "OriginalFilename", "hatchy.exe"
             VALUE "ProductName", "Hatchy"
             VALUE "ProductVersion", "0.1.0"
         END
@@ -92,7 +92,7 @@ END
         && st.success()
         && res_file.is_file()
     {
-        println!("cargo:rustc-link-arg-bin=hatchy-ui={}", res_file.display());
+        println!("cargo:rustc-link-arg-bin=hatchy={}", res_file.display());
     }
 }
 

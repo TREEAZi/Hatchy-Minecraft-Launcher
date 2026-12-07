@@ -43,7 +43,7 @@ pub fn init_launcher_logging() -> PathBuf {
         cleanup_expired_logs(&logs_dir, DEFAULT_LOG_RETENTION_DAYS, DEFAULT_MAX_LOG_FILES);
 
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("hatchy_ui=info,hatchy_core=info,hatchy_storage=info"));
+        .unwrap_or_else(|_| EnvFilter::new("hatchy=info,hatchy_core=info,hatchy_storage=info"));
 
     let file_writer = DailyLogMakeWriter::new(
         logs_dir.clone(),
