@@ -1,0 +1,29 @@
+[package]
+name = "hatchy-core"
+description = "Hatchy Minecraft 启动器核心引擎（零 GUI 依赖）"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+image.workspace = true
+md-5.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sysinfo.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+zip.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+junction.workspace = true
+winreg.workspace = true
+
+[lints]
+workspace = true
