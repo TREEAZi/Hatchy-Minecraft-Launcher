@@ -34,5 +34,6 @@ desktop.ini
 .env.local
 /.cargo/config.toml
 
-# 文档
+# 文档与本地 CLI 调试模块
 /docs
+/crates/hatchy-cli

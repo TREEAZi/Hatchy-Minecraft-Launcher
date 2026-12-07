@@ -3,7 +3,6 @@ resolver = "3"
 members = [
     "crates/hatchy-core",
     "crates/hatchy-storage",
-    "crates/hatchy-cli",
     "crates/hatchy-ui",
 ]
 

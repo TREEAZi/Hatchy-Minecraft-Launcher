@@ -30,14 +30,13 @@ jobs:
         env:
           HATCHY_MS_CLIENT_ID: ${{ secrets.HATCHY_MS_CLIENT_ID }}
           HATCHY_CURSEFORGE_API_KEY: ${{ secrets.HATCHY_CURSEFORGE_API_KEY }}
-        run: cargo build --release -p hatchy-ui -p hatchy-cli
+        run: cargo build --release -p hatchy-ui
 
       - name: Package portable archive
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/Hatchy-windows-x86_64 | Out-Null
           Copy-Item target/release/hatchy-ui.exe dist/Hatchy-windows-x86_64/Hatchy.exe
-          Copy-Item target/release/hatchy-cli.exe dist/Hatchy-windows-x86_64/hatchy-cli.exe
           Copy-Item README.md dist/Hatchy-windows-x86_64/README.md -ErrorAction SilentlyContinue
           Compress-Archive -Path dist/Hatchy-windows-x86_64/* -DestinationPath dist/Hatchy-windows-x86_64.zip -Force
 
