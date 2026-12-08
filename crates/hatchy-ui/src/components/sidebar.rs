@@ -292,10 +292,10 @@ fn render_global_sidebar(
     // 计算当前激活导航项在可见列表中的索引（每行 38px + 4px 间距 = 42px）
     let active_idx: usize = match active_route {
         AppRoute::Home => 0,
-        AppRoute::Instances => 1,
-        AppRoute::Download => 2,
-        AppRoute::Playtime => 3,
-        AppRoute::Wardrobe => 4,
+        AppRoute::Playtime => 1,
+        AppRoute::Wardrobe => 2,
+        AppRoute::Instances => 3,
+        AppRoute::Download => 4,
         #[cfg(debug_assertions)]
         AppRoute::Logs => 5,
         #[cfg(not(debug_assertions))]
@@ -476,28 +476,6 @@ fn render_global_sidebar(
                             cx,
                         ))
                         .child(nav_item(
-                            "nav-instances",
-                            "实例管理",
-                            IconName::Folder,
-                            AppRoute::Instances,
-                            active_route,
-                            Some((version_count, colors.accent_soft, colors.text)),
-                            false,
-                            app,
-                            cx,
-                        ))
-                        .child(nav_item(
-                            "nav-download",
-                            "下载中心",
-                            IconName::ArrowDown,
-                            AppRoute::Download,
-                            active_route,
-                            None,
-                            has_bg_download,
-                            app,
-                            cx,
-                        ))
-                        .child(nav_item(
                             "nav-playtime",
                             "游戏时间",
                             IconName::Zap,
@@ -516,6 +494,28 @@ fn render_global_sidebar(
                             active_route,
                             None,
                             false,
+                            app,
+                            cx,
+                        ))
+                        .child(nav_item(
+                            "nav-instances",
+                            "实例管理",
+                            IconName::Folder,
+                            AppRoute::Instances,
+                            active_route,
+                            Some((version_count, colors.accent_soft, colors.text)),
+                            false,
+                            app,
+                            cx,
+                        ))
+                        .child(nav_item(
+                            "nav-download",
+                            "下载中心",
+                            IconName::ArrowDown,
+                            AppRoute::Download,
+                            active_route,
+                            None,
+                            has_bg_download,
                             app,
                             cx,
                         ));
