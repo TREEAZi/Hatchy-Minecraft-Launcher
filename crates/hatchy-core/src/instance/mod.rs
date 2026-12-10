@@ -81,7 +81,10 @@ pub fn detect_default_minecraft_dirs() -> Vec<PathBuf> {
         if !dir.is_dir() {
             continue;
         }
-        if found.iter().any(|existing| paths_point_to_same_dir(existing, &dir)) {
+        if found
+            .iter()
+            .any(|existing| paths_point_to_same_dir(existing, &dir))
+        {
             continue;
         }
         found.push(dir);

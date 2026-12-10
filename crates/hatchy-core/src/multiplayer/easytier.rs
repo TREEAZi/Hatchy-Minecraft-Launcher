@@ -144,7 +144,10 @@ fn extract_embedded_easytier(runtime_dir: &Path, bin_name: &str) -> Result<PathB
         )));
     }
     fs::write(&stamp_path, &expected_hash)?;
-    info!("已从单文件内嵌数据释放 EasyTier 运行时至 {}", target_exe.display());
+    info!(
+        "已从单文件内嵌数据释放 EasyTier 运行时至 {}",
+        target_exe.display()
+    );
     Ok(target_exe)
 }
 
@@ -224,7 +227,8 @@ pub fn parse_peer_tcp_target(peer_url: &str) -> Option<String> {
 async fn probe_peer_tcp_rtt(peer_url: &str) -> Option<u32> {
     let host_port = parse_peer_tcp_target(peer_url)?;
     let start = Instant::now();
-    let res = tokio::time::timeout(Duration::from_millis(1800), TcpStream::connect(&host_port)).await;
+    let res =
+        tokio::time::timeout(Duration::from_millis(1800), TcpStream::connect(&host_port)).await;
     match res {
         Ok(Ok(_)) => Some(start.elapsed().as_millis().min(u32::MAX as u128) as u32),
         _ => None,
@@ -441,11 +445,7 @@ impl EasyTierProcess {
     pub fn try_wait_exited(&mut self) -> Option<String> {
         match self.child.try_wait() {
             Ok(Some(status)) => {
-                let detail = self
-                    .last_error_line
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone());
+                let detail = self.last_error_line.lock().ok().and_then(|g| g.clone());
                 match detail {
                     Some(msg) => Some(format!(
                         "EasyTier 子进程意外退出（退出码: {status}）：{msg}"

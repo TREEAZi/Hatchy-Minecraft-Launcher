@@ -132,15 +132,16 @@ pub fn render_multiplayer_view(
             )
         });
 
-    let scroll_body = div()
-        .w_full()
-        .px(px(24.))
-        .py(px(18.))
-        .child(if let Some(room) = active_room {
-            render_connected_panel(app, &room, cx).into_any_element()
-        } else {
-            render_setup_panels(app, cx).into_any_element()
-        });
+    let scroll_body =
+        div()
+            .w_full()
+            .px(px(24.))
+            .py(px(18.))
+            .child(if let Some(room) = active_room {
+                render_connected_panel(app, &room, cx).into_any_element()
+            } else {
+                render_setup_panels(app, cx).into_any_element()
+            });
 
     div()
         .size_full()
@@ -713,7 +714,12 @@ fn render_host_setup_page(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
         .flex_row()
         .items_start()
         .gap(px(16.))
-        .child(div().flex_1().min_w(px(0.)).child(render_host_setup_card(app, cx)))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .child(render_host_setup_card(app, cx)),
+        )
         .child(
             div()
                 .w(px(268.))
@@ -1428,10 +1434,7 @@ fn render_security_card_wide(app: &HatchyApp) -> gpui_kit::Div {
         )
 }
 
-fn render_extra_ports_section(
-    app: &HatchyApp,
-    cx: &mut Context<HatchyApp>,
-) -> impl IntoElement {
+fn render_extra_ports_section(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl IntoElement {
     let colors = app.state.colors();
     let mp = &app.state.multiplayer;
     let expanded = mp.advanced_open;

@@ -42,9 +42,7 @@ fn embed_windows_resources() {
     };
 
     let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
-    let mut parts = pkg_ver
-        .split('.')
-        .map(|s| s.parse::<u16>().unwrap_or(0));
+    let mut parts = pkg_ver.split('.').map(|s| s.parse::<u16>().unwrap_or(0));
     let v_major = parts.next().unwrap_or(0);
     let v_minor = parts.next().unwrap_or(1);
     let v_patch = parts.next().unwrap_or(0);

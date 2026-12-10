@@ -109,7 +109,10 @@ impl SignalingClient {
         let resp = self
             .http
             .post(&url)
-            .header("X-Hatchy-Client", concat!("hatchy/", env!("CARGO_PKG_VERSION")))
+            .header(
+                "X-Hatchy-Client",
+                concat!("hatchy/", env!("CARGO_PKG_VERSION")),
+            )
             .json(req)
             .send()
             .await
@@ -136,7 +139,10 @@ impl SignalingClient {
         let resp = self
             .http
             .post(&url)
-            .header("X-Hatchy-Client", concat!("hatchy/", env!("CARGO_PKG_VERSION")))
+            .header(
+                "X-Hatchy-Client",
+                concat!("hatchy/", env!("CARGO_PKG_VERSION")),
+            )
             .json(&body)
             .send()
             .await
@@ -160,7 +166,10 @@ impl SignalingClient {
         let resp = self
             .http
             .post(&url)
-            .header("X-Hatchy-Client", concat!("hatchy/", env!("CARGO_PKG_VERSION")))
+            .header(
+                "X-Hatchy-Client",
+                concat!("hatchy/", env!("CARGO_PKG_VERSION")),
+            )
             .json(&body)
             .send()
             .await
@@ -178,7 +187,10 @@ impl SignalingClient {
         let _ = self
             .http
             .delete(&url)
-            .header("X-Hatchy-Client", concat!("hatchy/", env!("CARGO_PKG_VERSION")))
+            .header(
+                "X-Hatchy-Client",
+                concat!("hatchy/", env!("CARGO_PKG_VERSION")),
+            )
             .header("X-Host-Token", host_token)
             .json(&body)
             .send()

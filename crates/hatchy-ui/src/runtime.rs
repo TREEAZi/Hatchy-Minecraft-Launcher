@@ -641,7 +641,9 @@ pub enum CoreEvent {
     /// 房主守卫实时指标更新（在线玩家与非法连接拦截数）
     MultiplayerHostMetricsUpdated(HostGuardMetrics),
     /// 联机会话已断开或主动退出
-    MultiplayerDisconnected { reason: Option<String> },
+    MultiplayerDisconnected {
+        reason: Option<String>,
+    },
     /// 建房或加房失败
     MultiplayerFailed(String),
 }
@@ -2848,10 +2850,7 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                 }
             }
             CoreCommand::StartLanDiscovery => {
-                let already_running = active_lan_stop
-                    .lock()
-                    .map(|g| g.is_some())
-                    .unwrap_or(false);
+                let already_running = active_lan_stop.lock().map(|g| g.is_some()).unwrap_or(false);
                 if !already_running {
                     match spawn_lan_discovery_listener() {
                         Ok((stop_tx, mut worlds_rx)) => {

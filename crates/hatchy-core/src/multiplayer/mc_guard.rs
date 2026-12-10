@@ -303,7 +303,9 @@ pub struct McHandshake {
 }
 
 /// 严格校验一个完整的 Minecraft Java Handshake 数据包负载（不含外层长度前缀）。
-pub fn parse_mc_handshake_payload(payload: &[u8]) -> std::result::Result<McHandshake, &'static str> {
+pub fn parse_mc_handshake_payload(
+    payload: &[u8],
+) -> std::result::Result<McHandshake, &'static str> {
     let (packet_id, mut pos) = read_varint(payload)?;
     if packet_id != 0x00 {
         return Err("首个数据包不是 MC Handshake (0x00)");
@@ -556,10 +558,7 @@ impl HostGuardHub {
     }
 
     fn current_hmac_key(&self) -> Vec<u8> {
-        self.hmac_key
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.hmac_key.read().map(|g| g.clone()).unwrap_or_default()
     }
 
     /// 房主一键踢出并拉黑指定访客虚拟 IP，立即切断其主 MC 连接与所有附加端口通道。
@@ -703,9 +702,7 @@ pub async fn start_host_mc_guard(
 
     let (stop_tx, mut stop_rx) = watch::channel(false);
     tokio::spawn(async move {
-        info!(
-            "主 MC 协议守卫已启动: 127.0.0.1:{guard_port} -> 127.0.0.1:{local_mc_port}"
-        );
+        info!("主 MC 协议守卫已启动: 127.0.0.1:{guard_port} -> 127.0.0.1:{local_mc_port}");
         loop {
             tokio::select! {
                 changed = stop_rx.changed() => {
@@ -1025,11 +1022,7 @@ async fn start_host_extra_tcp_guard(
     })
 }
 
-async fn copy_rate_limited_bidirectional(
-    a: &mut TcpStream,
-    b: &mut TcpStream,
-    bytes_per_sec: u64,
-) {
+async fn copy_rate_limited_bidirectional(a: &mut TcpStream, b: &mut TcpStream, bytes_per_sec: u64) {
     let (mut ar, mut aw) = a.split();
     let (mut br, mut bw) = b.split();
     let f1 = copy_rate_limited_oneway(&mut ar, &mut bw, bytes_per_sec);
@@ -1340,11 +1333,8 @@ pub fn spawn_guest_presence_beacon(
                 {
                     // 读取少量响应字节确保房主守卫已完成握手处理
                     let mut drain = [0u8; 64];
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        stream.read(&mut drain),
-                    )
-                    .await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), stream.read(&mut drain)).await;
                 }
             }
 
@@ -1383,11 +1373,14 @@ pub async fn start_guest_extra_bridge(
 ) -> Result<GuestExtraBridgeHandle> {
     match spec.protocol {
         ExtraPortProtocol::Tcp => {
-            let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, spec.service_port)).await {
+            let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, spec.service_port)).await
+            {
                 Ok(l) => l,
                 Err(_) => TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
                     .await
-                    .map_err(|e| CoreError::Multiplayer(format!("绑定访客附加 TCP 端口失败: {e}")))?,
+                    .map_err(|e| {
+                        CoreError::Multiplayer(format!("绑定访客附加 TCP 端口失败: {e}"))
+                    })?,
             };
             let bound_local_port = listener
                 .local_addr()
@@ -1435,11 +1428,14 @@ pub async fn start_guest_extra_bridge(
             })
         }
         ExtraPortProtocol::Udp => {
-            let local_sock = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, spec.service_port)).await {
+            let local_sock = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, spec.service_port)).await
+            {
                 Ok(s) => s,
                 Err(_) => UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
                     .await
-                    .map_err(|e| CoreError::Multiplayer(format!("绑定访客附加 UDP 端口失败: {e}")))?,
+                    .map_err(|e| {
+                        CoreError::Multiplayer(format!("绑定访客附加 UDP 端口失败: {e}"))
+                    })?,
             };
             let bound_local_port = local_sock
                 .local_addr()
@@ -1622,7 +1618,8 @@ mod tests {
             let mut ssh = TcpStream::connect((Ipv4Addr::LOCALHOST, guard.guard_port))
                 .await
                 .unwrap();
-            let hdr = encode_tcp_magic_header(&key, Ipv4Addr::new(10, 144, 144, 2), current_unix_secs());
+            let hdr =
+                encode_tcp_magic_header(&key, Ipv4Addr::new(10, 144, 144, 2), current_unix_secs());
             ssh.write_all(&hdr).await.unwrap();
             ssh.write_all(b"SSH-2.0-OpenSSH_9.0\r\n").await.unwrap();
             let mut resp = [0u8; 16];
@@ -1703,8 +1700,12 @@ mod tests {
         let pkt = wrap_udp_magic_datagram(&key, guest_ip, b"hello-voice");
         client.send_to(&pkt, guard_addr).await.unwrap();
         let mut rbuf = [0u8; 512];
-        let timeout_res = tokio::time::timeout(Duration::from_millis(200), client.recv_from(&mut rbuf)).await;
-        assert!(timeout_res.is_err(), "未进入 MC 游戏的访客不得使用附加 UDP 端口");
+        let timeout_res =
+            tokio::time::timeout(Duration::from_millis(200), client.recv_from(&mut rbuf)).await;
+        assert!(
+            timeout_res.is_err(),
+            "未进入 MC 游戏的访客不得使用附加 UDP 端口"
+        );
 
         // 注册活跃 MC 会话后再发 → 应正常收到语音回包
         hub.register_mc_session(guest_ip, Some("Alex".into()));

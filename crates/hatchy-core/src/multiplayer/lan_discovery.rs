@@ -67,8 +67,10 @@ pub fn format_mc_lan_announcement(motd: &str, port: u16) -> String {
 /// 启动本地 Minecraft 局域网广播监听任务。
 ///
 /// 返回一个停止信号发送端与实时世界列表接收通道；当停止信号触发或接收端被丢弃时自动退出。
-pub fn spawn_lan_discovery_listener()
--> Result<(watch::Sender<bool>, mpsc::UnboundedReceiver<Vec<LanWorldInfo>>)> {
+pub fn spawn_lan_discovery_listener() -> Result<(
+    watch::Sender<bool>,
+    mpsc::UnboundedReceiver<Vec<LanWorldInfo>>,
+)> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .map_err(|e| CoreError::Multiplayer(format!("创建 UDP 组播监听套接字失败: {e}")))?;
     socket
@@ -128,7 +130,9 @@ pub fn spawn_lan_discovery_listener()
 
             // 超过 6 秒未再收到广播则认为本地局域网世界已关闭
             let now = Instant::now();
-            seen.retain(|_, (_, last_seen)| now.duration_since(*last_seen) <= Duration::from_secs(6));
+            seen.retain(|_, (_, last_seen)| {
+                now.duration_since(*last_seen) <= Duration::from_secs(6)
+            });
 
             let mut snapshot: Vec<LanWorldInfo> = seen
                 .iter()

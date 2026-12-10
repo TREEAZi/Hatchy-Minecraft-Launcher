@@ -20,14 +20,15 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, ExternalPaths, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement, PathPromptOptions, Render,
-    ScrollStrategy, SharedString, Styled, Subscription, UniformListScrollHandle, Window, div,
+    InteractiveElement as _, IntoElement, ParentElement, PathPromptOptions, Render, ScrollStrategy,
+    SharedString, Styled, Subscription, UniformListScrollHandle, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use hatchy_core::auth::{
     Account, SkinTextureData, YggdrasilAuthSession, YggdrasilProfile,
     normalize_mojang_upload_skin_png, offline_uuid,
 };
+use hatchy_core::brief_ui_error;
 use hatchy_core::download::{set_global_http_proxy, validate_proxy_url};
 use hatchy_core::instance::{
     ExistingDirStrategy, ResourceLinkStatus, SharedResourceKind, VersionJavaMode, VersionSettings,
@@ -43,7 +44,6 @@ use hatchy_core::platform::{
     CurseForgeFile, CurseForgeModHit, ModrinthProjectType, ModrinthSearchHit, ModrinthVersion,
     builtin_curseforge_api_key, cached_icon_path, format_mod_filename_with_zh,
 };
-use hatchy_core::brief_ui_error;
 use hatchy_core::updater::{NormalStartupNotice, normalize_version_str, spawn_self_updater};
 use hatchy_storage::{
     DownloadMirror, IconPack, NewPlaytimeSession, PlaytimeRange, SkinModelVariant, StoredAccount,
@@ -305,9 +305,8 @@ impl HatchyApp {
             },
         ));
 
-        subscriptions.push(cx.subscribe(
-            &install_name_input,
-            |this, _, event: &InputEvent, _| {
+        subscriptions.push(
+            cx.subscribe(&install_name_input, |this, _, event: &InputEvent, _| {
                 if matches!(event, InputEvent::Change)
                     && !this.suppress_name_edit_flag
                     && let DownloadCoreStep::Configure {
@@ -317,8 +316,8 @@ impl HatchyApp {
                 {
                     *name_edited_manually = true;
                 }
-            },
-        ));
+            }),
+        );
 
         subscriptions.push(cx.subscribe(
             &modrinth_mc_ver_select,
@@ -6316,8 +6315,10 @@ impl HatchyApp {
             port_raw.parse::<u16>().ok()
         };
         let Some(local_mc_port) = port.filter(|&p| p >= 1024) else {
-            self.state.multiplayer.error =
-                Some("请先在游戏中开启「对局域网开放」，或手动输入有效的本地 MC 端口（1024~65535）".into());
+            self.state.multiplayer.error = Some(
+                "请先在游戏中开启「对局域网开放」，或手动输入有效的本地 MC 端口（1024~65535）"
+                    .into(),
+            );
             cx.notify();
             return;
         };

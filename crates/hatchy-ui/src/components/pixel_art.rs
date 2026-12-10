@@ -66,12 +66,9 @@ fn to_nearest_bgra_frame(
         pixel.swap(0, 2);
     }
     match delay_ms {
-        Some(ms) => image::Frame::from_parts(
-            upscaled,
-            0,
-            0,
-            image::Delay::from_numer_denom_ms(ms, 1),
-        ),
+        Some(ms) => {
+            image::Frame::from_parts(upscaled, 0, 0, image::Delay::from_numer_denom_ms(ms, 1))
+        }
         None => image::Frame::new(upscaled),
     }
 }
