@@ -581,13 +581,7 @@ fn detect_shader_mod_in_dir(version_dir: &Path) -> bool {
     false
 }
 
-/// 从版本 JSON 内容中智能推断基础 MC 版本号、模组加载器与 OptiFine 光影能力。
-///
-/// 兼容全部主流启动器与安装器格式：
-/// 1. Hatchy 自身写入的 `hatchyLoaderKind` / `hatchyLoaderVersion`
-/// 2. HMCL / PCL2 / Prism / MultiMC 的 `patches` 数组结构（`game` / `fabric` / `quilt` / `neoforge` / `forge` / `optifine`）
-/// 3. 现代 NeoForge / Forge（1.17+ `BootstrapLauncher`）的 `--fml.neoForgeVersion` / `--fml.forgeVersion` 启动参数
-/// 4. 经典 Fabric / Quilt / NeoForge / Forge 的 `mainClass`、`libraries` 与老版 `FMLTweaker`
+/// 从版本 JSON 文件路径中智能推断基础 MC 版本号、模组加载器与 OptiFine 光影能力。
 fn inspect_version_json(
     json_path: &Path,
     dir_name: &str,
@@ -595,10 +589,24 @@ fn inspect_version_json(
     let Ok(raw) = std::fs::read_to_string(json_path) else {
         return (dir_name.to_string(), LoaderKind::Vanilla, None, false);
     };
+    inspect_version_json_str(&raw, dir_name)
+}
+
+/// 从版本 JSON 原文字符串中智能推断基础 MC 版本号、模组加载器与 OptiFine 光影能力。
+///
+/// 兼容全部主流启动器与安装器格式：
+/// 1. Hatchy 自身写入的 `hatchyLoaderKind` / `hatchyLoaderVersion`
+/// 2. HMCL / PCL2 / Prism / MultiMC 的 `patches` 数组结构（`game` / `fabric` / `quilt` / `neoforge` / `forge` / `optifine`）
+/// 3. 现代 NeoForge / Forge（1.17+ `BootstrapLauncher`）的 `--fml.neoForgeVersion` / `--fml.forgeVersion` 启动参数
+/// 4. 经典 Fabric / Quilt / NeoForge / Forge 的 `mainClass`、`libraries` 与老版 `FMLTweaker`
+pub fn inspect_version_json_str(
+    raw: &str,
+    dir_name: &str,
+) -> (String, LoaderKind, Option<String>, bool) {
     let lower_raw = raw.to_ascii_lowercase();
     let has_optifine =
         lower_raw.contains("optifine") || dir_name.to_ascii_lowercase().contains("optifine");
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
         return (
             dir_name.to_string(),
             LoaderKind::Vanilla,

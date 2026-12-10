@@ -47,13 +47,15 @@ use hatchy_core::multiplayer::{
 };
 use hatchy_core::platform::{
     CurseForgeFile, CurseForgeModHit, LocalModUpdateInfo, MCMOD_CACHE_MAX_AGE_SECS, McmodDatabase,
-    ModrinthProjectType, ModrinthSearchHit, ModrinthVersion, apply_local_mod_update,
-    check_local_mods_updates, download_curseforge_file_with_dependencies, fetch_cached_remote_icon,
+    ModpackImportOptions, ModpackPreview, ModpackStageEvent, ModrinthProjectType,
+    ModrinthSearchHit, ModrinthVersion, RestrictedModInfo, apply_local_mod_update,
+    builtin_curseforge_api_key, check_local_mods_updates,
+    download_curseforge_file_with_dependencies, fetch_cached_remote_icon,
     fetch_curseforge_mods_by_ids, fetch_project_meta_map, fetch_project_slug_title_map,
-    import_mrpack, install_mod_version_with_dependencies, install_mod_with_dependencies,
-    is_mcmod_cache_stale, list_curseforge_mod_files_page, list_project_versions,
-    list_project_versions_filtered, load_cached_mcmod_database, refresh_mcmod_database,
-    search_curseforge_mods_page, search_modrinth_page,
+    import_modpack, import_mrpack, inspect_modpack, install_mod_version_with_dependencies,
+    install_mod_with_dependencies, is_mcmod_cache_stale, list_curseforge_mod_files_page,
+    list_project_versions, list_project_versions_filtered, load_cached_mcmod_database,
+    refresh_mcmod_database, search_curseforge_mods_page, search_modrinth_page,
 };
 use hatchy_core::updater::{
     AvailableUpdate, DEFAULT_UPDATE_MANIFEST_URLS, UpdateDownloadProgress, check_for_update,
@@ -190,10 +192,16 @@ pub enum CoreCommand {
         /// MC 百科词库快照（用于查询目标更新模组的中文译名）
         mcmod_db: Option<Arc<McmodDatabase>>,
     },
-    /// 从本地 `.mrpack` 文件导入为独立实例
-    ImportLocalMrpack {
-        mrpack_path: PathBuf,
+    /// 探测本地 `.mrpack` / `.zip` 整合包结构与元数据（供导入前预览确认弹窗展示）
+    InspectLocalModpack { pack_path: PathBuf },
+    /// 从本地 `.mrpack` / `.zip` 整合包文件统一导入为独立实例
+    ImportLocalModpack {
+        pack_path: PathBuf,
         game_dir: PathBuf,
+        custom_instance_name: String,
+        mc_version_override: Option<String>,
+        loader_kind_override: Option<LoaderKind>,
+        loader_version_override: Option<String>,
         mirror: DownloadMirror,
         concurrency: usize,
     },
@@ -424,6 +432,15 @@ pub enum CoreEvent {
         instance_name: String,
         downloaded_files: usize,
         skipped_files: usize,
+        /// CurseForge 等整合包中无法自动下载、需手动补齐的受限 Mod 清单
+        restricted_mods: Vec<RestrictedModInfo>,
+        /// 导入完成后的非致命提示信息
+        warnings: Vec<String>,
+    },
+    /// 本地整合包预览探测完成（成功返回摘要，失败返回明确中文错误）
+    LocalModpackInspected {
+        pack_path: PathBuf,
+        result: Result<ModpackPreview, String>,
     },
     InstallCancelled {
         instance_name: String,
@@ -979,6 +996,8 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                                     instance_name,
                                     downloaded_files: downloaded,
                                     skipped_files: skipped,
+                                    restricted_mods: Vec::new(),
+                                    warnings: Vec::new(),
                                 })
                                 .await;
                         }
@@ -1452,6 +1471,8 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                                     instance_name: inst_name,
                                     downloaded_files: 0,
                                     skipped_files: 0,
+                                    restricted_mods: Vec::new(),
+                                    warnings: Vec::new(),
                                 })
                                 .await;
                         }
@@ -1524,6 +1545,8 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                                     instance_name: inst_name,
                                     downloaded_files: 0,
                                     skipped_files: 0,
+                                    restricted_mods: Vec::new(),
+                                    warnings: Vec::new(),
                                 })
                                 .await;
                         }
@@ -1663,9 +1686,27 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                         .await;
                 });
             }
-            CoreCommand::ImportLocalMrpack {
-                mrpack_path,
+            CoreCommand::InspectLocalModpack { pack_path } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    let path_for_parse = pack_path.clone();
+                    let result =
+                        tokio::task::spawn_blocking(move || inspect_modpack(&path_for_parse))
+                            .await
+                            .map_err(|e| format!("解析整合包后台任务异常：{e}"))
+                            .and_then(|res| res.map_err(|e| e.to_string()));
+                    let _ = tx
+                        .send(CoreEvent::LocalModpackInspected { pack_path, result })
+                        .await;
+                });
+            }
+            CoreCommand::ImportLocalModpack {
+                pack_path,
                 game_dir,
+                custom_instance_name,
+                mc_version_override,
+                loader_kind_override,
+                loader_version_override,
                 mirror,
                 concurrency,
             } => {
@@ -1673,12 +1714,22 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                 let tx = event_tx.clone();
                 let policy_slot = shared_policy.clone();
                 tokio::spawn(async move {
+                    let display_name = if custom_instance_name.trim().is_empty() {
+                        pack_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("整合包")
+                            .to_string()
+                    } else {
+                        custom_instance_name.trim().to_string()
+                    };
+
                     let client = match build_http_client() {
                         Ok(c) => c,
                         Err(err) => {
                             let _ = tx
                                 .send(CoreEvent::InstallFailed {
-                                    instance_name: "mrpack".into(),
+                                    instance_name: display_name,
                                     error: err.to_string(),
                                 })
                                 .await;
@@ -1687,24 +1738,33 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                     };
                     let source = to_mirror_source(mirror);
                     let (dl_tx, dl_rx) = mpsc::unbounded_channel();
+                    let (stage_tx, stage_rx) = mpsc::unbounded_channel();
                     let ctrl = dl_guard.control();
-                    let bridge = spawn_download_progress_bridge(
-                        "导入整合包".into(),
-                        "正在解析并并发下载整合包内容...".into(),
+                    let bridge = spawn_modpack_progress_bridge(
+                        display_name.clone(),
                         dl_rx,
+                        stage_rx,
                         ctrl.clone(),
                         tx.clone(),
-                        false,
                     );
-                    let res = import_mrpack(
+                    let options = ModpackImportOptions {
+                        custom_instance_name: (!custom_instance_name.trim().is_empty())
+                            .then_some(custom_instance_name),
+                        mc_version_override,
+                        loader_kind_override,
+                        loader_version_override,
+                        curseforge_api_key: builtin_curseforge_api_key().map(str::to_string),
+                        concurrency,
+                    };
+                    let res = import_modpack(
                         &client,
                         &source,
-                        &mrpack_path,
+                        &pack_path,
                         &game_dir,
-                        None,
-                        concurrency,
+                        options,
                         Some(ctrl),
                         Some(dl_tx),
+                        Some(stage_tx),
                     )
                     .await;
                     let _ = bridge.await;
@@ -1712,10 +1772,9 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                     let _ = tx.send(CoreEvent::DownloadUpdated(None)).await;
 
                     match res {
-                        Ok(inst_name) => {
-                            // 钩子 2c：本地 .mrpack 导入完成后，自动为未自带文件的空/缺失资源目录建立 Junction
-                            let ver_dir = game_dir.join("versions").join(&inst_name);
-                            maybe_auto_link_version(&policy_slot, &ver_dir);
+                        Ok(report) => {
+                            // 钩子 2c：本地整合包导入完成后，自动为未自带文件的空/缺失资源目录建立 Junction
+                            maybe_auto_link_version(&policy_slot, &report.instance_dir);
                             let versions = scan_game_dir_versions(&game_dir);
                             let _ = tx
                                 .send(CoreEvent::GameDirScanned {
@@ -1726,9 +1785,11 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                             let _ = tx
                                 .send(CoreEvent::InstallCompleted {
                                     game_dir,
-                                    instance_name: inst_name,
-                                    downloaded_files: 0,
-                                    skipped_files: 0,
+                                    instance_name: report.instance_name,
+                                    downloaded_files: report.downloaded_files,
+                                    skipped_files: report.skipped_files,
+                                    restricted_mods: report.restricted_mods,
+                                    warnings: report.warnings,
                                 })
                                 .await;
                         }
@@ -1739,14 +1800,18 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                                 .await;
                             let _ = tx
                                 .send(CoreEvent::InstallCancelled {
-                                    instance_name: "mrpack".into(),
+                                    instance_name: display_name,
                                 })
                                 .await;
                         }
                         Err(err) => {
+                            let versions = scan_game_dir_versions(&game_dir);
+                            let _ = tx
+                                .send(CoreEvent::GameDirScanned { game_dir, versions })
+                                .await;
                             let _ = tx
                                 .send(CoreEvent::InstallFailed {
-                                    instance_name: "mrpack".into(),
+                                    instance_name: display_name,
                                     error: err.to_string(),
                                 })
                                 .await;
@@ -3826,6 +3891,202 @@ fn spawn_download_progress_bridge(
                             progress: stage_progress,
                         })
                         .await;
+                }
+            }
+        }
+    })
+}
+
+/// 整合包多阶段进度桥接器：合并 `ModpackStageEvent` 与底层 `DownloadEvent`，
+/// 平滑向 UI 推送阶段说明、百分比、文件计数与实时下载速度。
+fn spawn_modpack_progress_bridge(
+    instance_name: String,
+    mut dl_rx: mpsc::UnboundedReceiver<DownloadEvent>,
+    mut stage_rx: mpsc::UnboundedReceiver<ModpackStageEvent>,
+    control: DownloadControl,
+    ui_tx: Sender<CoreEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut stage_text = "正在探测并解析整合包清单...".to_string();
+        // 当前下载阶段占总进度的区间 [range_start, range_end]
+        let mut range_start: u8 = 5;
+        let mut range_end: u8 = 50;
+        let mut current_percent: u8 = 2;
+
+        let mut total_files = 0usize;
+        let mut done_files = 0usize;
+        let mut total_bytes = 0u64;
+        let mut processed_bytes = 0u64;
+        let mut window_downloaded_bytes = 0u64;
+        let mut window_start = Instant::now();
+        let mut current_speed_bps = 0u64;
+        let mut last_emit = Instant::now();
+
+        let mut dl_open = true;
+        let mut stage_open = true;
+
+        while dl_open || stage_open {
+            tokio::select! {
+                stage_ev = stage_rx.recv(), if stage_open => {
+                    let Some(ev) = stage_ev else {
+                        stage_open = false;
+                        continue;
+                    };
+                    match ev {
+                        ModpackStageEvent::Detecting => {
+                            stage_text = "1/5 正在探测整合包格式并解析清单...".to_string();
+                            current_percent = 2;
+                        }
+                        ModpackStageEvent::InstallingRuntime { mc_version, loader_label } => {
+                            stage_text = format!("2/5 正在安装 Minecraft {mc_version} 与 {loader_label}...");
+                            range_start = 5;
+                            range_end = 50;
+                            current_percent = current_percent.max(5);
+                            total_files = 0;
+                            done_files = 0;
+                            total_bytes = 0;
+                            processed_bytes = 0;
+                        }
+                        ModpackStageEvent::ResolvingCurseForge { total } => {
+                            stage_text = format!("3/5 正在通过 CurseForge 查询 {total} 个 Mod 下载信息...");
+                            current_percent = current_percent.max(52);
+                            current_speed_bps = 0;
+                            done_files = 0;
+                            total_files = total;
+                        }
+                        ModpackStageEvent::DownloadingMods { done, total } => {
+                            stage_text = format!("3/5 正在并发下载整合包 Mod 与资源（{done}/{total}）...");
+                            range_start = 55;
+                            range_end = 85;
+                            done_files = done;
+                            total_files = total;
+                            let sub_pct = if total > 0 {
+                                (done as u64).saturating_mul(100) / (total as u64)
+                            } else {
+                                100
+                            };
+                            current_percent = range_start
+                                .saturating_add(((sub_pct * u64::from(range_end - range_start)) / 100) as u8)
+                                .min(range_end);
+                        }
+                        ModpackStageEvent::ExtractingOverrides { done, total } => {
+                            stage_text = format!("4/5 正在解压覆盖整合包配置与内置文件（{done}/{total}）...");
+                            current_speed_bps = 0;
+                            done_files = done;
+                            total_files = total;
+                            let sub_pct = if total > 0 {
+                                (done as u64).saturating_mul(100) / (total as u64)
+                            } else {
+                                100
+                            };
+                            current_percent = 85u8
+                                .saturating_add(((sub_pct * 11) / 100) as u8)
+                                .min(96);
+                        }
+                        ModpackStageEvent::ApplyingSettings => {
+                            stage_text = "5/5 正在写入实例启动配置与内存参数...".to_string();
+                            current_speed_bps = 0;
+                            current_percent = current_percent.max(98);
+                        }
+                        ModpackStageEvent::Completed => {
+                            stage_text = "整合包导入完成".to_string();
+                            current_speed_bps = 0;
+                            current_percent = 100;
+                        }
+                    }
+
+                    let paused = control.is_paused();
+                    let _ = ui_tx
+                        .send(CoreEvent::DownloadUpdated(Some(DownloadTaskSnapshot {
+                            instance_name: instance_name.clone(),
+                            stage: stage_text.clone(),
+                            percent: current_percent,
+                            speed_bps: if paused { 0 } else { current_speed_bps },
+                            done_files,
+                            total_files,
+                            paused,
+                        })))
+                        .await;
+                    last_emit = Instant::now();
+                }
+                dl_ev = dl_rx.recv(), if dl_open => {
+                    let Some(ev) = dl_ev else {
+                        dl_open = false;
+                        continue;
+                    };
+                    match ev {
+                        DownloadEvent::Started {
+                            total_files: tf,
+                            total_bytes: tb,
+                        } => {
+                            total_files = tf.max(1);
+                            done_files = 0;
+                            total_bytes = tb;
+                            processed_bytes = 0;
+                        }
+                        DownloadEvent::FileSkipped { bytes, .. } => {
+                            done_files += 1;
+                            processed_bytes = processed_bytes.saturating_add(bytes);
+                        }
+                        DownloadEvent::FileProgress {
+                            downloaded_delta, ..
+                        } => {
+                            processed_bytes = processed_bytes.saturating_add(downloaded_delta);
+                            window_downloaded_bytes =
+                                window_downloaded_bytes.saturating_add(downloaded_delta);
+                        }
+                        DownloadEvent::FileCompleted { .. } => {
+                            done_files += 1;
+                        }
+                        DownloadEvent::Finished { .. } => {
+                            // 整合包导入可能经历多轮下载调度（先装核心，再下 Mod），不在此 break
+                            current_speed_bps = 0;
+                        }
+                        _ => {}
+                    }
+
+                    let elapsed = window_start.elapsed().as_secs_f64();
+                    if elapsed >= 0.4 {
+                        current_speed_bps = (window_downloaded_bytes as f64 / elapsed) as u64;
+                        window_downloaded_bytes = 0;
+                        window_start = Instant::now();
+                    }
+
+                    if last_emit.elapsed().as_millis() >= 120
+                        || (total_files > 0 && done_files >= total_files)
+                    {
+                        last_emit = Instant::now();
+                        let sub_pct = processed_bytes
+                            .saturating_mul(100)
+                            .checked_div(total_bytes)
+                            .unwrap_or_else(|| {
+                                if total_files > 0 {
+                                    (done_files as u64).saturating_mul(100) / (total_files as u64)
+                                } else {
+                                    0
+                                }
+                            })
+                            .min(100);
+                        let span = u64::from(range_end.saturating_sub(range_start));
+                        let mapped = range_start
+                            .saturating_add(((sub_pct * span) / 100) as u8)
+                            .min(range_end);
+                        current_percent = current_percent.max(mapped);
+
+                        let paused = control.is_paused();
+                        let speed = if paused { 0 } else { current_speed_bps };
+                        let _ = ui_tx
+                            .send(CoreEvent::DownloadUpdated(Some(DownloadTaskSnapshot {
+                                instance_name: instance_name.clone(),
+                                stage: stage_text.clone(),
+                                percent: current_percent,
+                                speed_bps: speed,
+                                done_files,
+                                total_files,
+                                paused,
+                            })))
+                            .await;
+                    }
                 }
             }
         }

@@ -22,8 +22,8 @@ use hatchy_core::multiplayer::{
     ActiveRoomSummary, ExtraPortProtocol, ExtraPortSpec, HostGuardMetrics, LanWorldInfo,
 };
 use hatchy_core::platform::{
-    CurseForgeFile, CurseForgeModHit, LocalModUpdateInfo, McmodDatabase, ModrinthProjectType,
-    ModrinthSearchHit, ModrinthVersion,
+    CurseForgeFile, CurseForgeModHit, LocalModUpdateInfo, McmodDatabase, ModpackPreview,
+    ModrinthProjectType, ModrinthSearchHit, ModrinthVersion, RestrictedModInfo,
 };
 use hatchy_core::system::{SystemMemoryInfo, query_system_memory};
 use hatchy_core::updater::AvailableUpdate;
@@ -239,7 +239,7 @@ pub enum DownloadCoreStep {
         /// 用户是否已手动编辑过实例名（未手动修改时切换加载器会自动更新命名）
         name_edited_manually: bool,
     },
-    /// Step 3：独立下载安装详情页（支持暂停/继续与取消）
+    /// Step 3：独立下载安装详情页（支持暂停/继续与取消，以及 CurseForge 受限 Mod 手动补齐清单）
     Installing {
         instance_name: String,
         mc_version: String,
@@ -253,7 +253,36 @@ pub enum DownloadCoreStep {
         finished: bool,
         cancelled: bool,
         error: Option<String>,
+        /// 安装完成后的实例隔离目录（用于受限 Mod 补齐页快捷打开）
+        instance_dir: Option<PathBuf>,
+        /// CurseForge 等整合包中无法自动下载、需手动补齐的受限 Mod 清单
+        restricted_mods: Vec<RestrictedModInfo>,
+        /// 导入完成后的非致命提示信息
+        import_warnings: Vec<String>,
     },
+}
+
+/// 本地整合包导入前预览确认弹窗状态。
+#[derive(Debug, Clone)]
+pub struct ModpackImportModalState {
+    /// 源整合包文件路径
+    pub pack_path: PathBuf,
+    /// 自动探测并解析出的整合包摘要
+    pub preview: ModpackPreview,
+    /// 当前选中的目标 Minecraft 版本号
+    pub selected_mc_version: Option<String>,
+    /// 当前选中的 Mod 加载器类型
+    pub selected_loader_kind: LoaderKind,
+    /// 当前选中的 Mod 加载器版本号
+    pub selected_loader_version: Option<String>,
+    /// 是否展开手动选择 MC 版本 / 加载器面板（通用包未识别时默认展开）
+    pub manual_runtime_open: bool,
+    /// 当前 MC 版本与加载器类型对应的可用加载器版本列表
+    pub available_loaders: Vec<LoaderVersionOption>,
+    /// 是否正在后台拉取加载器版本列表
+    pub loading_loaders: bool,
+    /// 加载器版本拉取失败时的错误提示
+    pub loader_error: Option<String>,
 }
 
 /// 版本独立管理模式下的左侧子页面标签。
@@ -670,6 +699,12 @@ pub struct AppState {
     pub updating_local_mods: bool,
     /// 当点击按钮检测到游戏目录为空时弹出的确认弹窗及挂起操作
     pub empty_game_dir_prompt: Option<PendingGameDirAction>,
+    /// 正在后台探测解析中的本地整合包路径（防重入）
+    pub inspecting_modpack_path: Option<PathBuf>,
+    /// 本地整合包导入前预览确认弹窗状态
+    pub modpack_import_modal: Option<ModpackImportModalState>,
+    /// 最近一次预览弹窗状态快照（供 `modal_presence` 离场动画期间保持内容可见）
+    pub last_modpack_import_modal: Option<ModpackImportModalState>,
     /// MC 百科开源映射词库（驱动中文译名前缀重命名与详情页 MC 百科直达按钮）
     pub mcmod_db: Option<Arc<McmodDatabase>>,
     /// 是否正在后台同步/刷新 MC 百科映射词库
@@ -941,6 +976,9 @@ impl AppState {
             checking_mod_updates: false,
             updating_local_mods: false,
             empty_game_dir_prompt: None,
+            inspecting_modpack_path: None,
+            modpack_import_modal: None,
+            last_modpack_import_modal: None,
             mcmod_db: None,
             mcmod_syncing: false,
             mcmod_error: None,

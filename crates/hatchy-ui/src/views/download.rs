@@ -1089,6 +1089,9 @@ fn render_step_installing(
         finished,
         cancelled,
         error,
+        instance_dir,
+        restricted_mods,
+        import_warnings,
     } = &app.state.download_core_step
     else {
         return div().into_any_element();
@@ -1266,6 +1269,251 @@ fn render_step_installing(
                             .text_size(px(12.))
                             .text_color(colors.wattle)
                             .child(format!("错误详情：{err}")),
+                    )
+                })
+                .when(*finished && !restricted_mods.is_empty(), |this| {
+                    let restricted_list = restricted_mods.clone();
+                    let count = restricted_list.len();
+                    let inst_dir_for_btn = instance_dir.clone();
+                    this.child(
+                        div()
+                            .p(px(12.))
+                            .rounded(px(12.))
+                            .bg(colors.sidebar)
+                            .border_1()
+                            .border_color(colors.accent)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                Icon::new(IconName::CircleAlert)
+                                                    .xsmall()
+                                                    .text_color(colors.beak),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(colors.text)
+                                                    .child(format!(
+                                                        "有 {count} 个受限 Mod 需手动下载补齐"
+                                                    )),
+                                            ),
+                                    )
+                                    .when_some(inst_dir_for_btn, |el, dir| {
+                                        el.child(
+                                            div()
+                                                .id("dl-open-instance-dir-btn")
+                                                .px(px(9.))
+                                                .py(px(4.))
+                                                .rounded(px(7.))
+                                                .bg(colors.card)
+                                                .border_1()
+                                                .border_color(colors.border)
+                                                .text_size(px(11.))
+                                                .text_color(colors.text)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(colors.card_hover))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_path_in_explorer(&dir, cx);
+                                                }))
+                                                .child("打开实例目录"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(colors.muted)
+                                    .child("其余 Mod 与配置已全部导入完成。以下项目因作者限制第三方自动分发，请点击打开下载页后放入对应文件夹："),
+                            )
+                            .child(
+                                div().max_h(px(210.)).overflow_hidden().child(
+                                    isolated_scroll_y(
+                                        "restricted-mods-scroll",
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.))
+                                            .pr(px(4.))
+                                            .children(restricted_list.into_iter().enumerate().map(
+                                                |(idx, item)| {
+                                                    let url = item.download_page_url.clone();
+                                                    let target_dir = item.target_dir.clone();
+                                                    let subdir_badge = format!("{}/", item.subdir);
+                                                    div()
+                                                        .p(px(9.))
+                                                        .rounded(px(9.))
+                                                        .bg(colors.card)
+                                                        .border_1()
+                                                        .border_color(colors.border)
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(8.))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w(px(0.))
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(2.))
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .flex_row()
+                                                                        .items_center()
+                                                                        .gap(px(6.))
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(px(12.))
+                                                                                .font_weight(
+                                                                                    FontWeight::SEMIBOLD,
+                                                                                )
+                                                                                .text_color(
+                                                                                    colors.text,
+                                                                                )
+                                                                                .truncate()
+                                                                                .child(
+                                                                                    item.mod_name,
+                                                                                ),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_shrink_0()
+                                                                                .px(px(5.))
+                                                                                .py(px(1.))
+                                                                                .rounded(px(5.))
+                                                                                .bg(colors.sidebar)
+                                                                                .text_size(px(10.))
+                                                                                .text_color(
+                                                                                    colors.muted,
+                                                                                )
+                                                                                .child(
+                                                                                    subdir_badge,
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(11.))
+                                                                        .text_color(colors.muted)
+                                                                        .truncate()
+                                                                        .child(format!(
+                                                                            "{} · {}",
+                                                                            item.file_name,
+                                                                            item.reason
+                                                                        )),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(6.))
+                                                                .child(
+                                                                    div()
+                                                                        .id((
+                                                                            "restricted-mod-open-url",
+                                                                            idx,
+                                                                        ))
+                                                                        .px(px(9.))
+                                                                        .py(px(4.))
+                                                                        .rounded(px(7.))
+                                                                        .bg(colors.accent)
+                                                                        .text_size(px(11.))
+                                                                        .font_weight(
+                                                                            FontWeight::BOLD,
+                                                                        )
+                                                                        .text_color(
+                                                                            colors.accent_fg,
+                                                                        )
+                                                                        .cursor_pointer()
+                                                                        .hover(|s| {
+                                                                            s.bg(
+                                                                                colors.accent_hover,
+                                                                            )
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.open_external_url(
+                                                                                    &url, cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .child("打开下载页"),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id((
+                                                                            "restricted-mod-open-dir",
+                                                                            idx,
+                                                                        ))
+                                                                        .px(px(9.))
+                                                                        .py(px(4.))
+                                                                        .rounded(px(7.))
+                                                                        .bg(colors.sidebar)
+                                                                        .border_1()
+                                                                        .border_color(colors.border)
+                                                                        .text_size(px(11.))
+                                                                        .text_color(colors.text)
+                                                                        .cursor_pointer()
+                                                                        .hover(|s| {
+                                                                            s.bg(colors.card_hover)
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                let _ = std::fs::create_dir_all(&target_dir);
+                                                                                this.open_path_in_explorer(
+                                                                                    &target_dir,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        ))
+                                                                        .child("打开目标文件夹"),
+                                                                ),
+                                                        )
+                                                },
+                                            )),
+                                    ),
+                                ),
+                            ),
+                    )
+                })
+                .when(*finished && !import_warnings.is_empty() && restricted_mods.is_empty(), |this| {
+                    let warns = import_warnings.clone();
+                    this.child(
+                        div()
+                            .p(px(10.))
+                            .rounded(px(10.))
+                            .bg(colors.sidebar)
+                            .border_1()
+                            .border_color(colors.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .children(warns.into_iter().map(|w| {
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(colors.muted)
+                                    .child(format!("• {w}"))
+                            })),
                     )
                 })
                 .child(
@@ -3670,7 +3918,7 @@ fn render_modpacks_tab(
                             this.browse_import_local_mrpack(cx);
                         }))
                         .child(Icon::new(IconName::FolderOpen).xsmall())
-                        .child("导入本地 .mrpack"),
+                        .child("导入本地整合包"),
                 ),
         )
         .child(render_project_hits_panel(app, hits_model))

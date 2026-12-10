@@ -44,7 +44,8 @@ pub fn render_empty_game_dir_modal(
             format!("创建或添加目录后，将自动开始导入整合包「{title}」。")
         }
         Some(PendingGameDirAction::ImportLocalMrpack { .. }) => {
-            "创建或添加目录后，将自动开始导入所选的本地 .mrpack 整合包。".to_string()
+            "创建或添加目录后，将自动解析所选的本地整合包（.mrpack / .zip）并打开导入预览。"
+                .to_string()
         }
         _ => "您可以自动创建系统默认目录，或手动选择磁盘上已有的 Minecraft 游戏目录。".to_string(),
     };

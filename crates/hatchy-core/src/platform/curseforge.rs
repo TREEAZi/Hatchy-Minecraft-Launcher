@@ -74,6 +74,18 @@ pub struct CurseForgeModSummary {
     pub icon_url: Option<String>,
 }
 
+/// CurseForge 模组/资源扩展元数据（用于整合包导入分类落盘与受限文件网页链接拼接）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurseForgeModDetail {
+    pub id: u64,
+    /// CurseForge 资源分类 ID：6=Mod, 12=ResourcePack, 6552=Shader, 17=World, 6945=DataPack
+    pub class_id: Option<u32>,
+    pub slug: String,
+    pub name: String,
+    pub website_url: Option<String>,
+    pub icon_url: Option<String>,
+}
+
 /// CurseForge 单个模组发布文件信息。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CurseForgeFile {
@@ -231,6 +243,8 @@ struct CfSearchResp {
 #[derive(Debug, Deserialize)]
 struct CfRawMod {
     id: u64,
+    #[serde(rename = "classId", default)]
+    class_id: Option<u32>,
     #[serde(default)]
     slug: String,
     #[serde(default)]
@@ -243,10 +257,18 @@ struct CfRawMod {
     authors: Vec<CfAuthor>,
     #[serde(default)]
     logo: Option<CfModLogo>,
+    #[serde(default)]
+    links: Option<CfModLinks>,
     #[serde(rename = "latestFilesIndexes", default)]
     latest_files_indexes: Vec<CfFileIndex>,
     #[serde(rename = "latestFiles", default)]
     latest_files: Vec<CfRawFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CfModLinks {
+    #[serde(rename = "websiteUrl", default)]
+    website_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -320,6 +342,53 @@ struct CfModsResp {
 struct CfGetModsReq<'a> {
     #[serde(rename = "modIds")]
     mod_ids: &'a [u64],
+}
+
+#[derive(Debug, Serialize)]
+struct CfGetFilesReq<'a> {
+    #[serde(rename = "fileIds")]
+    file_ids: &'a [u64],
+}
+
+#[derive(Debug, Deserialize)]
+struct CfFilesBatchResp {
+    #[serde(default)]
+    data: Vec<CfRawFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CfSingleFileResp {
+    data: CfRawFile,
+}
+
+fn raw_file_to_cf_file(f: CfRawFile) -> CurseForgeFile {
+    let sha1 = f
+        .hashes
+        .into_iter()
+        .find(|h| h.algo == 1 && !h.value.is_empty())
+        .map(|h| h.value);
+    let dependencies = f
+        .dependencies
+        .into_iter()
+        .filter(|d| d.mod_id > 0)
+        .map(|d| CurseForgeDependency {
+            mod_id: d.mod_id,
+            relation_type: d.relation_type,
+        })
+        .collect();
+    CurseForgeFile {
+        id: f.id,
+        mod_id: f.mod_id,
+        display_name: f.display_name,
+        file_name: f.file_name,
+        file_length: f.file_length,
+        release_type: f.release_type,
+        file_date: f.file_date,
+        download_url: f.download_url,
+        game_versions: f.game_versions,
+        sha1,
+        dependencies,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -627,6 +696,208 @@ pub async fn fetch_curseforge_mods_by_ids(
         }
     }
     map
+}
+
+/// 批量按 CurseForge `mod_id` 查询扩展元数据（含 `classId`、`slug` 与官方页面链接），供整合包分类落盘与受限 Mod 提示复用。
+pub async fn fetch_curseforge_mod_details_by_ids(
+    client: &reqwest::Client,
+    api_key: &str,
+    mod_ids: &[u64],
+) -> HashMap<u64, CurseForgeModDetail> {
+    let mut map = HashMap::new();
+    let key = api_key.trim();
+    if key.is_empty() || mod_ids.is_empty() {
+        return map;
+    }
+
+    let mut unique_ids: Vec<u64> = Vec::new();
+    let mut seen = HashSet::new();
+    for &id in mod_ids {
+        if id > 0 && seen.insert(id) {
+            unique_ids.push(id);
+        }
+    }
+
+    let url = format!("{CURSEFORGE_API_BASE}/mods");
+    for chunk in unique_ids.chunks(50) {
+        let Ok(resp) = client
+            .post(&url)
+            .header("x-api-key", key)
+            .header("Accept", "application/json")
+            .json(&CfGetModsReq { mod_ids: chunk })
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        if let Ok(parsed) = resp.json::<CfModsResp>().await {
+            for m in parsed.data {
+                let icon_url = m.logo.and_then(|logo| {
+                    logo.thumbnail_url
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| logo.url.filter(|s| !s.trim().is_empty()))
+                });
+                let website_url = m
+                    .links
+                    .and_then(|l| l.website_url)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                map.insert(
+                    m.id,
+                    CurseForgeModDetail {
+                        id: m.id,
+                        class_id: m.class_id,
+                        slug: m.slug,
+                        name: m.name,
+                        website_url,
+                        icon_url,
+                    },
+                );
+            }
+        }
+    }
+    map
+}
+
+/// 批量按 `file_id` 查询 CurseForge 文件元数据（`POST /v1/mods/files`），供 CurseForge 整合包解析下载链接与校验信息。
+pub async fn fetch_curseforge_files_by_ids(
+    client: &reqwest::Client,
+    api_key: &str,
+    file_ids: &[u64],
+) -> Result<HashMap<u64, CurseForgeFile>> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err(CoreError::Loader(
+            "当前构建未内置 CurseForge API Key，无法自动解析 CurseForge 整合包中的远程 Mod".into(),
+        ));
+    }
+
+    let mut map = HashMap::new();
+    if file_ids.is_empty() {
+        return Ok(map);
+    }
+
+    let mut unique_ids: Vec<u64> = Vec::new();
+    let mut seen = HashSet::new();
+    for &id in file_ids {
+        if id > 0 && seen.insert(id) {
+            unique_ids.push(id);
+        }
+    }
+
+    let url = format!("{CURSEFORGE_API_BASE}/mods/files");
+    for chunk in unique_ids.chunks(50) {
+        let resp = client
+            .post(&url)
+            .header("x-api-key", key)
+            .header("Accept", "application/json")
+            .json(&CfGetFilesReq { file_ids: chunk })
+            .send()
+            .await?;
+
+        if resp.status() == reqwest::StatusCode::FORBIDDEN
+            || resp.status() == reqwest::StatusCode::UNAUTHORIZED
+        {
+            let status = resp.status();
+            return Err(CoreError::Loader(format!(
+                "CurseForge API 鉴权未通过（HTTP {status}），无法查询整合包文件清单"
+            )));
+        }
+
+        let parsed: CfFilesBatchResp = resp.error_for_status()?.json().await?;
+        for raw in parsed.data {
+            let cf_file = raw_file_to_cf_file(raw);
+            map.insert(cf_file.id, cf_file);
+        }
+    }
+
+    Ok(map)
+}
+
+/// 单个按 `(mod_id, file_id)` 补查 CurseForge 文件元数据（用于批量接口漏返的归档文件兜底）。
+pub async fn fetch_curseforge_single_file(
+    client: &reqwest::Client,
+    api_key: &str,
+    mod_id: u64,
+    file_id: u64,
+) -> Option<CurseForgeFile> {
+    let key = api_key.trim();
+    if key.is_empty() || mod_id == 0 || file_id == 0 {
+        return None;
+    }
+    let url = format!("{CURSEFORGE_API_BASE}/mods/{mod_id}/files/{file_id}");
+    let resp = client
+        .get(&url)
+        .header("x-api-key", key)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let parsed: CfSingleFileResp = resp.json().await.ok()?;
+    Some(raw_file_to_cf_file(parsed.data))
+}
+
+/// 根据 CurseForge `classId` 与文件名决定在实例目录中的落盘子目录，防止资源包/光影被误放进 `mods/`。
+pub fn curseforge_class_id_to_subdir(class_id: Option<u32>, file_name: &str) -> &'static str {
+    match class_id {
+        Some(6) => "mods",
+        Some(12) => "resourcepacks",
+        Some(6552) => "shaderpacks",
+        Some(17) => "saves",
+        Some(6945) => "datapacks",
+        Some(4546) => "config",
+        _ => {
+            let lower = file_name.to_ascii_lowercase();
+            if lower.ends_with(".jar") {
+                "mods"
+            } else if lower.contains("shader") {
+                "shaderpacks"
+            } else if lower.ends_with(".zip") {
+                "resourcepacks"
+            } else {
+                "mods"
+            }
+        }
+    }
+}
+
+/// 构造 CurseForge 指定文件对应的官方下载网页链接（供受限 Mod 一键跳转手动下载）。
+pub fn curseforge_file_web_url(
+    detail: Option<&CurseForgeModDetail>,
+    project_id: u64,
+    file_id: u64,
+) -> String {
+    if let Some(d) = detail {
+        if let Some(web) = d
+            .website_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let trimmed = web.trim_end_matches('/');
+            return format!("{trimmed}/files/{file_id}");
+        }
+        let slug = d.slug.trim();
+        if !slug.is_empty() {
+            let section = match d.class_id {
+                Some(12) => "texture-packs",
+                Some(6552) => "shaders",
+                Some(17) => "worlds",
+                Some(6945) => "data-packs",
+                _ => "mc-mods",
+            };
+            return format!(
+                "https://www.curseforge.com/minecraft/{section}/{slug}/files/{file_id}"
+            );
+        }
+    }
+    format!("https://www.curseforge.com/projects/{project_id}/files/{file_id}")
 }
 
 /// 从候选 CurseForge 文件列表中，按 `candidate_mc_versions` 与 `target_loader` 优先级挑出最匹配的发布文件（同条件下 Release 优先）。

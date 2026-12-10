@@ -10,22 +10,28 @@ use crate::error::{CoreError, Result};
 
 pub mod curseforge;
 pub mod mcmod;
+pub mod modpack;
 pub mod modrinth;
 pub mod mrpack;
 
 pub use curseforge::{
-    BUILTIN_CURSEFORGE_API_KEY, CurseForgeDependency, CurseForgeFile, CurseForgeModHit,
-    CurseForgeModSummary, build_edge_cdn_url, builtin_curseforge_api_key,
-    curseforge_type_to_loader_slug, download_curseforge_file,
-    download_curseforge_file_with_dependencies, fetch_curseforge_mods_by_ids,
-    list_curseforge_mod_files, list_curseforge_mod_files_page, loader_to_curseforge_type,
-    normalize_curseforge_loader_tag, pick_best_matching_curseforge_file, search_curseforge_mods,
-    search_curseforge_mods_page,
+    BUILTIN_CURSEFORGE_API_KEY, CurseForgeDependency, CurseForgeFile, CurseForgeModDetail,
+    CurseForgeModHit, CurseForgeModSummary, build_edge_cdn_url, builtin_curseforge_api_key,
+    curseforge_class_id_to_subdir, curseforge_file_web_url, curseforge_type_to_loader_slug,
+    download_curseforge_file, download_curseforge_file_with_dependencies,
+    fetch_curseforge_files_by_ids, fetch_curseforge_mod_details_by_ids,
+    fetch_curseforge_mods_by_ids, fetch_curseforge_single_file, list_curseforge_mod_files,
+    list_curseforge_mod_files_page, loader_to_curseforge_type, normalize_curseforge_loader_tag,
+    pick_best_matching_curseforge_file, search_curseforge_mods, search_curseforge_mods_page,
 };
 pub use mcmod::{
     MCMOD_CACHE_MAX_AGE_SECS, McmodDatabase, McmodEntry, extract_zh_prefix,
     format_mod_filename_with_zh, is_mcmod_cache_stale, load_cached_mcmod_database,
     mcmod_cache_paths, refresh_mcmod_database,
+};
+pub use modpack::{
+    LaunchHints, ModpackFormat, ModpackImportOptions, ModpackImportReport, ModpackPreview,
+    ModpackStageEvent, RestrictedModInfo, import_modpack, inspect_modpack,
 };
 pub use modrinth::{
     LocalModUpdateInfo, ModrinthDependency, ModrinthFile, ModrinthProjectMeta, ModrinthProjectType,

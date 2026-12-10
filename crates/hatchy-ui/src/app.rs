@@ -41,8 +41,8 @@ use hatchy_core::multiplayer::{
     ExtraPortSpec, HostRoomParams, JoinRoomParams, MAX_EXTRA_PORTS, validate_extra_ports,
 };
 use hatchy_core::platform::{
-    CurseForgeFile, CurseForgeModHit, ModrinthProjectType, ModrinthSearchHit, ModrinthVersion,
-    builtin_curseforge_api_key, cached_icon_path, format_mod_filename_with_zh,
+    CurseForgeFile, CurseForgeModHit, ModpackPreview, ModrinthProjectType, ModrinthSearchHit,
+    ModrinthVersion, builtin_curseforge_api_key, cached_icon_path, format_mod_filename_with_zh,
 };
 use hatchy_core::updater::{NormalStartupNotice, normalize_version_str, spawn_self_updater};
 use hatchy_storage::{
@@ -53,6 +53,7 @@ use tracing::info;
 
 use crate::components::account_modal::render_account_modal;
 use crate::components::empty_dir_modal::render_empty_game_dir_modal;
+use crate::components::modpack_import_modal::render_modpack_import_modal;
 use crate::components::motion::{DUR_FAST, DUR_NORMAL, page_enter};
 use crate::components::scroll_box::SmoothFocusAnchor;
 use crate::components::sidebar::render_sidebar;
@@ -64,8 +65,8 @@ use crate::state::{
     ALL_MC_VERSIONS_LABEL, AccountModalTab, AppRoute, AppState, AppUpdateState,
     CurseForgeModDetailState, DownloadCoreStep, DownloadTab, HatchLaunchState,
     JavaDownloadProgress, LiveMicrosoftSession, MicrosoftLoginState, ModDownloadSource,
-    ModrinthProjectDetailState, PendingGameDirAction, PendingWardrobeAction,
-    UNKNOWN_MC_VERSION_GROUP, VersionManageTab, YggdrasilLoginState,
+    ModpackImportModalState, ModrinthProjectDetailState, PendingGameDirAction,
+    PendingWardrobeAction, UNKNOWN_MC_VERSION_GROUP, VersionManageTab, YggdrasilLoginState,
     build_mc_version_dropdown_items, compare_mc_version_desc, default_expanded_mc_groups,
 };
 use crate::theme::apply_hatchy_theme;
@@ -95,6 +96,12 @@ pub struct HatchyApp {
     pub shader_search_input: Entity<InputState>,
     /// 下载中心 Modrinth / CurseForge 模组与资源游戏版本筛选下拉框
     pub modrinth_mc_ver_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    /// 本地整合包导入预览弹窗：目标实例名称输入框
+    pub modpack_name_input: Entity<InputState>,
+    /// 本地整合包导入预览弹窗：Minecraft 版本下拉框
+    pub modpack_mc_ver_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    /// 本地整合包导入预览弹窗：Mod 加载器版本下拉框
+    pub modpack_loader_ver_select: Entity<SelectState<SearchableVec<SharedString>>>,
     /// 账号弹窗：离线玩家名输入框
     pub offline_username_input: Entity<InputState>,
     /// 账号弹窗：外置皮肤站地址输入框
@@ -167,6 +174,10 @@ pub struct HatchyApp {
     pending_ver_settings_sync: bool,
     /// 版本清单加载完成后，在下一帧 `render` 更新模组列表游戏版本下拉框选项
     pending_mc_ver_select_sync: bool,
+    /// 本地整合包预览弹窗打开或清单刷新后，在下一帧 `render` 同步名称输入框与版本下拉框
+    pending_modpack_modal_sync: bool,
+    /// 本地整合包预览弹窗加载器版本回包后，在下一帧 `render` 同步加载器版本下拉框选项
+    pending_modpack_loader_select_sync: bool,
     /// 程序主动改写实例名输入框时短暂屏蔽「手动编辑」标记
     suppress_name_edit_flag: bool,
     /// 系统托盘图标句柄（持有期间常驻托盘，Drop 时自动销毁）
@@ -225,6 +236,23 @@ impl HatchyApp {
         let modrinth_mc_ver_select = cx.new(|cx| {
             SelectState::new(SearchableVec::new(init_mc_ver_items), None, window, cx)
                 .searchable(true)
+        });
+        let modpack_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入整合包实例名称"));
+        let init_modpack_mc_items: Vec<SharedString> =
+            build_modpack_mc_version_items(state.version_manifest.as_ref());
+        let modpack_mc_ver_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(init_modpack_mc_items), None, window, cx)
+                .searchable(true)
+        });
+        let modpack_loader_ver_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(Vec::<SharedString>::new()),
+                None,
+                window,
+                cx,
+            )
+            .searchable(true)
         });
         let offline_username_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入离线玩家名"));
@@ -350,6 +378,59 @@ impl HatchyApp {
                         DownloadTab::Core => cx.notify(),
                     }
                 }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe(
+            &modpack_mc_ver_select,
+            |this, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                let SelectEvent::Confirm(opt_val) = event;
+                let Some(next_ver) = opt_val
+                    .as_ref()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                else {
+                    return;
+                };
+                let mut fetch_kind: Option<LoaderKind> = None;
+                if let Some(modal) = &mut this.state.modpack_import_modal
+                    && modal.selected_mc_version.as_deref() != Some(next_ver.as_str())
+                {
+                    modal.selected_mc_version = Some(next_ver.clone());
+                    if modal.selected_loader_kind != LoaderKind::Vanilla {
+                        modal.selected_loader_version = None;
+                        modal.available_loaders.clear();
+                        modal.loader_error = None;
+                        modal.loading_loaders = true;
+                        fetch_kind = Some(modal.selected_loader_kind);
+                        this.pending_modpack_loader_select_sync = true;
+                    }
+                }
+                if let Some(kind) = fetch_kind {
+                    this.bridge.send(CoreCommand::FetchLoaderVersions {
+                        mc_version: next_ver,
+                        loader_kind: kind,
+                    });
+                }
+                cx.notify();
+            },
+        ));
+
+        subscriptions.push(cx.subscribe(
+            &modpack_loader_ver_select,
+            |this, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                let SelectEvent::Confirm(opt_val) = event;
+                let Some(next_lv) = opt_val
+                    .as_ref()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                else {
+                    return;
+                };
+                if let Some(modal) = &mut this.state.modpack_import_modal {
+                    modal.selected_loader_version = Some(next_lv);
+                }
+                cx.notify();
             },
         ));
 
@@ -517,6 +598,9 @@ impl HatchyApp {
             resourcepack_search_input,
             shader_search_input,
             modrinth_mc_ver_select,
+            modpack_name_input,
+            modpack_mc_ver_select,
+            modpack_loader_ver_select,
             offline_username_input,
             yggdrasil_server_input,
             yggdrasil_username_input,
@@ -553,6 +637,8 @@ impl HatchyApp {
             pending_install_name_sync: None,
             pending_ver_settings_sync: false,
             pending_mc_ver_select_sync: false,
+            pending_modpack_modal_sync: false,
+            pending_modpack_loader_select_sync: false,
             suppress_name_edit_flag: false,
             tray: tray_controller,
             tray_rx,
@@ -762,6 +848,9 @@ impl HatchyApp {
                 );
                 self.state.version_manifest = Some(manifest);
                 self.pending_mc_ver_select_sync = true;
+                if self.state.modpack_import_modal.is_some() {
+                    self.pending_modpack_modal_sync = true;
+                }
                 cx.notify();
             }
             CoreEvent::ManifestFailed(err) => {
@@ -777,6 +866,22 @@ impl HatchyApp {
                 loader_kind,
                 versions,
             } => {
+                if let Some(modal) = &mut self.state.modpack_import_modal
+                    && modal.selected_mc_version.as_deref() == Some(mc_version.as_str())
+                    && modal.selected_loader_kind == loader_kind
+                {
+                    modal.loading_loaders = false;
+                    modal.loader_error = None;
+                    if modal.selected_loader_version.is_none() {
+                        modal.selected_loader_version = versions
+                            .iter()
+                            .find(|v| v.stable)
+                            .or_else(|| versions.first())
+                            .map(|v| v.version.clone());
+                    }
+                    modal.available_loaders = versions.clone();
+                    self.pending_modpack_loader_select_sync = true;
+                }
                 if let DownloadCoreStep::Configure {
                     mc_version: cur_mc,
                     loader_kind: cur_kind,
@@ -815,6 +920,14 @@ impl HatchyApp {
                 loader_kind,
                 error,
             } => {
+                let ui_err = brief_ui_error(&error, "加载器版本获取失败，请稍后重试");
+                if let Some(modal) = &mut self.state.modpack_import_modal
+                    && modal.selected_mc_version.as_deref() == Some(mc_version.as_str())
+                    && modal.selected_loader_kind == loader_kind
+                {
+                    modal.loading_loaders = false;
+                    modal.loader_error = Some(ui_err.clone());
+                }
                 if let DownloadCoreStep::Configure {
                     mc_version: cur_mc,
                     loader_kind: cur_kind,
@@ -826,7 +939,7 @@ impl HatchyApp {
                     && *cur_kind == loader_kind
                 {
                     *loading_loaders = false;
-                    *loader_error = Some(brief_ui_error(&error, "加载器版本获取失败，请稍后重试"));
+                    *loader_error = Some(ui_err);
                 }
                 self.state.push_log(
                     true,
@@ -863,26 +976,69 @@ impl HatchyApp {
                 self.state.active_download = snapshot;
                 cx.notify();
             }
+            CoreEvent::LocalModpackInspected { pack_path, result } => {
+                self.state.inspecting_modpack_path = None;
+                match result {
+                    Ok(preview) => {
+                        if self.state.version_manifest.is_none() && !self.state.manifest_loading {
+                            self.state.manifest_loading = true;
+                            self.bridge.send(CoreCommand::FetchVersionManifest {
+                                mirror: self.state.config.download_mirror,
+                            });
+                        }
+                        self.open_modpack_import_modal(pack_path, preview, cx);
+                    }
+                    Err(err) => {
+                        self.state.push_log(
+                            true,
+                            format!(
+                                "[Modpack/ERROR] 解析整合包 {} 失败：{err}",
+                                pack_path.display()
+                            ),
+                        );
+                        self.show_toast(
+                            brief_ui_error(&err, "未能解析该整合包文件，请检查压缩包结构"),
+                            cx,
+                        );
+                    }
+                }
+            }
             CoreEvent::InstallCompleted {
                 game_dir,
                 instance_name,
                 downloaded_files,
                 skipped_files,
+                restricted_mods,
+                warnings,
             } => {
+                let restricted_count = restricted_mods.len();
+                let inst_dir = game_dir.join("versions").join(&instance_name);
                 if let DownloadCoreStep::Installing {
                     stage,
                     percent,
                     speed_bps,
                     paused,
                     finished,
+                    instance_dir,
+                    restricted_mods: restricted_slot,
+                    import_warnings,
                     ..
                 } = &mut self.state.download_core_step
                 {
-                    *stage = format!("「{instance_name}」安装完成，可立即前往主页启动");
+                    *stage = if restricted_count > 0 {
+                        format!(
+                            "「{instance_name}」导入完成，但有 {restricted_count} 个受限 Mod 需手动下载补齐"
+                        )
+                    } else {
+                        format!("「{instance_name}」安装完成，可立即前往主页启动")
+                    };
                     *percent = 100;
                     *speed_bps = 0;
                     *paused = false;
                     *finished = true;
+                    *instance_dir = Some(inst_dir);
+                    *restricted_slot = restricted_mods;
+                    *import_warnings = warnings;
                 }
                 self.state.config.active_version_game_dir = Some(game_dir);
                 self.state.config.active_version_name = Some(instance_name.clone());
@@ -890,10 +1046,17 @@ impl HatchyApp {
                 self.state.push_log(
                     false,
                     format!(
-                        "[Hatchy/INFO] 实例「{instance_name}」安装完成（下载 {downloaded_files} / 跳过 {skipped_files}）"
+                        "[Hatchy/INFO] 实例「{instance_name}」安装完成（下载 {downloaded_files} / 跳过 {skipped_files} / 受限 Mod {restricted_count}）"
                     ),
                 );
-                self.show_toast(format!("实例「{instance_name}」安装完成！"), cx);
+                let toast_msg = if restricted_count > 0 {
+                    format!(
+                        "「{instance_name}」导入完成，另有 {restricted_count} 个受限 Mod 需在下方手动补齐"
+                    )
+                } else {
+                    format!("实例「{instance_name}」安装完成！")
+                };
+                self.show_toast(toast_msg, cx);
             }
             CoreEvent::InstallCancelled { instance_name } => {
                 if let DownloadCoreStep::Installing {
@@ -4182,6 +4345,9 @@ impl HatchyApp {
             finished: false,
             cancelled: false,
             error: None,
+            instance_dir: None,
+            restricted_mods: Vec::new(),
+            import_warnings: Vec::new(),
         };
 
         self.bridge.send(CoreCommand::InstallWithLoader {
@@ -4505,6 +4671,9 @@ impl HatchyApp {
             finished: false,
             cancelled: false,
             error: None,
+            instance_dir: None,
+            restricted_mods: Vec::new(),
+            import_warnings: Vec::new(),
         };
         self.bridge
             .send(CoreCommand::InstallModrinthModpackVersion {
@@ -4789,6 +4958,9 @@ impl HatchyApp {
             finished: false,
             cancelled: false,
             error: None,
+            instance_dir: None,
+            restricted_mods: Vec::new(),
+            import_warnings: Vec::new(),
         };
 
         self.bridge.send(CoreCommand::InstallModrinthModpack {
@@ -4803,6 +4975,9 @@ impl HatchyApp {
 
     /// 检查启动器当前是否允许开始安装整合包；若被其他下载/校验/更新任务阻塞，返回中文提示原因。
     pub fn modpack_install_blocker(&self) -> Option<String> {
+        if self.state.inspecting_modpack_path.is_some() {
+            return Some("正在解析整合包清单，请稍候...".to_string());
+        }
         if let Some(dl) = &self.state.active_download {
             return Some(format!(
                 "当前正在执行「{}」，暂无法安装整合包，请等待当前任务完成",
@@ -4832,7 +5007,7 @@ impl HatchyApp {
         None
     }
 
-    /// 处理外部拖入窗口或拖到 `hatchy.exe` 上传入的整合包文件路径。
+    /// 处理外部拖入窗口或拖到 `hatchy.exe` 上传入的整合包文件路径（支持 `.mrpack` 与 `.zip`）。
     pub fn handle_external_modpack_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
@@ -4842,15 +5017,15 @@ impl HatchyApp {
             .iter()
             .filter(|p| {
                 p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("mrpack"))
+                    && p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("mrpack") || ext.eq_ignore_ascii_case("zip")
+                    })
             })
             .cloned()
             .collect();
 
         if modpacks.is_empty() {
-            self.show_toast("暂仅支持拖入 .mrpack 格式的整合包文件", cx);
+            self.show_toast("暂仅支持拖入 .mrpack 或 .zip 格式的整合包文件", cx);
             return;
         }
 
@@ -4867,7 +5042,7 @@ impl HatchyApp {
             self.state.push_log(
                 false,
                 format!(
-                    "[Modpack/INFO] 检测到一次拖入 {} 个整合包，将优先安装「{}」",
+                    "[Modpack/INFO] 检测到一次拖入 {} 个整合包，将优先解析「{}」",
                     extra_count + 1,
                     target.display()
                 ),
@@ -4885,7 +5060,7 @@ impl HatchyApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(SharedString::from("导入")),
+            prompt: Some(SharedString::from("选择整合包 (.mrpack / .zip)")),
         });
 
         cx.spawn(async move |this, cx| {
@@ -4893,6 +5068,18 @@ impl HatchyApp {
                 && let Some(selected) = paths.into_iter().next()
             {
                 let _ = this.update(cx, |app, cx| {
+                    let supported =
+                        selected
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| {
+                                ext.eq_ignore_ascii_case("mrpack")
+                                    || ext.eq_ignore_ascii_case("zip")
+                            });
+                    if !supported {
+                        app.show_toast("暂仅支持导入 .mrpack 或 .zip 格式的整合包文件", cx);
+                        return;
+                    }
                     app.start_import_local_mrpack(selected, cx);
                 });
             }
@@ -4914,7 +5101,7 @@ impl HatchyApp {
 
     fn execute_local_mrpack_in_dir(
         &mut self,
-        game_dir: PathBuf,
+        _game_dir: PathBuf,
         mrpack_path: PathBuf,
         cx: &mut Context<Self>,
     ) {
@@ -4922,20 +5109,191 @@ impl HatchyApp {
             self.show_toast(reason, cx);
             return;
         }
-        let pack_label = mrpack_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("本地整合包")
-            .to_string();
+        self.state.inspecting_modpack_path = Some(mrpack_path.clone());
+        self.bridge.send(CoreCommand::InspectLocalModpack {
+            pack_path: mrpack_path,
+        });
+        self.show_toast("正在解析整合包清单...", cx);
+    }
 
+    /// 预检成功后打开导入前预览确认弹窗。
+    fn open_modpack_import_modal(
+        &mut self,
+        pack_path: PathBuf,
+        preview: ModpackPreview,
+        cx: &mut Context<Self>,
+    ) {
+        let selected_mc_version = preview.mc_version.clone();
+        let selected_loader_kind = preview.loader_kind;
+        let selected_loader_version = preview.loader_version.clone();
+        let need_fetch_loaders = selected_mc_version.is_some()
+            && selected_loader_kind != LoaderKind::Vanilla
+            && selected_loader_version.is_none();
+
+        let modal = ModpackImportModalState {
+            pack_path,
+            manual_runtime_open: !preview.runtime_auto_detected,
+            preview,
+            selected_mc_version: selected_mc_version.clone(),
+            selected_loader_kind,
+            selected_loader_version,
+            available_loaders: Vec::new(),
+            loading_loaders: need_fetch_loaders,
+            loader_error: None,
+        };
+        self.state.modpack_import_modal = Some(modal.clone());
+        self.state.last_modpack_import_modal = Some(modal);
+        self.pending_modpack_modal_sync = true;
+
+        if need_fetch_loaders && let Some(mc_ver) = selected_mc_version {
+            self.bridge.send(CoreCommand::FetchLoaderVersions {
+                mc_version: mc_ver,
+                loader_kind: selected_loader_kind,
+            });
+        }
+        cx.notify();
+    }
+
+    /// 关闭本地整合包导入前预览确认弹窗。
+    pub fn dismiss_modpack_import_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(m) = self.state.modpack_import_modal.take() {
+            self.state.last_modpack_import_modal = Some(m);
+        }
+        cx.notify();
+    }
+
+    /// 在整合包预览弹窗中展开或收起手动修改运行环境面板。
+    pub fn toggle_modpack_manual_runtime(&mut self, cx: &mut Context<Self>) {
+        let mut fetch_args: Option<(String, LoaderKind)> = None;
+        if let Some(modal) = &mut self.state.modpack_import_modal {
+            modal.manual_runtime_open = !modal.manual_runtime_open;
+            if modal.manual_runtime_open
+                && modal.selected_loader_kind != LoaderKind::Vanilla
+                && modal.available_loaders.is_empty()
+                && !modal.loading_loaders
+                && let Some(mc_ver) = modal.selected_mc_version.clone()
+            {
+                modal.loading_loaders = true;
+                modal.loader_error = None;
+                fetch_args = Some((mc_ver, modal.selected_loader_kind));
+            }
+        }
+        if let Some((mc_version, loader_kind)) = fetch_args {
+            self.bridge.send(CoreCommand::FetchLoaderVersions {
+                mc_version,
+                loader_kind,
+            });
+        }
+        cx.notify();
+    }
+
+    /// 在整合包预览弹窗中切换 Mod 加载器类型（Vanilla / Fabric / Quilt / NeoForge / Forge）。
+    pub fn select_modpack_modal_loader_kind(&mut self, kind: LoaderKind, cx: &mut Context<Self>) {
+        let mut fetch_mc: Option<String> = None;
+        if let Some(modal) = &mut self.state.modpack_import_modal {
+            if modal.selected_loader_kind == kind {
+                return;
+            }
+            modal.selected_loader_kind = kind;
+            modal.available_loaders.clear();
+            modal.loader_error = None;
+            if kind == LoaderKind::Vanilla {
+                modal.selected_loader_version = None;
+                modal.loading_loaders = false;
+            } else {
+                // 切回原识别加载器时恢复原识别版本号，否则重新拉取列表
+                if kind == modal.preview.loader_kind {
+                    modal.selected_loader_version = modal.preview.loader_version.clone();
+                } else {
+                    modal.selected_loader_version = None;
+                }
+                if let Some(mc_ver) = modal.selected_mc_version.clone() {
+                    modal.loading_loaders = true;
+                    fetch_mc = Some(mc_ver);
+                } else {
+                    modal.loading_loaders = false;
+                }
+            }
+            self.pending_modpack_loader_select_sync = true;
+        }
+        if let Some(mc_version) = fetch_mc {
+            self.bridge.send(CoreCommand::FetchLoaderVersions {
+                mc_version,
+                loader_kind: kind,
+            });
+        }
+        cx.notify();
+    }
+
+    /// 确认导入当前预览的本地整合包，切换到安装详情页并启动统一导入管线。
+    pub fn confirm_modpack_import_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.state.modpack_import_modal.clone() else {
+            return;
+        };
+        if let Some(reason) = self.modpack_install_blocker() {
+            self.show_toast(reason, cx);
+            return;
+        }
+        let Some(game_dir) = self.state.config.active_game_dir.clone() else {
+            self.dismiss_modpack_import_modal(cx);
+            self.prompt_empty_game_dir(
+                PendingGameDirAction::ImportLocalMrpack {
+                    mrpack_path: modal.pack_path,
+                },
+                cx,
+            );
+            return;
+        };
+
+        let Some(mc_version) = modal
+            .selected_mc_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            self.show_toast("请先选择目标 Minecraft 版本", cx);
+            return;
+        };
+
+        let loader_kind = modal.selected_loader_kind;
+        let loader_version = modal
+            .selected_loader_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if loader_kind != LoaderKind::Vanilla && loader_version.is_none() {
+            self.show_toast(
+                format!("请先选择 {} 加载器版本号", loader_kind.display_name()),
+                cx,
+            );
+            return;
+        }
+
+        let input_name = self.modpack_name_input.read(cx).value().trim().to_string();
+        let raw_name = if input_name.is_empty() {
+            modal.preview.name.clone()
+        } else {
+            input_name
+        };
+        let instance_name = sanitize_instance_dir_name(&raw_name);
+        let loader_label = match (loader_kind, loader_version.as_deref()) {
+            (LoaderKind::Vanilla, _) => "原版 (Vanilla)".to_string(),
+            (kind, Some(lv)) => format!("{} {lv}", kind.display_name()),
+            (kind, None) => kind.display_name().to_string(),
+        };
+
+        // 关闭预览弹窗并切换到安装进度详情页
+        self.dismiss_modpack_import_modal(cx);
         self.state.active_route = AppRoute::Download;
         self.state.managing_version_target = None;
         self.state.download_tab = DownloadTab::Core;
         self.state.download_core_step = DownloadCoreStep::Installing {
-            instance_name: pack_label.clone(),
-            mc_version: "本地 .mrpack".to_string(),
-            loader_label: "Modrinth 整合包导入".to_string(),
-            stage: "正在解压解析 modrinth.index.json 并下载依赖...".to_string(),
+            instance_name: instance_name.clone(),
+            mc_version: mc_version.clone(),
+            loader_label: format!("{} · {loader_label}", modal.preview.format.display_label()),
+            stage: "1/5 正在准备导入整合包...".to_string(),
             percent: 0,
             speed_bps: 0,
             done_files: 0,
@@ -4944,15 +5302,22 @@ impl HatchyApp {
             finished: false,
             cancelled: false,
             error: None,
+            instance_dir: None,
+            restricted_mods: Vec::new(),
+            import_warnings: Vec::new(),
         };
 
-        self.bridge.send(CoreCommand::ImportLocalMrpack {
-            mrpack_path,
+        self.bridge.send(CoreCommand::ImportLocalModpack {
+            pack_path: modal.pack_path,
             game_dir,
+            custom_instance_name: instance_name.clone(),
+            mc_version_override: Some(mc_version),
+            loader_kind_override: Some(loader_kind),
+            loader_version_override: loader_version,
             mirror: self.state.config.download_mirror,
             concurrency: self.state.config.download_concurrency,
         });
-        self.show_toast(format!("开始导入本地整合包「{pack_label}」"), cx);
+        self.show_toast(format!("开始导入整合包「{instance_name}」"), cx);
     }
 
     // ========================================================================
@@ -6458,6 +6823,54 @@ impl Render for HatchyApp {
             });
         }
 
+        // 本地整合包预览弹窗打开或清单刷新后，在当前帧安全同步名称输入框与 MC 版本下拉框
+        if self.pending_modpack_modal_sync {
+            self.pending_modpack_modal_sync = false;
+            if let Some(modal) = self.state.modpack_import_modal.clone() {
+                let default_name = sanitize_instance_dir_name(&modal.preview.name);
+                self.modpack_name_input.update(cx, |input, cx| {
+                    input.set_value(&default_name, window, cx);
+                });
+                let mut mc_items =
+                    build_modpack_mc_version_items(self.state.version_manifest.as_ref());
+                if let Some(detected_mc) = modal.selected_mc_version.as_deref()
+                    && !mc_items.iter().any(|x| x.as_ref() == detected_mc)
+                {
+                    mc_items.insert(0, SharedString::from(detected_mc.to_string()));
+                }
+                self.modpack_mc_ver_select.update(cx, |sel, cx| {
+                    sel.set_items(SearchableVec::new(mc_items), window, cx);
+                });
+                self.pending_modpack_loader_select_sync = true;
+            }
+        }
+
+        // 本地整合包预览弹窗加载器版本回包后，在当前帧同步加载器版本下拉框
+        if self.pending_modpack_loader_select_sync {
+            self.pending_modpack_loader_select_sync = false;
+            let loader_items: Vec<SharedString> = self
+                .state
+                .modpack_import_modal
+                .as_ref()
+                .map(|m| {
+                    let mut list: Vec<SharedString> = m
+                        .available_loaders
+                        .iter()
+                        .map(|v| SharedString::from(v.version.clone()))
+                        .collect();
+                    if let Some(sel_lv) = m.selected_loader_version.as_deref()
+                        && !list.iter().any(|x| x.as_ref() == sel_lv)
+                    {
+                        list.insert(0, SharedString::from(sel_lv.to_string()));
+                    }
+                    list
+                })
+                .unwrap_or_default();
+            self.modpack_loader_ver_select.update(cx, |sel, cx| {
+                sel.set_items(SearchableVec::new(loader_items), window, cx);
+            });
+        }
+
         // 进入/重置版本独立设置时，在当前帧安全同步文本输入框与实时内存滑块上限
         if self.pending_ver_settings_sync {
             self.pending_ver_settings_sync = false;
@@ -6553,6 +6966,7 @@ impl Render for HatchyApp {
         let sidebar_el = render_sidebar(self, window, cx);
         let account_modal_el = render_account_modal(self, window, cx);
         let empty_dir_modal_el = render_empty_game_dir_modal(self, window, cx);
+        let modpack_import_modal_el = render_modpack_import_modal(self, window, cx);
         let update_modal_el = render_update_modal(self, window, cx);
         let drop_blocker = self.modpack_install_blocker();
         let has_active_drag = cx.has_active_drag();
@@ -6595,6 +7009,7 @@ impl Render for HatchyApp {
             )
             .when_some(account_modal_el, |this, modal| this.child(modal))
             .when_some(empty_dir_modal_el, |this, modal| this.child(modal))
+            .when_some(modpack_import_modal_el, |this, modal| this.child(modal))
             .when_some(update_modal_el, |this, modal| this.child(modal))
             // 外部文件拖入窗口时的全屏引导蒙层（仅外部文件拖拽进入时通过 group_drag_over 显现）
             .when(has_active_drag, |this| {
@@ -6610,7 +7025,7 @@ impl Render for HatchyApp {
                     "松开鼠标以安装整合包"
                 };
                 let subtitle_text = drop_blocker.unwrap_or_else(|| {
-                    "支持拖入 .mrpack 整合包文件，松手后自动解析并创建独立实例".to_string()
+                    "支持拖入 .mrpack / .zip 整合包文件，松手后自动解析并展示导入预览".to_string()
                 });
                 this.child(
                     div()
@@ -6697,6 +7112,17 @@ impl Render for HatchyApp {
                 },
             )
     }
+}
+
+/// 构建本地整合包预览弹窗的 Minecraft 版本下拉选项（去掉“全部版本”筛选项）。
+fn build_modpack_mc_version_items(
+    manifest: Option<&hatchy_core::meta::VersionManifest>,
+) -> Vec<SharedString> {
+    build_mc_version_dropdown_items(manifest)
+        .into_iter()
+        .filter(|v| v != ALL_MC_VERSIONS_LABEL)
+        .map(SharedString::from)
+        .collect()
 }
 
 /// 将 Modrinth 搜索结果携带的已知游戏版本去重并按「预选优先 + 最新倒序」排列，供首屏秒开与分批补齐使用。
