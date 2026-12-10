@@ -11,6 +11,11 @@ rust-version.workspace = true
 name = "hatchy"
 path = "src/main.rs"
 
+[features]
+default = []
+# 将 EasyTier 二进制静态内嵌进单文件 hatchy.exe，运行时以受控子进程启动
+embed-easytier = ["hatchy-core/embed-easytier"]
+
 [dependencies]
 anyhow.workspace = true
 async-channel.workspace = true
@@ -21,7 +26,7 @@ image.workspace = true
 smallvec.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
+tray-icon.workspace = true
 
 [lints]
 workspace = true

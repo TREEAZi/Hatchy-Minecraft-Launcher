@@ -53,11 +53,33 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Download & bundle EasyTier core for single-file embedding
+        shell: pwsh
+        env:
+          EASYTIER_VERSION: v2.7.1
+        run: |
+          $etDir = "target/easytier-embed"
+          New-Item -ItemType Directory -Force -Path $etDir | Out-Null
+          $etZipUrl = "https://github.com/EasyTier/EasyTier/releases/download/$($env:EASYTIER_VERSION)/easytier-windows-x86_64-$($env:EASYTIER_VERSION).zip"
+          $rawZip = Join-Path $etDir "easytier-raw.zip"
+          Invoke-WebRequest -Uri $etZipUrl -OutFile $rawZip
+          Expand-Archive -Path $rawZip -DestinationPath (Join-Path $etDir "unpacked") -Force
+          $coreExe = Get-ChildItem -Path (Join-Path $etDir "unpacked") -Recurse -Filter "easytier-core.exe" | Select-Object -First 1
+          if (-not $coreExe) {
+            throw "easytier-core.exe not found in downloaded EasyTier archive"
+          }
+          $coreDir = $coreExe.DirectoryName
+          $bundleFiles = @($coreExe.FullName) + (Get-ChildItem -Path $coreDir -Filter "*.dll" | ForEach-Object { $_.FullName })
+          $embedZip = (Resolve-Path $etDir).Path + "\easytier-core.zip"
+          Compress-Archive -Path $bundleFiles -DestinationPath $embedZip -CompressionLevel Optimal -Force
+          "HATCHY_EMBEDDED_EASYTIER_ZIP=$embedZip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Prepared embedded EasyTier archive: $embedZip"
+
       - name: Build release binaries
         env:
           HATCHY_MS_CLIENT_ID: ${{ secrets.HATCHY_MS_CLIENT_ID }}
           HATCHY_CURSEFORGE_API_KEY: ${{ secrets.HATCHY_CURSEFORGE_API_KEY }}
-        run: cargo build --release -p hatchy-ui
+        run: cargo build --release -p hatchy-ui --features embed-easytier
 
       - name: Package portable archive and generate manifest
         shell: pwsh

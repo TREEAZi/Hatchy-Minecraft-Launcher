@@ -14,16 +14,20 @@
 pub mod auth;
 pub mod download;
 pub mod error;
+pub mod error_text;
 pub mod instance;
 pub mod java;
 pub mod launch;
 pub mod loader;
+pub mod logging;
 pub mod meta;
+pub mod multiplayer;
 pub mod platform;
 pub mod system;
 pub mod updater;
 
 pub use error::{CoreError, Result};
+pub use error_text::brief_ui_error;
 pub use system::{SystemMemoryInfo, query_system_memory};
 
 /// 返回当前核心引擎版本号。

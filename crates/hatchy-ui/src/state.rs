@@ -11,12 +11,16 @@ use hatchy_core::auth::{
 use hatchy_core::download::set_global_http_proxy;
 use hatchy_core::instance::{
     ModFileEntry, ResourceLinkStatus, ScannedVersion, SharedResourceKind, VersionSettings,
-    default_minecraft_dir, inspect_resource_link, list_mods, scan_game_dir_versions,
+    default_minecraft_dir, detect_default_minecraft_dirs, inspect_resource_link, list_mods,
+    scan_game_dir_versions,
 };
 use hatchy_core::java::{JavaInstallation, required_java_major, select_best_java};
 use hatchy_core::launch::CrashDiagnosis;
 use hatchy_core::loader::{LoaderKind, LoaderVersionOption};
 use hatchy_core::meta::{VersionManifest, VersionSummary, VersionType};
+use hatchy_core::multiplayer::{
+    ActiveRoomSummary, ExtraPortProtocol, ExtraPortSpec, HostGuardMetrics, LanWorldInfo,
+};
 use hatchy_core::platform::{
     CurseForgeFile, CurseForgeModHit, LocalModUpdateInfo, McmodDatabase, ModrinthProjectType,
     ModrinthSearchHit, ModrinthVersion,
@@ -56,6 +60,7 @@ pub struct VersionContentSnapshot {
 pub enum AppRoute {
     #[default]
     Home,
+    Multiplayer,
     Playtime,
     Wardrobe,
     Instances,
@@ -63,6 +68,67 @@ pub enum AppRoute {
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     Logs,
     Settings,
+}
+
+/// 内置联机页未连接态的功能页签（支持左右滑动切换）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MultiplayerSetupTab {
+    /// 创建房间（房主）
+    #[default]
+    Host,
+    /// 加入房间（访客）
+    Join,
+}
+
+/// 内置联机页运行时状态。
+#[derive(Debug, Clone)]
+pub struct MultiplayerUiState {
+    /// 是否正在建房 / 加房 / 退出中
+    pub busy: bool,
+    /// 忙碌状态提示文案
+    pub busy_label: String,
+    /// 当前已连接的房间摘要（为 `None` 表示未联机）
+    pub active_room: Option<ActiveRoomSummary>,
+    /// 房主守卫实时指标（在线玩家 + 非法连接拦截数）
+    pub host_metrics: HostGuardMetrics,
+    /// 本地自动扫描到的 Minecraft 局域网世界列表（UDP 4445）
+    pub lan_worlds: Vec<LanWorldInfo>,
+    /// 房主在列表中点选的局域网世界端口
+    pub selected_lan_port: Option<u16>,
+    /// 未连接态当前选中的页签（创建房间 / 加入房间）
+    pub setup_tab: MultiplayerSetupTab,
+    /// 页签切换计数（用于触发方向性左右滑动入场动画）
+    pub setup_tab_seq: u64,
+    /// 是否展开「高级选项（附加端口，最多 2 个）」
+    pub advanced_open: bool,
+    /// 房主待生效的附加模组端口列表（最多 2 个）
+    pub extra_ports: Vec<ExtraPortSpec>,
+    /// 附加端口新增条目的协议切换（TCP / UDP）
+    pub extra_port_proto: ExtraPortProtocol,
+    /// 开房最大人数（2~16）
+    pub max_players: u8,
+    /// 最近一次联机错误提示
+    pub error: Option<String>,
+}
+
+impl Default for MultiplayerUiState {
+    fn default() -> Self {
+        Self {
+            busy: false,
+            busy_label: String::new(),
+            active_room: None,
+            host_metrics: HostGuardMetrics::default(),
+            lan_worlds: Vec::new(),
+            selected_lan_port: None,
+            setup_tab: MultiplayerSetupTab::Host,
+            setup_tab_seq: 0,
+            advanced_open: false,
+            extra_ports: Vec::new(),
+            extra_port_proto: ExtraPortProtocol::Udp,
+            max_players: 8,
+            error: None,
+        }
+    }
 }
 
 /// 当用户在「皮肤与披风」页触发云端操作但正版令牌待续期时，暂存挂起动作以便续期后自动执行。
@@ -459,7 +525,7 @@ pub enum HatchLaunchState {
         pid: u32,
         version_name: String,
     },
-    /// 已请求优雅关闭游戏，等待游戏保存世界并退出（可二次点击强制终止）
+    /// 已请求关闭游戏，等待游戏保存世界并退出（可二次点击强制终止）
     Stopping {
         pid: u32,
         version_name: String,
@@ -638,6 +704,8 @@ pub struct AppState {
     pub app_update_state: AppUpdateState,
     /// 全局自动更新详情弹窗是否可见
     pub update_modal_open: bool,
+    /// 内置联机模块 UI 状态
+    pub multiplayer: MultiplayerUiState,
 }
 
 impl AppState {
@@ -654,14 +722,14 @@ impl AppState {
         // 启动伊始即将持久化代理同步写入全局 HTTP 代理槽位
         let _ = set_global_http_proxy(config.proxy_url.clone());
 
-        // 仅当用户尚未添加任何游戏目录时，探测跨平台默认游戏目录（存在则自动加入，不存在则留空引导用户添加）
-        if config.game_dirs.is_empty()
-            && let Some(default_dir) = default_minecraft_dir()
-            && default_dir.is_dir()
-        {
-            config.game_dirs.push(default_dir.clone());
-            config.active_game_dir = Some(default_dir);
-            let _ = config.save(&config_path);
+        // 仅当用户尚未添加任何游戏目录时，探测启动器当前路径与系统默认游戏目录（存在则自动加入，不存在则留空引导用户添加）
+        if config.game_dirs.is_empty() {
+            let detected = detect_default_minecraft_dirs();
+            if !detected.is_empty() {
+                config.active_game_dir = detected.first().cloned();
+                config.game_dirs = detected;
+                let _ = config.save(&config_path);
+            }
         }
 
         // 校验 active_game_dir 仍在列表中
@@ -801,6 +869,7 @@ impl AppState {
             init_wardrobe.current_skin_label = "Steve".to_string();
         }
 
+        let init_mp_max_players = config.mp_default_max_players.clamp(2, 16);
         let mut state = Self {
             data_dir,
             config,
@@ -886,6 +955,10 @@ impl AppState {
             saved_skins,
             app_update_state: AppUpdateState::Idle,
             update_modal_open: false,
+            multiplayer: MultiplayerUiState {
+                max_players: init_mp_max_players,
+                ..MultiplayerUiState::default()
+            },
         };
         if state.reconcile_active_version() {
             state.save_config();
@@ -903,6 +976,10 @@ impl AppState {
 
     pub fn updates_dir(&self) -> PathBuf {
         self.data_dir.join("updates")
+    }
+
+    pub fn runtimes_dir(&self) -> PathBuf {
+        self.data_dir.join("runtime")
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -1326,114 +1403,10 @@ impl AppState {
     }
 }
 
-/// 下载中心「全部版本」下拉选项固定展示文案。
-pub const ALL_MC_VERSIONS_LABEL: &str = "全部版本";
-
-/// 未标注游戏版本的兜底分组名称。
-pub const UNKNOWN_MC_VERSION_GROUP: &str = "其他版本";
-
-/// 构建模组/资源列表页的游戏版本下拉框选项列表（优先采用 Mojang/BMCLAPI 清单全部正式版）。
-pub fn build_mc_version_dropdown_items(manifest: Option<&VersionManifest>) -> Vec<String> {
-    let mut items = vec![ALL_MC_VERSIONS_LABEL.to_string()];
-    if let Some(m) = manifest {
-        for v in &m.versions {
-            if v.version_type == VersionType::Release && !items.contains(&v.id) {
-                items.push(v.id.clone());
-            }
-        }
-    }
-    if items.len() == 1 {
-        const FALLBACK_RELEASES: &[&str] = &[
-            "1.21.11", "1.21.10", "1.21.8", "1.21.5", "1.21.4", "1.21.3", "1.21.1", "1.21",
-            "1.20.6", "1.20.4", "1.20.2", "1.20.1", "1.19.4", "1.19.2", "1.18.2", "1.16.5",
-            "1.12.2", "1.8.9", "1.7.10",
-        ];
-        items.extend(FALLBACK_RELEASES.iter().map(|s| (*s).to_string()));
-    }
-    items
-}
-
-/// 解析 Minecraft 版本字符串为用于降序排序的结构化键：
-/// `(是否非兜底, 是否纯正式版, 数字段向量)`。
-fn mc_version_sort_key(ver: &str) -> (u8, u8, Vec<u32>) {
-    let s = ver.trim();
-    if s.is_empty() || s == UNKNOWN_MC_VERSION_GROUP {
-        return (0, 0, Vec::new());
-    }
-    let is_pure_release = s
-        .split('.')
-        .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()));
-    let mut nums = Vec::new();
-    let mut cur = String::new();
-    for ch in s.chars() {
-        if ch.is_ascii_digit() {
-            cur.push(ch);
-        } else if !cur.is_empty() {
-            if let Ok(n) = cur.parse::<u32>() {
-                nums.push(n);
-            }
-            cur.clear();
-            if nums.len() >= 4 {
-                break;
-            }
-        }
-    }
-    if !cur.is_empty()
-        && nums.len() < 4
-        && let Ok(n) = cur.parse::<u32>()
-    {
-        nums.push(n);
-    }
-    (1, u8::from(is_pure_release), nums)
-}
-
-/// 按语义降序比较两个 Minecraft 游戏版本分组名称；若匹配 `preferred` 则置顶排最前。
-pub fn compare_mc_version_desc(a: &str, b: &str, preferred: Option<&str>) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
-        let a_pref = a.eq_ignore_ascii_case(pref);
-        let b_pref = b.eq_ignore_ascii_case(pref);
-        match (a_pref, b_pref) {
-            (true, false) => return Ordering::Less,
-            (false, true) => return Ordering::Greater,
-            _ => {}
-        }
-    }
-    let (a_valid, a_rel, a_nums) = mc_version_sort_key(a);
-    let (b_valid, b_rel, b_nums) = mc_version_sort_key(b);
-    b_valid
-        .cmp(&a_valid)
-        .then_with(|| b_rel.cmp(&a_rel))
-        .then_with(|| {
-            let max_len = a_nums.len().max(b_nums.len());
-            for i in 0..max_len {
-                let av = a_nums.get(i).copied().unwrap_or(0);
-                let bv = b_nums.get(i).copied().unwrap_or(0);
-                if av != bv {
-                    return bv.cmp(&av);
-                }
-            }
-            b.cmp(a)
-        })
-}
-
-/// 根据排序后的游戏版本分组名与可选预选版本，计算默认展开的分组集合（默认仅展开 1 个首组）。
-pub fn default_expanded_mc_groups(
-    sorted_groups: &[String],
-    preferred: Option<&str>,
-) -> HashSet<String> {
-    let mut expanded = HashSet::new();
-    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty())
-        && let Some(hit) = sorted_groups.iter().find(|g| g.eq_ignore_ascii_case(pref))
-    {
-        expanded.insert(hit.clone());
-        return expanded;
-    }
-    if let Some(first) = sorted_groups.first() {
-        expanded.insert(first.clone());
-    }
-    expanded
-}
+pub use hatchy_core::meta::{
+    ALL_MC_VERSIONS_LABEL, UNKNOWN_MC_VERSION_GROUP, build_mc_version_dropdown_items,
+    compare_mc_version_desc, default_expanded_mc_groups,
+};
 
 /// 扫描 `saves/` 目录下含 `level.dat` 的有效世界存档名称列表（已排序）。
 fn list_world_save_names(dir: &Path) -> Vec<String> {

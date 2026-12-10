@@ -7,6 +7,11 @@ authors.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+# 开启后将编译期提供的 easytier-core.zip 压缩字节静态内嵌进单个二进制文件
+embed-easytier = []
+
 [dependencies]
 image.workspace = true
 md-5.workspace = true
@@ -15,11 +20,13 @@ serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
+socket2.workspace = true
 sysinfo.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]

@@ -18,6 +18,17 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// 吉祥物与启动器像素图标组。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IconPack {
+    /// 新版像素图标组（`assets/icons/new_icon/`）
+    #[default]
+    New,
+    /// 旧版图标组（历史吉祥物与像素蛋壳）
+    Legacy,
+}
+
 /// 下载镜像源选择。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,6 +46,9 @@ pub enum DownloadMirror {
 pub struct AppConfig {
     /// 外观主题
     pub theme: ThemeMode,
+    /// 吉祥物与启动器图标组（新版像素 / 旧版图标）
+    #[serde(default)]
+    pub icon_pack: IconPack,
     /// 最大堆内存（MB，对应 `-Xmx`）
     pub max_memory_mb: u32,
     /// 用户手动指定的默认 Java 路径（为空时自动探测匹配）
@@ -75,6 +89,16 @@ pub struct AppConfig {
     /// 最近一次完成自动更新检查的 Unix 秒级时间戳（用于 12 小时冷却节流）
     #[serde(default)]
     pub last_update_check_at: Option<i64>,
+    /// 联机信令 Worker 地址（为空则使用内置默认 `https://mp.hatchy.top`）
+    #[serde(default)]
+    pub mp_signaling_url: Option<String>,
+    /// 开房默认最大联机人数（默认 8）
+    #[serde(default = "default_mp_max_players")]
+    pub mp_default_max_players: u8,
+}
+
+const fn default_mp_max_players() -> u8 {
+    8
 }
 
 const fn default_auto_link_shared_resources() -> bool {
@@ -89,6 +113,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Light,
+            icon_pack: IconPack::New,
             max_memory_mb: 4096,
             default_java_path: None,
             download_mirror: DownloadMirror::Bmclapi,
@@ -106,6 +131,8 @@ impl Default for AppConfig {
             auto_check_update: true,
             skipped_update_version: None,
             last_update_check_at: None,
+            mp_signaling_url: None,
+            mp_default_max_players: default_mp_max_players(),
         }
     }
 }
@@ -148,6 +175,7 @@ mod tests {
 
         let cfg = AppConfig {
             theme: ThemeMode::Dark,
+            icon_pack: IconPack::Legacy,
             max_memory_mb: 6144,
             default_java_path: Some(PathBuf::from(r"C:\Program Files\Zulu\zulu-21\bin\java.exe")),
             download_mirror: DownloadMirror::Official,
@@ -170,6 +198,8 @@ mod tests {
             auto_check_update: false,
             skipped_update_version: Some("0.2.0".into()),
             last_update_check_at: Some(1_765_123_456),
+            mp_signaling_url: Some("https://mp.hatchy.top".into()),
+            mp_default_max_players: 12,
         };
 
         cfg.save(&path).expect("保存 config.toml 失败");

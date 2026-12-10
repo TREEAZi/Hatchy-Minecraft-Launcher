@@ -107,7 +107,7 @@ pub fn render_title_bar(
                         }
                     })
                 })
-                .child(pixel_chick_logo(20.0))
+                .child(pixel_chick_logo(app.state.config.icon_pack, 26.0))
                 .child(
                     div()
                         .text_size(px(14.))

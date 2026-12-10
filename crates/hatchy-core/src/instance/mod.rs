@@ -58,6 +58,37 @@ pub fn default_minecraft_dir() -> Option<PathBuf> {
     }
 }
 
+/// 探测本机已存在的默认 Minecraft 游戏根目录列表（按优先级去重，不自动创建目录）：
+/// 1. 启动器可执行文件所在目录下的 `.minecraft`
+/// 2. 启动器当前工作目录下的 `.minecraft`
+/// 3. 操作系统标准默认目录（Windows `%APPDATA%\.minecraft` 等）
+pub fn detect_default_minecraft_dirs() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        candidates.push(exe_dir.join(".minecraft"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join(".minecraft"));
+    }
+    if let Some(sys_default) = default_minecraft_dir() {
+        candidates.push(sys_default);
+    }
+
+    let mut found: Vec<PathBuf> = Vec::new();
+    for dir in candidates {
+        if !dir.is_dir() {
+            continue;
+        }
+        if found.iter().any(|existing| paths_point_to_same_dir(existing, &dir)) {
+            continue;
+        }
+        found.push(dir);
+    }
+    found
+}
+
 /// 单个实例的隔离目录布局句柄。
 #[derive(Debug, Clone)]
 pub struct InstanceLayout {

@@ -11,15 +11,18 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::base::animation::ease_out_cubic;
 use gpui_kit::base::motion::{Presence, Transition};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, FontWeight, IntoElement, ParentElement,
-    PathPromptOptions, Render, ScrollStrategy, SharedString, Styled, Subscription,
-    UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px,
+    AppContext as _, ClipboardItem, Context, Entity, ExternalPaths, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement, PathPromptOptions, Render,
+    ScrollStrategy, SharedString, Styled, Subscription, UniformListScrollHandle, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use hatchy_core::auth::{
     Account, SkinTextureData, YggdrasilAuthSession, YggdrasilProfile,
@@ -33,13 +36,17 @@ use hatchy_core::instance::{
 };
 use hatchy_core::launch::diagnose_crash;
 use hatchy_core::loader::{LoaderKind, format_default_instance_name, sanitize_instance_dir_name};
+use hatchy_core::multiplayer::{
+    ExtraPortSpec, HostRoomParams, JoinRoomParams, MAX_EXTRA_PORTS, validate_extra_ports,
+};
 use hatchy_core::platform::{
     CurseForgeFile, CurseForgeModHit, ModrinthProjectType, ModrinthSearchHit, ModrinthVersion,
     builtin_curseforge_api_key, cached_icon_path, format_mod_filename_with_zh,
 };
-use hatchy_core::updater::normalize_version_str;
+use hatchy_core::brief_ui_error;
+use hatchy_core::updater::{NormalStartupNotice, normalize_version_str, spawn_self_updater};
 use hatchy_storage::{
-    DownloadMirror, NewPlaytimeSession, PlaytimeRange, SkinModelVariant, StoredAccount,
+    DownloadMirror, IconPack, NewPlaytimeSession, PlaytimeRange, SkinModelVariant, StoredAccount,
     StoredAccountKind, ThemeMode, unix_now_secs,
 };
 use tracing::info;
@@ -52,7 +59,6 @@ use crate::components::sidebar::render_sidebar;
 use crate::components::skin_viewer_3d::Skin3dViewerController;
 use crate::components::title_bar::render_title_bar;
 use crate::components::update_modal::render_update_modal;
-use crate::error_text::brief_ui_error;
 use crate::runtime::{CoreBridge, CoreCommand, CoreEvent};
 use crate::state::{
     ALL_MC_VERSIONS_LABEL, AccountModalTab, AppRoute, AppState, AppUpdateState,
@@ -63,11 +69,12 @@ use crate::state::{
     build_mc_version_dropdown_items, compare_mc_version_desc, default_expanded_mc_groups,
 };
 use crate::theme::apply_hatchy_theme;
-use crate::updater::{NormalStartupNotice, spawn_self_updater};
+use crate::tray::{TrayAction, TrayController, init_system_tray};
 use crate::views::download::render_download_view;
 use crate::views::home::render_home_view;
 use crate::views::instances::render_instances_view;
 use crate::views::logs::render_logs_view;
+use crate::views::multiplayer::render_multiplayer_view;
 use crate::views::playtime::render_playtime_view;
 use crate::views::settings::render_settings_view;
 use crate::views::wardrobe::render_wardrobe_view;
@@ -106,6 +113,18 @@ pub struct HatchyApp {
     pub ver_height_input: Entity<InputState>,
     /// 版本独立设置：重命名版本输入框
     pub ver_rename_input: Entity<InputState>,
+    /// 内置联机：房主手动指定本地 MC 端口输入框
+    pub mp_host_port_input: Entity<InputState>,
+    /// 内置联机：房间名称输入框
+    pub mp_room_name_input: Entity<InputState>,
+    /// 内置联机：房主可选密码输入框
+    pub mp_host_password_input: Entity<InputState>,
+    /// 内置联机：高级附加模组端口输入框
+    pub mp_extra_port_input: Entity<InputState>,
+    /// 内置联机：访客 6 位房间码输入框
+    pub mp_join_code_input: Entity<InputState>,
+    /// 内置联机：访客房间密码输入框
+    pub mp_join_password_input: Entity<InputState>,
     /// 设置页最大堆内存（`-Xmx`）原生滑块实体
     pub memory_slider: Entity<SliderState>,
     /// 版本独立设置页最大堆内存（`-Xmx`）原生滑块实体（上限为设备总内存 - 已使用内存）
@@ -150,6 +169,12 @@ pub struct HatchyApp {
     pending_mc_ver_select_sync: bool,
     /// 程序主动改写实例名输入框时短暂屏蔽「手动编辑」标记
     suppress_name_edit_flag: bool,
+    /// 系统托盘图标句柄（持有期间常驻托盘，Drop 时自动销毁）
+    tray: Option<TrayController>,
+    /// 系统托盘事件接收通道（交由 `main.rs` 顶层 App 任务消费，确保隐藏主窗口期间常驻存活）
+    tray_rx: Option<async_channel::Receiver<TrayAction>>,
+    /// 是否已经写过“隐藏到后台托盘”日志
+    logged_tray_hide: bool,
     /// 组件事件订阅句柄集合
     _subscriptions: Vec<Subscription>,
 }
@@ -231,6 +256,24 @@ impl HatchyApp {
         let ver_height_input = cx.new(|cx| InputState::new(window, cx).placeholder("高（如 720）"));
         let ver_rename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新版本名称"));
+        let mp_host_port_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("自动识别或填 25565"));
+        let mp_room_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("默认使用世界标题"));
+        let mp_host_password_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("留空则公开加入");
+            s.set_masked(true, window, cx);
+            s
+        });
+        let mp_extra_port_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("端口号（1024~65535）"));
+        let mp_join_code_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("6 位房间码（如 H8K-39M）"));
+        let mp_join_password_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("若房主设置了密码");
+            s.set_masked(true, window, cx);
+            s
+        });
 
         let alloc_max = state.system_memory.allocatable_max_mb();
         let init_mem = state.config.max_memory_mb.clamp(1024, alloc_max) as f32;
@@ -251,10 +294,9 @@ impl HatchyApp {
 
         let mut subscriptions = Vec::new();
 
-        subscriptions.push(cx.subscribe_in(
+        subscriptions.push(cx.subscribe(
             &version_search_input,
-            window,
-            |this, input, event: &InputEvent, _, cx| {
+            |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.state.version_search = input.read(cx).value().to_string();
                     this.reset_core_version_list_scroll();
@@ -263,10 +305,9 @@ impl HatchyApp {
             },
         ));
 
-        subscriptions.push(cx.subscribe_in(
+        subscriptions.push(cx.subscribe(
             &install_name_input,
-            window,
-            |this, _, event: &InputEvent, _, _| {
+            |this, _, event: &InputEvent, _| {
                 if matches!(event, InputEvent::Change)
                     && !this.suppress_name_edit_flag
                     && let DownloadCoreStep::Configure {
@@ -436,6 +477,20 @@ impl HatchyApp {
             .detach();
         }
 
+        // 若通过将整合包拖放到可执行文件上冷启动，首帧就绪后自动检测阻塞并启动安装流程
+        if !startup_notice.open_paths.is_empty() {
+            let open_paths = startup_notice.open_paths.clone();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.handle_external_modpack_paths(&open_paths, cx);
+                });
+            })
+            .detach();
+        }
+
         // 仅在程序启动时后台静默检查一次更新（运行期间不再自动轮询）
         if state.config.auto_check_update {
             cx.spawn(async move |this, cx| {
@@ -446,6 +501,13 @@ impl HatchyApp {
             })
             .detach();
         }
+
+        // 初始化系统托盘：事件循环交由 `main.rs` 的 App 级任务消费，
+        // 这样点击主窗口关闭键时可直接隐藏（销毁）窗口而不退出进程，托盘与后台服务持续运行。
+        let (tray_controller, tray_rx) = match init_system_tray(state.config.icon_pack) {
+            Some((controller, rx)) => (Some(controller), Some(rx)),
+            None => (None, None),
+        };
 
         Self {
             state,
@@ -466,6 +528,12 @@ impl HatchyApp {
             ver_width_input,
             ver_height_input,
             ver_rename_input,
+            mp_host_port_input,
+            mp_room_name_input,
+            mp_host_password_input,
+            mp_extra_port_input,
+            mp_join_code_input,
+            mp_join_password_input,
             memory_slider,
             ver_memory_slider,
             _ver_memory_slider_sub: ver_memory_slider_sub,
@@ -488,8 +556,68 @@ impl HatchyApp {
             pending_ver_settings_sync: false,
             pending_mc_ver_select_sync: false,
             suppress_name_edit_flag: false,
+            tray: tray_controller,
+            tray_rx,
+            logged_tray_hide: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// 取出系统托盘事件通道供 App 级后台循环消费。
+    pub fn take_tray_rx(&mut self) -> Option<async_channel::Receiver<TrayAction>> {
+        self.tray_rx.take()
+    }
+
+    /// 从系统托盘重新打开主窗口时，重新绑定窗口主题并刷新界面。
+    pub fn on_window_reopened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        apply_hatchy_theme(self.state.config.theme, self.font_family, Some(window), cx);
+        cx.notify();
+    }
+
+    /// 主窗口关闭隐藏到系统托盘时记录一次提示日志。
+    pub fn note_hidden_to_tray(&mut self) {
+        if !self.logged_tray_hide {
+            self.logged_tray_hide = true;
+            self.state.push_log(
+                false,
+                "[Hatchy/INFO] 主窗口已隐藏到后台托盘，点击托盘图标可恢复，右键可完全退出",
+            );
+        }
+    }
+
+    /// 托盘「完全退出」前触发关闭游戏与联机会话，返回 `(需等待游戏, 需等待联机)`。
+    pub fn prepare_quit(&mut self, cx: &mut Context<Self>) -> (bool, bool) {
+        let mut need_wait_game = false;
+        let mut need_wait_mp = false;
+        match &self.state.launch_state {
+            HatchLaunchState::Running { pid, version_name } => {
+                let pid = *pid;
+                let version_name = version_name.clone();
+                self.state.launch_state = HatchLaunchState::Stopping { pid, version_name };
+                self.bridge.send(CoreCommand::StopGame);
+                need_wait_game = true;
+                cx.notify();
+            }
+            HatchLaunchState::Stopping { .. } => {
+                need_wait_game = true;
+            }
+            HatchLaunchState::Launching { .. } | HatchLaunchState::Idle => {}
+        }
+        if self.state.multiplayer.active_room.is_some() {
+            self.bridge.send(CoreCommand::LeaveMultiplayerRoom);
+            need_wait_mp = true;
+        }
+        (need_wait_game, need_wait_mp)
+    }
+
+    /// 返回当前游戏进程与联机会话是否均已完全结束。
+    pub fn is_quit_ready(&self) -> bool {
+        let game_busy = matches!(
+            self.state.launch_state,
+            HatchLaunchState::Running { .. } | HatchLaunchState::Stopping { .. }
+        );
+        let mp_busy = self.state.multiplayer.active_room.is_some();
+        !game_busy && !mp_busy
     }
 
     /// 处理后台 `hatchy-core` 推回的结构化事件。
@@ -2030,6 +2158,60 @@ impl HatchyApp {
                 };
                 self.show_toast(ui_err, cx);
             }
+            CoreEvent::LanWorldsUpdated(worlds) => {
+                self.state.multiplayer.lan_worlds = worlds;
+                if let Some(sel) = self.state.multiplayer.selected_lan_port
+                    && !self
+                        .state
+                        .multiplayer
+                        .lan_worlds
+                        .iter()
+                        .any(|w| w.port == sel)
+                {
+                    self.state.multiplayer.selected_lan_port = None;
+                }
+                cx.notify();
+            }
+            CoreEvent::MultiplayerConnected(summary) => {
+                self.state.multiplayer.busy = false;
+                self.state.multiplayer.busy_label.clear();
+                self.state.multiplayer.error = None;
+                self.state.multiplayer.host_metrics = Default::default();
+                let code = summary.room_code.clone();
+                self.state.multiplayer.active_room = Some(summary);
+                self.state.push_log(
+                    false,
+                    format!("[Multiplayer/INFO] 联机会话已就绪，房间码：{code}"),
+                );
+                self.show_toast("联机房间已就绪", cx);
+                cx.notify();
+            }
+            CoreEvent::MultiplayerHostMetricsUpdated(metrics) => {
+                self.state.multiplayer.host_metrics = metrics;
+                cx.notify();
+            }
+            CoreEvent::MultiplayerDisconnected { reason } => {
+                self.state.multiplayer.busy = false;
+                self.state.multiplayer.busy_label.clear();
+                self.state.multiplayer.active_room = None;
+                self.state.multiplayer.host_metrics = Default::default();
+                if let Some(msg) = reason {
+                    self.state.multiplayer.error = Some(msg.clone());
+                    self.state
+                        .push_log(true, format!("[Multiplayer/WARN] 联机断开：{msg}"));
+                } else {
+                    self.show_toast("已退出联机房间", cx);
+                }
+                cx.notify();
+            }
+            CoreEvent::MultiplayerFailed(err) => {
+                self.state.multiplayer.busy = false;
+                self.state.multiplayer.busy_label.clear();
+                self.state.multiplayer.error = Some(err.clone());
+                self.state
+                    .push_log(true, format!("[Multiplayer/ERROR] {err}"));
+                cx.notify();
+            }
         }
     }
 
@@ -2149,7 +2331,7 @@ impl HatchyApp {
         self.show_toast(format!("已跳过 v{ver}，后续可在设置页手动检查更新"), cx);
     }
 
-    /// 阶段 1 -> 阶段 2：检查游戏/下载保护并拉起自举无头更新器，随后优雅退出旧进程。
+    /// 阶段 1 -> 阶段 2：检查游戏/下载保护并拉起自举无头更新器，随后退出旧进程。
     pub fn restart_and_apply_update(&mut self, cx: &mut Context<Self>) {
         let AppUpdateState::ReadyToInstall {
             update,
@@ -2176,7 +2358,7 @@ impl HatchyApp {
             Ok(()) => {
                 info!(
                     target_version = %update.version,
-                    "自举更新器已启动，正在优雅关闭旧版主窗口..."
+                    "自举更新器已启动，正在关闭旧版主窗口..."
                 );
                 cx.quit();
             }
@@ -3294,10 +3476,10 @@ impl HatchyApp {
 
     pub fn cleanup_launcher_logs_now(&mut self, cx: &mut Context<Self>) {
         let dir = self.state.launcher_logs_dir();
-        let removed = crate::logging::cleanup_expired_logs(
+        let removed = hatchy_core::logging::cleanup_expired_logs(
             &dir,
-            crate::logging::DEFAULT_LOG_RETENTION_DAYS,
-            crate::logging::DEFAULT_MAX_LOG_FILES,
+            hatchy_core::logging::DEFAULT_LOG_RETENTION_DAYS,
+            hatchy_core::logging::DEFAULT_MAX_LOG_FILES,
         );
         if removed > 0 {
             self.show_toast(format!("已清理 {removed} 个过期启动器日志文件"), cx);
@@ -3305,7 +3487,7 @@ impl HatchyApp {
             self.show_toast(
                 format!(
                     "暂无过期日志（自动保留最近 {} 天）",
-                    crate::logging::DEFAULT_LOG_RETENTION_DAYS
+                    hatchy_core::logging::DEFAULT_LOG_RETENTION_DAYS
                 ),
                 cx,
             );
@@ -3691,6 +3873,11 @@ impl HatchyApp {
         }
         if route == AppRoute::Settings {
             self.rebuild_global_memory_slider(cx);
+        }
+        if route == AppRoute::Multiplayer {
+            self.bridge.send(CoreCommand::StartLanDiscovery);
+        } else {
+            self.bridge.send(CoreCommand::StopLanDiscovery);
         }
         if route == AppRoute::Playtime {
             self.state.confirming_clear_playtime = false;
@@ -4252,8 +4439,8 @@ impl HatchyApp {
         title: String,
         cx: &mut Context<Self>,
     ) {
-        if self.state.active_download.is_some() {
-            self.show_toast("当前已有下载任务进行中，请先等待或取消", cx);
+        if let Some(reason) = self.modpack_install_blocker() {
+            self.show_toast(reason, cx);
             return;
         }
         let Some(game_dir) = self.state.config.active_game_dir.clone() else {
@@ -4537,8 +4724,8 @@ impl HatchyApp {
         title: String,
         cx: &mut Context<Self>,
     ) {
-        if self.state.active_download.is_some() {
-            self.show_toast("当前已有下载任务进行中，请稍候", cx);
+        if let Some(reason) = self.modpack_install_blocker() {
+            self.show_toast(reason, cx);
             return;
         }
         let Some(game_dir) = self.state.config.active_game_dir.clone() else {
@@ -4585,9 +4772,84 @@ impl HatchyApp {
         self.show_toast(format!("开始一键导入 Modrinth 整合包「{title}」"), cx);
     }
 
+    /// 检查启动器当前是否允许开始安装整合包；若被其他下载/校验/更新任务阻塞，返回中文提示原因。
+    pub fn modpack_install_blocker(&self) -> Option<String> {
+        if let Some(dl) = &self.state.active_download {
+            return Some(format!(
+                "当前正在执行「{}」，暂无法安装整合包，请等待当前任务完成",
+                dl.instance_name
+            ));
+        }
+        if matches!(
+            self.state.download_core_step,
+            DownloadCoreStep::Installing {
+                finished: false,
+                cancelled: false,
+                error: None,
+                ..
+            }
+        ) {
+            return Some("当前已有安装任务正在准备中，请稍候再试".to_string());
+        }
+        if self.state.verifying_integrity {
+            return Some("当前正在校验游戏文件完整性，请等待校验完成后再安装整合包".to_string());
+        }
+        if matches!(
+            self.state.app_update_state,
+            AppUpdateState::Downloading { .. }
+        ) {
+            return Some("当前正在更新启动器，请等待更新完成后再安装整合包".to_string());
+        }
+        None
+    }
+
+    /// 处理外部拖入窗口或拖到 `hatchy.exe` 上传入的整合包文件路径。
+    pub fn handle_external_modpack_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+
+        let modpacks: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("mrpack"))
+            })
+            .cloned()
+            .collect();
+
+        if modpacks.is_empty() {
+            self.show_toast("暂仅支持拖入 .mrpack 格式的整合包文件", cx);
+            return;
+        }
+
+        if let Some(reason) = self.modpack_install_blocker() {
+            self.state
+                .push_log(false, format!("[Modpack/WARN] 已拦截整合包导入：{reason}"));
+            self.show_toast(reason, cx);
+            return;
+        }
+
+        let extra_count = modpacks.len().saturating_sub(1);
+        let target = modpacks.into_iter().next().unwrap();
+        if extra_count > 0 {
+            self.state.push_log(
+                false,
+                format!(
+                    "[Modpack/INFO] 检测到一次拖入 {} 个整合包，将优先安装「{}」",
+                    extra_count + 1,
+                    target.display()
+                ),
+            );
+        }
+        self.start_import_local_mrpack(target, cx);
+    }
+
     pub fn browse_import_local_mrpack(&mut self, cx: &mut Context<Self>) {
-        if self.state.active_download.is_some() {
-            self.show_toast("当前已有下载任务进行中，请稍候", cx);
+        if let Some(reason) = self.modpack_install_blocker() {
+            self.show_toast(reason, cx);
             return;
         }
         let receiver = cx.prompt_for_paths(PathPromptOptions {
@@ -4610,6 +4872,10 @@ impl HatchyApp {
     }
 
     fn start_import_local_mrpack(&mut self, mrpack_path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(reason) = self.modpack_install_blocker() {
+            self.show_toast(reason, cx);
+            return;
+        }
         let Some(game_dir) = self.state.config.active_game_dir.clone() else {
             self.prompt_empty_game_dir(PendingGameDirAction::ImportLocalMrpack { mrpack_path }, cx);
             return;
@@ -4623,12 +4889,18 @@ impl HatchyApp {
         mrpack_path: PathBuf,
         cx: &mut Context<Self>,
     ) {
+        if let Some(reason) = self.modpack_install_blocker() {
+            self.show_toast(reason, cx);
+            return;
+        }
         let pack_label = mrpack_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("本地整合包")
             .to_string();
 
+        self.state.active_route = AppRoute::Download;
+        self.state.managing_version_target = None;
         self.state.download_tab = DownloadTab::Core;
         self.state.download_core_step = DownloadCoreStep::Installing {
             instance_name: pack_label.clone(),
@@ -4673,6 +4945,23 @@ impl HatchyApp {
         let label = match mode {
             ThemeMode::Light => "已切换至：蛋壳浅色主题",
             ThemeMode::Dark => "已切换至：暖巢深色主题",
+        };
+        self.show_toast(label, cx);
+    }
+
+    /// 设置页：切换像素图标组（新版像素 / 旧版图标）并实时同步系统托盘图标。
+    pub fn set_icon_pack(&mut self, pack: IconPack, cx: &mut Context<Self>) {
+        if self.state.config.icon_pack == pack {
+            return;
+        }
+        self.state.config.icon_pack = pack;
+        self.state.save_config();
+        if let Some(tray) = &self.tray {
+            tray.set_icon_pack(pack);
+        }
+        let label = match pack {
+            IconPack::New => "已切换至：新版图标组",
+            IconPack::Legacy => "已切换至：旧版图标组",
         };
         self.show_toast(label, cx);
     }
@@ -5958,6 +6247,164 @@ impl HatchyApp {
         })
         .detach();
     }
+
+    /// 联机页：点选自动发现的本地局域网世界，自动回填端口与房间标题。
+    pub fn select_lan_world(
+        &mut self,
+        port: u16,
+        motd: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.multiplayer.selected_lan_port = Some(port);
+        self.mp_host_port_input.update(cx, |input, cx| {
+            input.set_value(port.to_string(), window, cx);
+        });
+        if self.mp_room_name_input.read(cx).value().trim().is_empty() {
+            self.mp_room_name_input.update(cx, |input, cx| {
+                input.set_value(&motd, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// 联机页：向高级附加端口列表添加条目（硬限最多 2 个、禁止系统特权端口）。
+    pub fn add_extra_port_spec(&mut self, spec: ExtraPortSpec, cx: &mut Context<Self>) {
+        if self.state.multiplayer.extra_ports.len() >= MAX_EXTRA_PORTS {
+            self.show_toast(format!("最多允许配置 {MAX_EXTRA_PORTS} 个附加端口"), cx);
+            return;
+        }
+        let mut next = self.state.multiplayer.extra_ports.clone();
+        next.push(spec);
+        if let Err(err) = validate_extra_ports(&next) {
+            self.show_toast(err.to_string(), cx);
+            return;
+        }
+        self.state.multiplayer.extra_ports = next;
+        cx.notify();
+    }
+
+    /// 联机页：读取输入框端口并添加到高级附加端口列表。
+    pub fn submit_extra_port_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.mp_extra_port_input.read(cx).value().trim().to_string();
+        let Ok(port) = raw.parse::<u16>() else {
+            self.show_toast("请输入有效的端口号（1024~65535）", cx);
+            return;
+        };
+        let proto = self.state.multiplayer.extra_port_proto;
+        self.add_extra_port_spec(
+            ExtraPortSpec {
+                protocol: proto,
+                service_port: port,
+            },
+            cx,
+        );
+        self.mp_extra_port_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+    }
+
+    /// 联机页：房主发起建房（开房前自动执行本地 MC SLP 探活）。
+    pub fn start_host_multiplayer_room(&mut self, cx: &mut Context<Self>) {
+        let port_raw = self.mp_host_port_input.read(cx).value().trim().to_string();
+        let port = if port_raw.is_empty() {
+            self.state
+                .multiplayer
+                .selected_lan_port
+                .or_else(|| self.state.multiplayer.lan_worlds.first().map(|w| w.port))
+        } else {
+            port_raw.parse::<u16>().ok()
+        };
+        let Some(local_mc_port) = port.filter(|&p| p >= 1024) else {
+            self.state.multiplayer.error =
+                Some("请先在游戏中开启「对局域网开放」，或手动输入有效的本地 MC 端口（1024~65535）".into());
+            cx.notify();
+            return;
+        };
+
+        let room_name = self.mp_room_name_input.read(cx).value().trim().to_string();
+        let password_raw = self
+            .mp_host_password_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let password = (!password_raw.is_empty()).then_some(password_raw);
+
+        self.state.multiplayer.busy = true;
+        self.state.multiplayer.busy_label = "正在校验 MC 端口并创建房间...".to_string();
+        self.state.multiplayer.error = None;
+        cx.notify();
+
+        self.bridge.send(CoreCommand::HostMultiplayerRoom {
+            params: HostRoomParams {
+                local_mc_port,
+                room_name,
+                max_players: self.state.multiplayer.max_players,
+                password,
+                extra_ports: self.state.multiplayer.extra_ports.clone(),
+                signaling_url: self.state.config.mp_signaling_url.clone(),
+                runtime_dir: self.state.runtimes_dir(),
+            },
+        });
+    }
+
+    /// 联机页：访客输入 6 位房间码加入房间。
+    pub fn join_multiplayer_room(&mut self, cx: &mut Context<Self>) {
+        let room_code = self.mp_join_code_input.read(cx).value().trim().to_string();
+        if room_code.is_empty() {
+            self.state.multiplayer.error = Some("请输入房主分享的 6 位房间码".into());
+            cx.notify();
+            return;
+        }
+        let password_raw = self
+            .mp_join_password_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let password = (!password_raw.is_empty()).then_some(password_raw);
+
+        self.state.multiplayer.busy = true;
+        self.state.multiplayer.busy_label = "正在建立安全 P2P 隧道...".to_string();
+        self.state.multiplayer.error = None;
+        cx.notify();
+
+        self.bridge.send(CoreCommand::JoinMultiplayerRoom {
+            params: JoinRoomParams {
+                room_code,
+                password,
+                signaling_url: self.state.config.mp_signaling_url.clone(),
+                runtime_dir: self.state.runtimes_dir(),
+            },
+        });
+    }
+
+    /// 联机页：房主关闭房间或访客退出房间。
+    pub fn leave_multiplayer_room(&mut self, cx: &mut Context<Self>) {
+        self.state.multiplayer.busy = true;
+        self.state.multiplayer.busy_label = "正在断开联机...".to_string();
+        cx.notify();
+        self.bridge.send(CoreCommand::LeaveMultiplayerRoom);
+    }
+
+    /// 联机页：房主踢出并封禁指定访客虚拟 IP。
+    pub fn kick_multiplayer_peer(&mut self, guest_ip: std::net::Ipv4Addr, cx: &mut Context<Self>) {
+        self.bridge
+            .send(CoreCommand::KickMultiplayerPeer { guest_ip });
+        self.show_toast(format!("已踢出并封禁访客 {guest_ip}"), cx);
+    }
+
+    /// 复制文本到系统剪贴板并弹出轻提示。
+    pub fn copy_text_with_toast(
+        &mut self,
+        text: String,
+        toast: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.show_toast(toast, cx);
+    }
 }
 
 impl Render for HatchyApp {
@@ -6025,6 +6472,7 @@ impl Render for HatchyApp {
 
         let route_anim_key: usize = match self.state.active_route {
             AppRoute::Home => 10,
+            AppRoute::Multiplayer => 15,
             AppRoute::Instances => {
                 if self.state.managing_version_target.is_some() {
                     20 + match self.state.version_manage_tab {
@@ -6046,6 +6494,7 @@ impl Render for HatchyApp {
 
         let main_content = match self.state.active_route {
             AppRoute::Home => render_home_view(self, window, cx).into_any_element(),
+            AppRoute::Multiplayer => render_multiplayer_view(self, window, cx).into_any_element(),
             AppRoute::Instances => render_instances_view(self, window, cx).into_any_element(),
             AppRoute::Download => render_download_view(self, window, cx).into_any_element(),
             AppRoute::Playtime => render_playtime_view(self, window, cx).into_any_element(),
@@ -6074,8 +6523,11 @@ impl Render for HatchyApp {
         let account_modal_el = render_account_modal(self, window, cx);
         let empty_dir_modal_el = render_empty_game_dir_modal(self, window, cx);
         let update_modal_el = render_update_modal(self, window, cx);
+        let drop_blocker = self.modpack_install_blocker();
+        let has_active_drag = cx.has_active_drag();
 
         div()
+            .group("hatchy-file-drop")
             .relative()
             .size_full()
             .bg(colors.bg)
@@ -6084,6 +6536,9 @@ impl Render for HatchyApp {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.handle_external_modpack_paths(paths.paths(), cx);
+            }))
             .child(render_title_bar(self, window, cx))
             .child(
                 div()
@@ -6110,6 +6565,82 @@ impl Render for HatchyApp {
             .when_some(account_modal_el, |this, modal| this.child(modal))
             .when_some(empty_dir_modal_el, |this, modal| this.child(modal))
             .when_some(update_modal_el, |this, modal| this.child(modal))
+            // 外部文件拖入窗口时的全屏引导蒙层（仅外部文件拖拽进入时通过 group_drag_over 显现）
+            .when(has_active_drag, |this| {
+                let is_blocked = drop_blocker.is_some();
+                let accent_color = if is_blocked {
+                    colors.wattle
+                } else {
+                    colors.accent
+                };
+                let title_text = if is_blocked {
+                    "当前暂无法安装整合包"
+                } else {
+                    "松开鼠标以安装整合包"
+                };
+                let subtitle_text = drop_blocker.unwrap_or_else(|| {
+                    "支持拖入 .mrpack 整合包文件，松手后自动解析并创建独立实例".to_string()
+                });
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(0.)
+                        .group_drag_over::<ExternalPaths>("hatchy-file-drop", |s| s.opacity(1.))
+                        .bg(colors.bg.opacity(0.76))
+                        .p(px(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w(px(420.))
+                                .p(px(24.))
+                                .rounded(px(18.))
+                                .bg(colors.card)
+                                .border_2()
+                                .border_color(accent_color)
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .w(px(48.))
+                                        .h(px(48.))
+                                        .rounded_full()
+                                        .bg(accent_color.opacity(0.16))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Icon::new(if is_blocked {
+                                                IconName::CircleAlert
+                                            } else {
+                                                IconName::ArrowDown
+                                            })
+                                            .large()
+                                            .text_color(accent_color),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(colors.text)
+                                        .child(title_text),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(colors.muted)
+                                        .text_center()
+                                        .child(subtitle_text),
+                                ),
+                        ),
+                )
+            })
             .when(
                 toast_presence.should_render() && !toast_text.is_empty(),
                 |this| {

@@ -3,18 +3,82 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, Window, div, img,
-    prelude::FluentBuilder as _, px,
+    AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, Pixels, SharedString, Stateful, StatefulInteractiveElement as _, Styled,
+    StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px,
 };
-use hatchy_storage::StoredAccountKind;
+use hatchy_storage::{IconPack, StoredAccountKind};
 
 use crate::app::HatchyApp;
 use crate::components::motion::{page_enter, pulsing_status_dot, spring_px};
 use crate::components::pixel_art::{
-    pixel_chick_hatched, pixel_egg_crack, pixel_egg_idle, pixel_player_avatar,
+    pixel_chick_napping, pixel_chick_running_mascot, pixel_player_avatar,
 };
 use crate::state::{AppRoute, HatchLaunchState, VersionManageTab};
+
+/// 渲染侧边栏贴左边框激活指示条（右上/右下圆角）。
+fn sidebar_active_indicator(top: Pixels, accent: Hsla) -> Div {
+    div()
+        .absolute()
+        .left(px(0.))
+        .top(top)
+        .w(px(4.))
+        .h(px(20.))
+        .rounded_tr(px(4.))
+        .rounded_br(px(4.))
+        .bg(accent)
+}
+
+/// 构造侧边栏通用半圆胶囊菜单项骨架（供全局导航与版本独立管理菜单复用）。
+fn sidebar_pill_base(
+    id: &'static str,
+    label: &'static str,
+    icon: IconName,
+    is_active: bool,
+    colors: &crate::theme::HatchyColors,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w_full()
+        .h(px(38.))
+        .pl(px(14.))
+        .pr(px(12.))
+        .rounded_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .border_1()
+        .cursor_pointer()
+        .when(is_active, |this| {
+            this.bg(colors.pill_active)
+                .border_color(colors.border)
+                .text_color(colors.text)
+        })
+        .when(!is_active, |this| {
+            this.border_color(gpui_kit::transparent_black())
+                .text_color(colors.muted)
+                .hover(|s| s.bg(colors.card_hover).text_color(colors.text))
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(9.))
+                .child(Icon::new(icon).small())
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .child(label),
+                ),
+        )
+}
 
 /// 渲染左侧边栏：当进入某版本的独立管理模式时，自动切换为该版本的专属管理菜单（带平滑切入过渡）。
 pub fn render_sidebar(
@@ -65,7 +129,7 @@ fn render_version_manage_sidebar(
     };
     let indicator_top = spring_px(
         "sidebar-ver-active-indicator",
-        (active_idx as f32) * 42.0 + 10.0,
+        (active_idx as f32) * 42.0 + 9.0,
         window,
         cx,
     );
@@ -76,50 +140,10 @@ fn render_version_manage_sidebar(
                     tab: VersionManageTab,
                     badge: Option<String>| {
         let is_active = tab == active_tab;
-        div()
-            .id(id)
-            .w_full()
-            .h(px(38.))
-            .pl(px(14.))
-            .pr(px(12.))
-            .rounded(px(11.))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .border_1()
-            .cursor_pointer()
-            .when(is_active, |this| {
-                this.bg(colors.pill_active)
-                    .border_color(colors.border)
-                    .text_color(colors.text)
-            })
-            .when(!is_active, |this| {
-                this.border_color(gpui_kit::transparent_black())
-                    .text_color(colors.muted)
-                    .hover(|s| s.bg(colors.card_hover).text_color(colors.text))
-            })
+        sidebar_pill_base(id, label, icon, is_active, &colors)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.switch_version_manage_tab(tab, cx);
             }))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(9.))
-                    .child(Icon::new(icon).small())
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(if is_active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .child(label),
-                    ),
-            )
             .when_some(badge, |this, text| {
                 this.child(
                     div()
@@ -139,7 +163,7 @@ fn render_version_manage_sidebar(
         .w(px(224.))
         .h_full()
         .flex_shrink_0()
-        .p(px(12.))
+        .py(px(12.))
         .bg(colors.sidebar)
         .border_r_1()
         .border_color(colors.border)
@@ -160,72 +184,81 @@ fn render_version_manage_sidebar(
                 // 顶部返回按钮
                 .child(
                     div()
-                        .id("ver-sidebar-back")
-                        .w_full()
-                        .px(px(10.))
-                        .py(px(8.))
-                        .rounded(px(10.))
-                        .bg(colors.card)
-                        .border_1()
-                        .border_color(colors.border)
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(colors.card_hover))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.exit_version_manage(cx);
-                        }))
-                        .child(Icon::new(IconName::ChevronLeft).xsmall())
-                        .child(match app.state.version_manage_return_route {
-                            AppRoute::Home => "返回主页",
-                            AppRoute::Playtime => "返回游戏时间",
-                            _ => "返回实例列表",
-                        }),
+                        .px(px(12.))
+                        .child(
+                            div()
+                                .id("ver-sidebar-back")
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded(px(10.))
+                                .bg(colors.card)
+                                .border_1()
+                                .border_color(colors.border)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.text)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(colors.card_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.exit_version_manage(cx);
+                                }))
+                                .child(Icon::new(IconName::ChevronLeft).xsmall())
+                                .child(match app.state.version_manage_return_route {
+                                    AppRoute::Home => "返回主页",
+                                    AppRoute::Playtime => "返回游戏时间",
+                                    _ => "返回实例列表",
+                                }),
+                        ),
                 )
                 // 当前管理版本标识卡
                 .child(
                     div()
-                        .w_full()
-                        .p(px(10.))
-                        .rounded(px(11.))
-                        .bg(colors.accent_soft)
-                        .border_1()
-                        .border_color(colors.accent)
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
+                        .px(px(12.))
                         .child(
                             div()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(colors.muted)
-                                .child("正在独立管理版本"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(colors.text)
-                                .truncate()
-                                .child(ver.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(colors.muted)
-                                .truncate()
-                                .child(format!("MC {} · {}", ver.mc_version, ver.loader_display())),
+                                .w_full()
+                                .p(px(10.))
+                                .rounded(px(11.))
+                                .bg(colors.accent_soft)
+                                .border_1()
+                                .border_color(colors.accent)
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors.muted)
+                                        .child("正在独立管理版本"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(colors.text)
+                                        .truncate()
+                                        .child(ver.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(colors.muted)
+                                        .truncate()
+                                        .child(format!("MC {} · {}", ver.mc_version, ver.loader_display())),
+                                ),
                         ),
                 )
-                // 版本独立管理菜单项（左侧附带 120fps 弹簧滑移激活指示条）
+                // 版本独立管理菜单项（胶囊按钮 + 贴左边框右上/右下圆角指示条）
                 .child(
                     div()
                         .relative()
+                        .px(px(12.))
                         .flex()
                         .flex_col()
                         .gap(px(4.))
@@ -259,16 +292,7 @@ fn render_version_manage_sidebar(
                             VersionManageTab::Settings,
                             None,
                         ))
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(4.))
-                                .top(indicator_top)
-                                .w(px(3.))
-                                .h(px(18.))
-                                .rounded(px(999.))
-                                .bg(colors.accent),
-                        ),
+                        .child(sidebar_active_indicator(indicator_top, colors.accent)),
                 ),
         ))
 }
@@ -281,6 +305,7 @@ fn render_global_sidebar(
 ) -> impl IntoElement {
     let colors = app.state.colors();
     let reduce_motion = app.state.config.reduce_motion;
+    let icon_pack = app.state.config.icon_pack;
     let active_route = app.state.active_route;
     let version_count = app.state.total_versions_count().to_string();
     let is_running = matches!(
@@ -288,26 +313,28 @@ fn render_global_sidebar(
         HatchLaunchState::Running { .. } | HatchLaunchState::Stopping { .. }
     );
     let has_bg_download = app.state.active_download.is_some();
+    let is_mp_connected = app.state.multiplayer.active_room.is_some();
 
     // 计算当前激活导航项在可见列表中的索引（每行 38px + 4px 间距 = 42px）
     let active_idx: usize = match active_route {
         AppRoute::Home => 0,
-        AppRoute::Playtime => 1,
-        AppRoute::Wardrobe => 2,
-        AppRoute::Instances => 3,
-        AppRoute::Download => 4,
+        AppRoute::Multiplayer => 1,
+        AppRoute::Playtime => 2,
+        AppRoute::Wardrobe => 3,
+        AppRoute::Instances => 4,
+        AppRoute::Download => 5,
         #[cfg(debug_assertions)]
-        AppRoute::Logs => 5,
+        AppRoute::Logs => 6,
         #[cfg(not(debug_assertions))]
         AppRoute::Logs => 0,
         #[cfg(debug_assertions)]
-        AppRoute::Settings => 6,
+        AppRoute::Settings => 7,
         #[cfg(not(debug_assertions))]
-        AppRoute::Settings => 5,
+        AppRoute::Settings => 6,
     };
     let indicator_top = spring_px(
         "sidebar-global-active-indicator",
-        (active_idx as f32) * 42.0 + 10.0,
+        (active_idx as f32) * 42.0 + 9.0,
         window,
         cx,
     );
@@ -348,26 +375,30 @@ fn render_global_sidebar(
         )
     };
 
+    let nap_anim_id = match icon_pack {
+        IconPack::New => "sidebar-chick-nap-new",
+        IconPack::Legacy => "sidebar-chick-nap-legacy",
+    };
     let (mascot_title, mascot_sub, mascot_icon) = match &app.state.launch_state {
         HatchLaunchState::Idle => (
             "小鸡正在打盹",
             "点击右侧 Hatch! 唤醒",
-            pixel_egg_idle(24.0).into_any_element(),
+            pixel_chick_napping(nap_anim_id, icon_pack, 68.0, reduce_motion),
         ),
         HatchLaunchState::Launching { .. } => (
             "咔嚓咔嚓！",
             "小鸡正在努力破壳...",
-            pixel_egg_crack(24.0).into_any_element(),
+            pixel_chick_running_mascot(icon_pack, 68.0).into_any_element(),
         ),
         HatchLaunchState::Running { .. } => (
             "破壳成功啦！",
             "祝你在方块世界玩得开心",
-            pixel_chick_hatched(24.0).into_any_element(),
+            pixel_chick_running_mascot(icon_pack, 68.0).into_any_element(),
         ),
         HatchLaunchState::Stopping { .. } => (
             "正在收尾归巢...",
-            "等待游戏安全保存并退出",
-            pixel_chick_hatched(24.0).into_any_element(),
+            "等待游戏保存并退出",
+            pixel_chick_running_mascot(icon_pack, 68.0).into_any_element(),
         ),
     };
 
@@ -375,7 +406,7 @@ fn render_global_sidebar(
         .w(px(224.))
         .h_full()
         .flex_shrink_0()
-        .p(px(12.))
+        .py(px(12.))
         .bg(colors.sidebar)
         .border_r_1()
         .border_color(colors.border)
@@ -394,73 +425,78 @@ fn render_global_sidebar(
                 .gap(px(12.))
                 .child(
                     div()
-                        .id("sidebar-account-card")
-                        .w_full()
-                        .p(px(10.))
-                        .rounded(px(12.))
-                        .bg(colors.card)
-                        .border_1()
-                        .border_color(colors.border)
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(colors.card_hover))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_account_modal(window, cx);
-                        }))
+                        .px(px(12.))
                         .child(
                             div()
-                                .w(px(36.))
-                                .h(px(36.))
-                                .rounded(px(9.))
-                                .overflow_hidden()
-                                .flex_shrink_0()
-                                .child(acc_avatar),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
+                                .id("sidebar-account-card")
+                                .w_full()
+                                .p(px(10.))
+                                .rounded(px(12.))
+                                .bg(colors.card)
+                                .border_1()
+                                .border_color(colors.border)
                                 .flex()
-                                .flex_col()
-                                .gap(px(2.))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(colors.card_hover))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_account_modal(window, cx);
+                                }))
                                 .child(
                                     div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.text)
-                                        .truncate()
-                                        .child(acc_name),
+                                        .w(px(36.))
+                                        .h(px(36.))
+                                        .rounded(px(9.))
+                                        .overflow_hidden()
+                                        .flex_shrink_0()
+                                        .child(acc_avatar),
                                 )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w(px(0.))
                                         .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(5.))
+                                        .flex_col()
+                                        .gap(px(2.))
                                         .child(
-                                            div().w(px(6.)).h(px(6.)).rounded(px(999.)).bg(acc_dot),
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(colors.text)
+                                                .truncate()
+                                                .child(acc_name),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.))
-                                                .text_color(colors.muted)
-                                                .truncate()
-                                                .child(acc_sub),
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .child(
+                                                    div().w(px(6.)).h(px(6.)).rounded(px(999.)).bg(acc_dot),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(colors.muted)
+                                                        .truncate()
+                                                        .child(acc_sub),
+                                                ),
                                         ),
+                                )
+                                .child(
+                                    Icon::new(IconName::ChevronDown)
+                                        .xsmall()
+                                        .text_color(colors.muted),
                                 ),
-                        )
-                        .child(
-                            Icon::new(IconName::ChevronDown)
-                                .xsmall()
-                                .text_color(colors.muted),
                         ),
                 )
                 .child({
                     let nav_list = div()
                         .relative()
+                        .px(px(12.))
                         .flex()
                         .flex_col()
                         .gap(px(4.))
@@ -472,6 +508,17 @@ fn render_global_sidebar(
                             active_route,
                             None,
                             false,
+                            app,
+                            cx,
+                        ))
+                        .child(nav_item(
+                            "nav-multiplayer",
+                            "联机",
+                            IconName::Globe,
+                            AppRoute::Multiplayer,
+                            active_route,
+                            None,
+                            is_mp_connected,
                             app,
                             cx,
                         ))
@@ -544,50 +591,56 @@ fn render_global_sidebar(
                             app,
                             cx,
                         ))
+                        .child(sidebar_active_indicator(indicator_top, colors.accent))
+                }),
+        ))
+        // 底部小鸡状态卡片（序列帧 PNG 像素小鸡窝在半个蛋壳里探出卡片顶部，下方居中文字）
+        .child(
+            div()
+                .px(px(12.))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .pt(px(28.))
+                        .child(
+                            div()
+                                .w_full()
+                                .pt(px(44.))
+                                .pb(px(12.))
+                                .px(px(12.))
+                                .rounded(px(14.))
+                                .bg(colors.card)
+                                .border_1()
+                                .border_color(colors.border)
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(colors.text)
+                                        .child(mascot_title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(colors.muted)
+                                        .truncate()
+                                        .child(mascot_sub),
+                                ),
+                        )
                         .child(
                             div()
                                 .absolute()
-                                .left(px(4.))
-                                .top(indicator_top)
-                                .w(px(3.))
-                                .h(px(18.))
-                                .rounded(px(999.))
-                                .bg(colors.accent),
-                        )
-                }),
-        ))
-        .child(
-            div()
-                .p(px(10.))
-                .rounded(px(12.))
-                .bg(colors.card)
-                .border_1()
-                .border_color(colors.border)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.))
-                .child(mascot_icon)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(colors.text)
-                                .child(mascot_title),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(colors.muted)
-                                .truncate()
-                                .child(mascot_sub),
+                                .top(px(0.))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(mascot_icon),
                         ),
                 ),
         )
@@ -608,50 +661,10 @@ fn nav_item(
     let colors = app.state.colors();
     let is_active = route == active_route;
 
-    div()
-        .id(id)
-        .w_full()
-        .h(px(38.))
-        .pl(px(14.))
-        .pr(px(12.))
-        .rounded(px(11.))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .border_1()
-        .cursor_pointer()
-        .when(is_active, |this| {
-            this.bg(colors.pill_active)
-                .border_color(colors.border)
-                .text_color(colors.text)
-        })
-        .when(!is_active, |this| {
-            this.border_color(gpui_kit::transparent_black())
-                .text_color(colors.muted)
-                .hover(|s| s.bg(colors.card_hover).text_color(colors.text))
-        })
+    sidebar_pill_base(id, label, icon, is_active, &colors)
         .on_click(cx.listener(move |this, _, _, cx| {
             this.switch_route(route, cx);
         }))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(9.))
-                .child(Icon::new(icon).small())
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(if is_active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .child(label),
-                ),
-        )
         .when_some(badge, |this, (text, bg, fg)| {
             this.child(
                 div()

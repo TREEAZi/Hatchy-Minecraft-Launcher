@@ -16,13 +16,14 @@ use gpui_kit::{
     relative,
 };
 use hatchy_core::instance::SharedResourceKind;
-use hatchy_storage::{DownloadMirror, ThemeMode};
+use hatchy_storage::{DownloadMirror, IconPack, ThemeMode};
 
 use crate::app::HatchyApp;
 use crate::components::motion::{
     SegmentedItem, SegmentedStyle, animated_ratio, animated_switch_pill, loading_spinner,
     sliding_segmented_bar,
 };
+use crate::components::pixel_art::pixel_chick_logo;
 use crate::components::scroll_box::isolated_scroll_y;
 use crate::state::AppUpdateState;
 use crate::theme::hex;
@@ -35,6 +36,7 @@ pub fn render_settings_view(
 ) -> impl IntoElement {
     let colors = app.state.colors();
     let current_theme = app.state.config.theme;
+    let current_icon_pack = app.state.config.icon_pack;
     let current_mem = app.state.config.max_memory_mb;
 
     let sys_mem = app.state.system_memory;
@@ -179,6 +181,106 @@ pub fn render_settings_view(
                                             this.set_theme(ThemeMode::Dark, window, cx);
                                         }))
                                         .child("暖巢炭黑"),
+                                ),
+                        ),
+                )
+                .child(div().w_full().h(px(1.)).bg(colors.border))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors.text)
+                                        .child("图标组"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(colors.muted)
+                                        .child("切换标题栏、左下角小鸡、启动按钮与后台托盘的像素图标组，方便实时对比"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .id("settings-icon-pack-new")
+                                        .px(px(10.))
+                                        .py(px(5.))
+                                        .rounded(px(9.))
+                                        .bg(if current_icon_pack == IconPack::New {
+                                            colors.accent_soft
+                                        } else {
+                                            colors.sidebar
+                                        })
+                                        .text_color(colors.text)
+                                        .border_1()
+                                        .border_color(if current_icon_pack == IconPack::New {
+                                            colors.accent
+                                        } else {
+                                            colors.border
+                                        })
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(colors.card_hover))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_icon_pack(IconPack::New, cx);
+                                        }))
+                                        .child(pixel_chick_logo(IconPack::New, 18.0))
+                                        .child("新版图标"),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-icon-pack-legacy")
+                                        .px(px(10.))
+                                        .py(px(5.))
+                                        .rounded(px(9.))
+                                        .bg(if current_icon_pack == IconPack::Legacy {
+                                            colors.accent_soft
+                                        } else {
+                                            colors.sidebar
+                                        })
+                                        .text_color(colors.text)
+                                        .border_1()
+                                        .border_color(if current_icon_pack == IconPack::Legacy {
+                                            colors.accent
+                                        } else {
+                                            colors.border
+                                        })
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(colors.card_hover))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_icon_pack(IconPack::Legacy, cx);
+                                        }))
+                                        .child(pixel_chick_logo(IconPack::Legacy, 18.0))
+                                        .child("旧版图标"),
                                 ),
                         ),
                 )
@@ -1451,7 +1553,7 @@ fn render_launcher_logs_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> An
                         .child(format!(
                             "按自然日保存至 {}，自动保留最近 {} 天并定期删除过期日志",
                             logs_dir.display(),
-                            crate::logging::DEFAULT_LOG_RETENTION_DAYS
+                            hatchy_core::logging::DEFAULT_LOG_RETENTION_DAYS
                         )),
                 ),
         )

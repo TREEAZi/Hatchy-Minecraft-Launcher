@@ -21,6 +21,7 @@ pub fn render_hatch_button(
     cx: &mut Context<HatchyApp>,
 ) -> AnyElement {
     let colors = app.state.colors();
+    let icon_pack = app.state.config.icon_pack;
     let hovered = app.state.hatch_hovered;
     let current = app.state.current_version();
     let launch_ratio = match &app.state.launch_state {
@@ -78,12 +79,12 @@ pub fn render_hatch_button(
     let icon_element = match &app.state.launch_state {
         HatchLaunchState::Idle => {
             let base = div()
-                .w(px(30.))
-                .h(px(30.))
+                .w(px(38.))
+                .h(px(38.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(pixel_egg_idle(26.0));
+                .child(pixel_egg_idle(icon_pack, 34.0));
 
             if hovered {
                 base.with_animation(
@@ -101,12 +102,12 @@ pub fn render_hatch_button(
             }
         }
         HatchLaunchState::Launching { .. } => div()
-            .w(px(30.))
-            .h(px(30.))
+            .w(px(38.))
+            .h(px(38.))
             .flex()
             .items_center()
             .justify_center()
-            .child(pixel_egg_crack(26.0))
+            .child(pixel_egg_crack(icon_pack, 34.0))
             .with_animation(
                 "hatch-egg-fast-shake",
                 Animation::new(Duration::from_millis(320)).repeat(),
@@ -118,12 +119,12 @@ pub fn render_hatch_button(
             )
             .into_any_element(),
         HatchLaunchState::Running { .. } | HatchLaunchState::Stopping { .. } => div()
-            .w(px(30.))
-            .h(px(30.))
+            .w(px(38.))
+            .h(px(38.))
             .flex()
             .items_center()
             .justify_center()
-            .child(pixel_chick_hatched(26.0))
+            .child(pixel_chick_hatched(icon_pack, 34.0))
             .with_animation(
                 "hatch-chick-pop",
                 Animation::new(Duration::from_millis(420)),

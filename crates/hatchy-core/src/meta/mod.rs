@@ -14,7 +14,11 @@ use tracing::debug;
 use crate::download::source::DownloadSource;
 use crate::error::{CoreError, Result};
 
-pub use manifest::{LatestVersions, VersionManifest, VersionSummary, VersionType};
+pub use manifest::{
+    ALL_MC_VERSIONS_LABEL, LatestVersions, UNKNOWN_MC_VERSION_GROUP, VersionManifest,
+    VersionSummary, VersionType, build_mc_version_dropdown_items, compare_mc_version_desc,
+    default_expanded_mc_groups,
+};
 pub use merge::{load_resolved_version_meta, merge_version_meta};
 pub use rules::{OsRule, Rule, RuleAction, RuleContext};
 pub use version::{

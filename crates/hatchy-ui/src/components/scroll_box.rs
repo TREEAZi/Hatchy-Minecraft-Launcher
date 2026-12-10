@@ -574,12 +574,21 @@ impl gpui_kit::RenderOnce for PersistentSmoothScroll {
 
 /// 占满可用剩余高度（`flex-1 min-h-0`）的 120fps 平滑阻尼滚动容器，自带原生垂直滚动条且绝对防穿透。
 pub fn isolated_scroll_y(id: impl Into<ElementId>, content: impl IntoElement) -> impl IntoElement {
+    isolated_scroll_y_with_reset(id, 0, content)
+}
+
+/// 带外部回顶复位序号（`reset_epoch` 变化时立即刹停惯性并回到顶部）的平滑阻尼滚动容器。
+pub fn isolated_scroll_y_with_reset(
+    id: impl Into<ElementId>,
+    reset_epoch: u64,
+    content: impl IntoElement,
+) -> impl IntoElement {
     PersistentSmoothScroll {
         id: id.into(),
         box_style: None,
         on_reach_bottom: None,
         focus_anchor: None,
-        reset_epoch: 0,
+        reset_epoch,
         content: content.into_any_element(),
     }
 }

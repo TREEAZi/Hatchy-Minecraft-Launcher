@@ -17,7 +17,7 @@ pub mod playtime;
 pub mod skin_library;
 
 pub use accounts::{AccountStore, StoredAccount, StoredAccountKind};
-pub use config::{AppConfig, DownloadMirror, ThemeMode};
+pub use config::{AppConfig, DownloadMirror, IconPack, ThemeMode};
 pub use credentials::{
     delete_refresh_token, delete_yggdrasil_token, load_refresh_token, load_yggdrasil_token,
     save_refresh_token, save_yggdrasil_token,

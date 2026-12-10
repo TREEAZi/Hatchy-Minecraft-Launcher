@@ -7,6 +7,13 @@
 //! - 安全 ZIP 解压（严格拦截 `..` 路径穿越与绝对路径）至暂存目录
 //! - 目标目录写权限预检、`sysinfo` 轮询等待旧进程退出、`.bak` 备份替换与失败自动回滚
 
+pub mod bootstrap;
+
+pub use bootstrap::{
+    ApplyUpdateArgs, NormalStartupNotice, StartupAction, parse_current_startup_action,
+    parse_startup_args, run_headless_apply_update, spawn_post_update_cleanup, spawn_self_updater,
+};
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs::{self, File};

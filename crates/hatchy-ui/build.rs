@@ -1,6 +1,7 @@
 //! Windows 应用图标与版本元数据资源嵌入脚本（零外部构建依赖）。
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../assets/icons/hatchy.ico");
 
     // Windows 默认主线程栈仅 1 MB，GPUI 深层视图树在 Debug 下极易栈溢出；
@@ -40,12 +41,21 @@ fn embed_windows_resources() {
         return;
     };
 
+    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
+    let mut parts = pkg_ver
+        .split('.')
+        .map(|s| s.parse::<u16>().unwrap_or(0));
+    let v_major = parts.next().unwrap_or(0);
+    let v_minor = parts.next().unwrap_or(1);
+    let v_patch = parts.next().unwrap_or(0);
+    let ver_comma = format!("{v_major},{v_minor},{v_patch},0");
+
     let ico_escaped = ico_path.display().to_string().replace('\\', "\\\\");
     let rc_content = format!(
         r#"1 ICON "{ico_escaped}"
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION {ver_comma}
+PRODUCTVERSION {ver_comma}
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -58,11 +68,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Hatchy Project"
             VALUE "FileDescription", "Hatchy Minecraft Launcher"
-            VALUE "FileVersion", "0.1.0"
+            VALUE "FileVersion", "{pkg_ver}"
             VALUE "InternalName", "hatchy"
             VALUE "OriginalFilename", "hatchy.exe"
             VALUE "ProductName", "Hatchy"
-            VALUE "ProductVersion", "0.1.0"
+            VALUE "ProductVersion", "{pkg_ver}"
         END
     END
     BLOCK "VarFileInfo"

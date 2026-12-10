@@ -60,6 +60,14 @@ pub enum CoreError {
     #[error("实例操作失败: {0}")]
     Instance(String),
 
+    /// 内置联机服务（信令、协议守卫、EasyTier 隧道）错误
+    #[error("联机服务错误: {0}")]
+    Multiplayer(String),
+
+    /// 启动器自动更新错误
+    #[error("自动更新失败: {0}")]
+    Updater(String),
+
     /// 尚未实现的功能占位错误
     #[error("功能尚未实现: {0}")]
     Unimplemented(&'static str),

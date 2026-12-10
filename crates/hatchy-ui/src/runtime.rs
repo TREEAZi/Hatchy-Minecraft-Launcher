@@ -41,6 +41,10 @@ use hatchy_core::loader::{
     LoaderKind, LoaderVersionOption, install_instance_with_loader, list_loader_versions,
 };
 use hatchy_core::meta::{VersionManifest, fetch_version_manifest};
+use hatchy_core::multiplayer::{
+    ActiveMultiplayerSession, ActiveRoomSummary, HostGuardMetrics, HostRoomParams, JoinRoomParams,
+    LanWorldInfo, spawn_lan_discovery_listener,
+};
 use hatchy_core::platform::{
     CurseForgeFile, CurseForgeModHit, LocalModUpdateInfo, MCMOD_CACHE_MAX_AGE_SECS, McmodDatabase,
     ModrinthProjectType, ModrinthSearchHit, ModrinthVersion, apply_local_mod_update,
@@ -303,7 +307,7 @@ pub enum CoreCommand {
         mirror: DownloadMirror,
         concurrency: usize,
     },
-    /// 优雅停止当前运行中的游戏进程（发送窗口关闭信号，超时自动兜底强杀）
+    /// 停止当前运行中的游戏进程（发送窗口关闭信号，超时自动兜底强杀）
     StopGame,
     /// 立即强制终止当前运行中的游戏进程
     ForceStopGame,
@@ -343,6 +347,18 @@ pub enum CoreCommand {
     },
     /// 取消正在进行的启动器更新包下载
     CancelAppUpdate,
+    /// 启动本地 Minecraft 局域网世界 UDP 4445 自动监听
+    StartLanDiscovery,
+    /// 停止本地局域网监听
+    StopLanDiscovery,
+    /// 房主创建联机房间（SLP 探活 → 守卫 → Worker 信令 → EasyTier 沙箱子进程）
+    HostMultiplayerRoom { params: HostRoomParams },
+    /// 访客凭 6 位房间码加入联机房间
+    JoinMultiplayerRoom { params: JoinRoomParams },
+    /// 房主关闭房间 / 访客退出房间并终止 EasyTier 子进程
+    LeaveMultiplayerRoom,
+    /// 房主踢出并拉黑指定访客虚拟 IP
+    KickMultiplayerPeer { guest_ip: std::net::Ipv4Addr },
 }
 
 /// 后台下载进度快照（供标题栏胶囊与下载安装详情页共享展示）。
@@ -618,6 +634,16 @@ pub enum CoreEvent {
         update: AvailableUpdate,
         error: String,
     },
+    /// 本地 Minecraft 局域网世界扫描结果更新
+    LanWorldsUpdated(Vec<LanWorldInfo>),
+    /// 联机房间已成功建立（房主或访客）
+    MultiplayerConnected(ActiveRoomSummary),
+    /// 房主守卫实时指标更新（在线玩家与非法连接拦截数）
+    MultiplayerHostMetricsUpdated(HostGuardMetrics),
+    /// 联机会话已断开或主动退出
+    MultiplayerDisconnected { reason: Option<String> },
+    /// 建房或加房失败
+    MultiplayerFailed(String),
 }
 
 /// GPUI 与后台 Tokio 核心之间的跨线程桥接句柄。
@@ -667,6 +693,37 @@ struct SharedResourcePolicy {
     dirs: BTreeMap<String, PathBuf>,
 }
 
+/// 活跃下载任务控制器 RAII 守卫：创建时注册 `DownloadControl`，离开作用域（含异常早退）时自动清空槽位。
+struct ActiveDownloadGuard {
+    slot: Arc<Mutex<Option<DownloadControl>>>,
+    ctrl: DownloadControl,
+}
+
+impl ActiveDownloadGuard {
+    fn acquire(slot: &Arc<Mutex<Option<DownloadControl>>>) -> Self {
+        let ctrl = DownloadControl::new();
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(ctrl.clone());
+        }
+        Self {
+            slot: Arc::clone(slot),
+            ctrl,
+        }
+    }
+
+    fn control(&self) -> DownloadControl {
+        self.ctrl.clone()
+    }
+}
+
+impl Drop for ActiveDownloadGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
+    }
+}
+
 /// 若全局已开启「新版本自动建立资源链接」，则对目标版本隔离目录执行无损自动 Junction 联接。
 fn maybe_auto_link_version(
     policy_slot: &Arc<RwLock<SharedResourcePolicy>>,
@@ -692,13 +749,19 @@ fn maybe_auto_link_version(
 
 async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEvent>) {
     // 后台周期性清理过期启动器日志（每 6 小时检查一次，删除超过 7 天的历史日志）
-    tokio::spawn(crate::logging::run_periodic_log_cleanup(
-        crate::logging::default_launcher_logs_dir(),
+    tokio::spawn(hatchy_core::logging::run_periodic_log_cleanup(
+        hatchy_core::logging::default_launcher_logs_dir(),
     ));
 
     let active_game: Arc<Mutex<Option<GameHandle>>> = Arc::new(Mutex::new(None));
     let active_download_ctrl: Arc<Mutex<Option<DownloadControl>>> = Arc::new(Mutex::new(None));
     let active_update_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+    let active_mp_session: Arc<tokio::sync::Mutex<Option<ActiveMultiplayerSession>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+    let active_lan_stop: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>> =
+        Arc::new(Mutex::new(None));
+    let active_mp_poll_stop: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>> =
+        Arc::new(Mutex::new(None));
     let active_mr_detail_req = Arc::new(AtomicU64::new(0));
     let active_cf_detail_req = Arc::new(AtomicU64::new(0));
     let shared_policy: Arc<RwLock<SharedResourcePolicy>> =
@@ -868,12 +931,8 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                 mirror,
                 concurrency,
             } => {
-                let ctrl = DownloadControl::new();
-                if let Ok(mut guard) = active_download_ctrl.lock() {
-                    *guard = Some(ctrl.clone());
-                }
+                let dl_guard = ActiveDownloadGuard::acquire(&active_download_ctrl);
                 let tx = event_tx.clone();
-                let ctrl_slot = active_download_ctrl.clone();
                 let policy_slot = shared_policy.clone();
                 tokio::spawn(async move {
                     let res = execute_loader_install(
@@ -884,14 +943,12 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                         instance_name.clone(),
                         mirror,
                         concurrency,
-                        ctrl,
+                        dl_guard.control(),
                         tx.clone(),
                     )
                     .await;
 
-                    if let Ok(mut guard) = ctrl_slot.lock() {
-                        *guard = None;
-                    }
+                    drop(dl_guard);
                     let _ = tx.send(CoreEvent::DownloadUpdated(None)).await;
 
                     match res {
@@ -1352,12 +1409,8 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                 mirror,
                 concurrency,
             } => {
-                let ctrl = DownloadControl::new();
-                if let Ok(mut guard) = active_download_ctrl.lock() {
-                    *guard = Some(ctrl.clone());
-                }
+                let dl_guard = ActiveDownloadGuard::acquire(&active_download_ctrl);
                 let tx = event_tx.clone();
-                let ctrl_slot = active_download_ctrl.clone();
                 let policy_slot = shared_policy.clone();
                 tokio::spawn(async move {
                     let res = execute_online_mrpack_install(
@@ -1366,13 +1419,11 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                         &game_dir,
                         mirror,
                         concurrency,
-                        ctrl,
+                        dl_guard.control(),
                         tx.clone(),
                     )
                     .await;
-                    if let Ok(mut guard) = ctrl_slot.lock() {
-                        *guard = None;
-                    }
+                    drop(dl_guard);
                     let _ = tx.send(CoreEvent::DownloadUpdated(None)).await;
                     match res {
                         Ok(inst_name) => {
@@ -1430,12 +1481,8 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                 mirror,
                 concurrency,
             } => {
-                let ctrl = DownloadControl::new();
-                if let Ok(mut guard) = active_download_ctrl.lock() {
-                    *guard = Some(ctrl.clone());
-                }
+                let dl_guard = ActiveDownloadGuard::acquire(&active_download_ctrl);
                 let tx = event_tx.clone();
-                let ctrl_slot = active_download_ctrl.clone();
                 let policy_slot = shared_policy.clone();
                 tokio::spawn(async move {
                     let res = execute_mrpack_version_install(
@@ -1444,13 +1491,11 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                         &game_dir,
                         mirror,
                         concurrency,
-                        ctrl,
+                        dl_guard.control(),
                         tx.clone(),
                     )
                     .await;
-                    if let Ok(mut guard) = ctrl_slot.lock() {
-                        *guard = None;
-                    }
+                    drop(dl_guard);
                     let _ = tx.send(CoreEvent::DownloadUpdated(None)).await;
                     match res {
                         Ok(inst_name) => {
@@ -1615,12 +1660,8 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                 mirror,
                 concurrency,
             } => {
-                let ctrl = DownloadControl::new();
-                if let Ok(mut guard) = active_download_ctrl.lock() {
-                    *guard = Some(ctrl.clone());
-                }
+                let dl_guard = ActiveDownloadGuard::acquire(&active_download_ctrl);
                 let tx = event_tx.clone();
-                let ctrl_slot = active_download_ctrl.clone();
                 let policy_slot = shared_policy.clone();
                 tokio::spawn(async move {
                     let client = match build_http_client() {
@@ -1637,6 +1678,7 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                     };
                     let source = to_mirror_source(mirror);
                     let (dl_tx, dl_rx) = mpsc::unbounded_channel();
+                    let ctrl = dl_guard.control();
                     let bridge = spawn_download_progress_bridge(
                         "导入整合包".into(),
                         "正在解析并并发下载整合包内容...".into(),
@@ -1657,9 +1699,7 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                     )
                     .await;
                     let _ = bridge.await;
-                    if let Ok(mut guard) = ctrl_slot.lock() {
-                        *guard = None;
-                    }
+                    drop(dl_guard);
                     let _ = tx.send(CoreEvent::DownloadUpdated(None)).await;
 
                     match res {
@@ -2807,8 +2847,217 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                     info!("已收到取消启动器更新下载请求");
                 }
             }
+            CoreCommand::StartLanDiscovery => {
+                let already_running = active_lan_stop
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+                if !already_running {
+                    match spawn_lan_discovery_listener() {
+                        Ok((stop_tx, mut worlds_rx)) => {
+                            if let Ok(mut g) = active_lan_stop.lock() {
+                                *g = Some(stop_tx);
+                            }
+                            let tx = event_tx.clone();
+                            tokio::spawn(async move {
+                                while let Some(worlds) = worlds_rx.recv().await {
+                                    if tx.send(CoreEvent::LanWorldsUpdated(worlds)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            warn!("启动本地局域网 UDP 4445 监听失败: {e}");
+                        }
+                    }
+                }
+            }
+            CoreCommand::StopLanDiscovery => {
+                if let Ok(mut g) = active_lan_stop.lock()
+                    && let Some(stop_tx) = g.take()
+                {
+                    let _ = stop_tx.send(true);
+                }
+            }
+            CoreCommand::HostMultiplayerRoom { params } => {
+                let tx = event_tx.clone();
+                let session_slot = Arc::clone(&active_mp_session);
+                let poll_slot = Arc::clone(&active_mp_poll_stop);
+                tokio::spawn(async move {
+                    if let Some(prev) = session_slot.lock().await.take() {
+                        prev.shutdown().await;
+                    }
+                    if let Ok(mut pg) = poll_slot.lock()
+                        && let Some(st) = pg.take()
+                    {
+                        let _ = st.send(true);
+                    }
+                    match ActiveMultiplayerSession::start_host(params).await {
+                        Ok(session) => {
+                            let summary = session.summary.clone();
+                            *session_slot.lock().await = Some(session);
+                            let _ = tx.send(CoreEvent::MultiplayerConnected(summary)).await;
+                            spawn_mp_health_poller(session_slot, poll_slot, tx);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(CoreEvent::MultiplayerFailed(e.to_string())).await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::JoinMultiplayerRoom { params } => {
+                let tx = event_tx.clone();
+                let session_slot = Arc::clone(&active_mp_session);
+                let poll_slot = Arc::clone(&active_mp_poll_stop);
+                tokio::spawn(async move {
+                    if let Some(prev) = session_slot.lock().await.take() {
+                        prev.shutdown().await;
+                    }
+                    if let Ok(mut pg) = poll_slot.lock()
+                        && let Some(st) = pg.take()
+                    {
+                        let _ = st.send(true);
+                    }
+                    match ActiveMultiplayerSession::start_guest(params).await {
+                        Ok(session) => {
+                            let summary = session.summary.clone();
+                            *session_slot.lock().await = Some(session);
+                            let _ = tx.send(CoreEvent::MultiplayerConnected(summary)).await;
+                            spawn_mp_health_poller(session_slot, poll_slot, tx);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(CoreEvent::MultiplayerFailed(e.to_string())).await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::LeaveMultiplayerRoom => {
+                let tx = event_tx.clone();
+                let session_slot = Arc::clone(&active_mp_session);
+                let poll_slot = Arc::clone(&active_mp_poll_stop);
+                tokio::spawn(async move {
+                    if let Ok(mut pg) = poll_slot.lock()
+                        && let Some(st) = pg.take()
+                    {
+                        let _ = st.send(true);
+                    }
+                    if let Some(session) = session_slot.lock().await.take() {
+                        session.shutdown().await;
+                    }
+                    let _ = tx
+                        .send(CoreEvent::MultiplayerDisconnected { reason: None })
+                        .await;
+                });
+            }
+            CoreCommand::KickMultiplayerPeer { guest_ip } => {
+                let tx = event_tx.clone();
+                let session_slot = Arc::clone(&active_mp_session);
+                tokio::spawn(async move {
+                    let metrics = {
+                        let guard = session_slot.lock().await;
+                        if let Some(session) = guard.as_ref() {
+                            session.kick_peer(guest_ip);
+                            session.host_metrics()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(m) = metrics {
+                        let _ = tx.send(CoreEvent::MultiplayerHostMetricsUpdated(m)).await;
+                    }
+                });
+            }
         }
     }
+
+    // 后台事件循环结束（应用退出）时确保注销房间并终止 EasyTier 子进程
+    if let Some(session) = active_mp_session.lock().await.take() {
+        session.shutdown().await;
+    }
+}
+
+/// 联机会话运行期间每 2 秒轮询 EasyTier 子进程健康状态、房主守卫实时指标，
+/// 并在房主模式下持续检测本机 Minecraft 端口是否仍然存活（连续 3 次探测失败则自动关闭联机房间）。
+fn spawn_mp_health_poller(
+    session_slot: Arc<tokio::sync::Mutex<Option<ActiveMultiplayerSession>>>,
+    poll_slot: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    tx: Sender<CoreEvent>,
+) {
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    if let Ok(mut g) = poll_slot.lock() {
+        *g = Some(stop_tx);
+    }
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.tick().await;
+        let mut consecutive_mc_port_failures: u8 = 0;
+        loop {
+            tokio::select! {
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => {
+                    let host_mc_port = {
+                        let mut guard = session_slot.lock().await;
+                        let Some(session) = guard.as_mut() else {
+                            break;
+                        };
+                        if let Some(err_reason) = session.check_process_health() {
+                            let exited = guard.take();
+                            drop(guard);
+                            if let Some(s) = exited {
+                                s.shutdown().await;
+                            }
+                            let _ = tx
+                                .send(CoreEvent::MultiplayerDisconnected {
+                                    reason: Some(err_reason),
+                                })
+                                .await;
+                            break;
+                        }
+                        if let Some(metrics) = session.host_metrics() {
+                            let _ = tx.send(CoreEvent::MultiplayerHostMetricsUpdated(metrics)).await;
+                        }
+                        session.host_local_mc_port()
+                    };
+
+                    // 房主模式：确认本地 Minecraft 局域网端口仍然开放；若游戏已退出或关闭局域网则自动关房
+                    if let Some(mc_port) = host_mc_port {
+                        let alive = tokio::time::timeout(
+                            Duration::from_millis(800),
+                            tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, mc_port)),
+                        )
+                        .await
+                        .is_ok_and(|res| res.is_ok());
+
+                        if alive {
+                            consecutive_mc_port_failures = 0;
+                        } else {
+                            consecutive_mc_port_failures = consecutive_mc_port_failures.saturating_add(1);
+                            if consecutive_mc_port_failures >= 3 {
+                                warn!("检测到本地 Minecraft 端口 {mc_port} 已关闭，自动关闭联机房间");
+                                let exited = session_slot.lock().await.take();
+                                if let Some(s) = exited {
+                                    s.shutdown().await;
+                                }
+                                let _ = tx
+                                    .send(CoreEvent::MultiplayerDisconnected {
+                                        reason: Some(format!(
+                                            "检测到本地 Minecraft 世界（端口 {mc_port}）已关闭，联机房间已自动关闭"
+                                        )),
+                                    })
+                                    .await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// 下载并解码当前激活皮肤、激活披风与全部已拥有披风的卡片预览图（自动优先升级 HTTPS 与复用本地缓存）。

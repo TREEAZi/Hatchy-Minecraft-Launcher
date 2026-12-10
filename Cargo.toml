@@ -25,9 +25,11 @@ smallvec = "1"
 
 # GPUI 原生 GUI 套件（锁定兼容的 gpui + gpui-component + assets 组合）
 gpui-kit = "=0.9.1"
+tray-icon = "0.21"
 
 # 网络请求（启用 rustls-tls，避免跨平台 OpenSSL 依赖）
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+socket2 = "0.5"
 
 # 序列化与配置
 serde = { version = "1", features = ["derive"] }

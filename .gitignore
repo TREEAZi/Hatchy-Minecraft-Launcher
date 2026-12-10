@@ -37,3 +37,6 @@ desktop.ini
 # 文档与本地 CLI 调试模块
 /docs
 /crates/hatchy-cli
+
+# 自托管 Cloudflare Worker 联机信令与私有引导节点（不随主仓库公开）
+/cloudflare/

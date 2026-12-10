@@ -1,10 +1,10 @@
 //! 桌面端自举自动更新器（方案 2：`--apply-update` 无头模式与阶段 3 异步清理）。
 //!
 //! 严格零 `unsafe` 实现：
-//! - 阶段 1（旧进程 GUI）：[`spawn_self_updater`] 校验目标目录写权限后，以无黑框模式拉起暂存目录新版 `hatchy.exe`
-//! - 阶段 2（临时进程无头）：[`run_headless_apply_update`] 跳过 GPUI，通过 `sysinfo` 轮询等待旧 PID 退出，
+//! - 阶段 1（旧进程）：[`spawn_self_updater`] 校验目标目录写权限后，以无黑框模式拉起暂存目录新版 `hatchy.exe`
+//! - 阶段 2（临时进程无头）：[`run_headless_apply_update`] 跳过 GUI，通过 `sysinfo` 轮询等待旧 PID 退出，
 //!   执行 `.bak` 备份与覆盖替换（失败自动回滚），随后继承原工作目录拉起新版正式进程
-//! - 阶段 3（新版进程 GUI）：[`spawn_post_update_cleanup`] 后台延迟重试清理 `.bak`、暂存 `stage` 目录与旧更新包
+//! - 阶段 3（新版进程）：[`spawn_post_update_cleanup`] 后台延迟重试清理 `.bak`、暂存 `stage` 目录与旧更新包
 
 use std::ffi::OsString;
 use std::fs;
@@ -12,13 +12,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
-use hatchy_core::updater::{
-    apply_staged_files_with_rollback, verify_dir_writable, wait_for_process_exit,
-};
 use tracing::{error, info, warn};
 
+use crate::error::{CoreError, Result};
 use crate::logging::init_launcher_logging_in_dir;
+use crate::updater::{
+    apply_staged_files_with_rollback, verify_dir_writable, wait_for_process_exit,
+};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -40,7 +40,7 @@ pub struct ApplyUpdateArgs {
     pub stage_dir: Option<PathBuf>,
 }
 
-/// 正常 GUI 启动时携带的更新后置通知与清理任务。
+/// 正常 GUI 启动时携带的更新后置通知、清理任务与外部打开文件路径。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NormalStartupNotice {
     /// 需要后台异步清理的暂存目录（`--cleanup-update <stage_dir>`）
@@ -51,12 +51,14 @@ pub struct NormalStartupNotice {
     pub updated_from: Option<String>,
     /// 若更新替换失败并已自动回滚，携带简短失败说明（`--update-failed <reason>`）
     pub update_failed: Option<String>,
+    /// 命令行直接传入的外部文件路径（例如将 `.mrpack` 整合包拖到 `hatchy.exe` 上打开）
+    pub open_paths: Vec<PathBuf>,
 }
 
 /// 启动器进程入口路由动作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartupAction {
-    /// 无头自举更新模式（跳过 GPUI 初始化）
+    /// 无头自举更新模式（跳过 GUI 初始化）
     ApplyUpdate(ApplyUpdateArgs),
     /// 正常桌面 GUI 模式
     Normal(NormalStartupNotice),
@@ -67,7 +69,7 @@ pub fn parse_current_startup_action() -> StartupAction {
     parse_startup_args(std::env::args_os().skip(1))
 }
 
-/// 解析启动参数（不含 `argv[0]`），保持向后兼容（忽略未识别参数）。
+/// 解析启动参数（不含 `argv[0]`），保持向后兼容（忽略未识别开关，收集位置参数为文件路径）。
 pub fn parse_startup_args<I, S>(args: I) -> StartupAction
 where
     I: IntoIterator<Item = S>,
@@ -185,6 +187,10 @@ where
                 }
             }
             _ => {
+                // 收集非开关形式的位置参数（如 Windows 将整合包文件拖到 exe 上传入的文件路径）
+                if !flag.starts_with('-') && !flag.trim().is_empty() {
+                    notice.open_paths.push(PathBuf::from(&list[i]));
+                }
                 i += 1;
             }
         }
@@ -205,26 +211,30 @@ where
     StartupAction::Normal(notice)
 }
 
-/// 阶段 1（旧进程 GUI）：预检目录写权限后，无黑框拉起暂存目录中的新版自举更新器进程。
+/// 阶段 1（旧进程）：预检目录写权限后，无黑框拉起暂存目录中的新版自举更新器进程。
 pub fn spawn_self_updater(stage_dir: &Path, stage_exe: &Path, from_version: &str) -> Result<()> {
     if !stage_exe.is_file() {
-        bail!("就绪的新版程序文件不存在，请重新下载更新包");
+        return Err(CoreError::Updater(
+            "就绪的新版程序文件不存在，请重新下载更新包".into(),
+        ));
     }
 
-    let current_exe = std::env::current_exe().context("无法定位当前启动器可执行文件路径")?;
+    let current_exe = std::env::current_exe()
+        .map_err(|e| CoreError::Updater(format!("无法定位当前启动器可执行文件路径: {e}")))?;
     let target_dir = current_exe
         .parent()
-        .context("无法解析当前启动器所在目录")?
+        .ok_or_else(|| CoreError::Updater("无法解析当前启动器所在目录".into()))?
         .to_path_buf();
     let target_exe = current_exe
         .file_name()
         .and_then(|n| n.to_str())
-        .context("无法解析当前启动器文件名")?
+        .ok_or_else(|| CoreError::Updater("无法解析当前启动器文件名".into()))?
         .to_string();
     let work_dir = std::env::current_dir().unwrap_or_else(|_| target_dir.clone());
 
     // 预检目标目录普通写权限，避免 Program Files 等只读目录白重启
-    verify_dir_writable(&target_dir).context("目标安装目录无写入权限，请手动下载替换")?;
+    verify_dir_writable(&target_dir)
+        .map_err(|e| CoreError::Updater(format!("目标安装目录无写入权限，请手动下载替换: {e}")))?;
 
     let pid = std::process::id();
     let mut cmd = Command::new(stage_exe);
@@ -250,7 +260,8 @@ pub fn spawn_self_updater(stage_dir: &Path, stage_exe: &Path, from_version: &str
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    cmd.spawn().context("启动自举更新进程失败")?;
+    cmd.spawn()
+        .map_err(|e| CoreError::Updater(format!("启动自举更新进程失败: {e}")))?;
     info!(
         stage_exe = %stage_exe.display(),
         target_dir = %target_dir.display(),
@@ -345,7 +356,7 @@ fn relaunch_target_with_failure(target_exe: &Path, work_dir: &Path, reason: &str
     }
 }
 
-/// 阶段 3（新版正式进程 GUI）：后台异步延迟重试清理 `.bak`、暂存 `stage` 目录与旧更新压缩包。
+/// 阶段 3（新版正式进程）：后台异步延迟重试清理 `.bak`、暂存 `stage` 目录与旧更新压缩包。
 pub fn spawn_post_update_cleanup(cleanup_dir: Option<PathBuf>, cleanup_bak: Option<PathBuf>) {
     if cleanup_dir.is_none() && cleanup_bak.is_none() {
         return;
@@ -530,6 +541,7 @@ mod tests {
                 cleanup_bak: Some(PathBuf::from(r"E:\Games\Hatchy\hatchy.exe.bak")),
                 updated_from: Some("0.1.0".to_string()),
                 update_failed: None,
+                open_paths: Vec::new(),
             })
         );
 
@@ -541,6 +553,19 @@ mod tests {
                 cleanup_bak: None,
                 updated_from: None,
                 update_failed: Some("目标目录无写入权限".to_string()),
+                open_paths: Vec::new(),
+            })
+        );
+
+        let drop_action = parse_startup_args([r"D:\Downloads\Fabulously Optimized.mrpack"]);
+        assert_eq!(
+            drop_action,
+            StartupAction::Normal(NormalStartupNotice {
+                cleanup_dir: None,
+                cleanup_bak: None,
+                updated_from: None,
+                update_failed: None,
+                open_paths: vec![PathBuf::from(r"D:\Downloads\Fabulously Optimized.mrpack")],
             })
         );
     }
