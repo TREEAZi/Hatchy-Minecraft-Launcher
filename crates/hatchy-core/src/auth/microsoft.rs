@@ -1,28 +1,36 @@
-//! 微软正版 OAuth 2.0 Device Code 完整认证链路（零 WebView 依赖）。
+//! 微软正版 OAuth 2.0 授权码 + PKCE 完整认证链路（自建 Cloudflare Worker 中转，零 WebView 依赖）。
 //!
 //! 凭据换取流程：
-//! 1. `request_device_code`：向 Microsoft Identity Platform 申请 8 位授权码与验证页 URL
-//! 2. `poll_microsoft_token`：轮询换取 `Microsoft Access Token` + `Refresh Token`
-//! 3. `refresh_microsoft_token`：使用钥匙串中的 `Refresh Token` 静默续期
-//! 4. `complete_minecraft_auth`：依次换取 `XBL → XSTS → Minecraft Access Token → 所有权校验 & Profile`
-//! 5. `fetch_player_avatar_png`：下载并缓存正版玩家头部头像 PNG
+//! 1. `begin_microsoft_oauth`：绑定本地回环端口、生成随机 `state` 与 PKCE 密钥对，并构造 Worker 授权 URL
+//! 2. `MicrosoftLocalAuthSession::wait_for_callback`：监听 `GET /callback`，严格校验 `state`，响应中文 HTML 后立即关闭监听
+//! 3. `exchange_microsoft_code`：调用 Worker `POST /token` 换取 `Microsoft Access Token` + `Refresh Token`
+//! 4. `refresh_microsoft_token`：调用 Worker `POST /refresh` 静默续期，并在返回新 `refresh_token` 时更新本地凭据
+//! 5. `complete_minecraft_auth`：由客户端本机直连完成 `XBL → XSTS → Minecraft Access Token → 所有权校验 & Profile`
+//! 6. `fetch_player_avatar_png`：本机直连 Mojang 官方下载并缓存正版玩家头部头像 PNG
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use image::imageops::FilterType;
 use image::{ImageFormat, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::auth::{Account, AccountType};
 use crate::error::{CoreError, Result};
 
-const MS_DEVICE_CODE_URL: &str =
-    "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
-const MS_TOKEN_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
+/// 自建 Cloudflare Worker 无状态 OAuth 中转服务基址。
+pub const AUTH_WORKER_BASE_URL: &str = "https://auth.hatchy.top";
+/// 本地 OAuth 回调监听默认超时时间（5 分钟）。
+pub const AUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+
 const XBL_AUTH_URL: &str = "https://user.auth.xboxlive.com/user/authenticate";
 const XSTS_AUTH_URL: &str = "https://xsts.auth.xboxlive.com/xsts/authorize";
 const MC_LOGIN_XBOX_URL: &str = "https://api.minecraftservices.com/authentication/login_with_xbox";
@@ -31,53 +39,241 @@ const MC_PROFILE_URL: &str = "https://api.minecraftservices.com/minecraft/profil
 const MC_SKINS_URL: &str = "https://api.minecraftservices.com/minecraft/profile/skins";
 const MC_ACTIVE_SKIN_URL: &str = "https://api.minecraftservices.com/minecraft/profile/skins/active";
 const MC_ACTIVE_CAPE_URL: &str = "https://api.minecraftservices.com/minecraft/profile/capes/active";
-const MS_OAUTH_SCOPE: &str = "XboxLive.signin offline_access";
 
-/// Hatchy 内置微软正版登录 Azure Application (client) ID（编译期通过环境变量 `HATCHY_MS_CLIENT_ID` 注入，避免明文提交仓库）。
-pub const MICROSOFT_CLIENT_ID: Option<&str> = option_env!("HATCHY_MS_CLIENT_ID");
+/// 发起微软浏览器授权后交由 UI 展示与唤起浏览器的只读信息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MicrosoftOAuthStartInfo {
+    /// 需在系统默认浏览器中打开的 Worker 授权入口 URL
+    pub authorize_url: String,
+    /// 本机回环回调监听端口（1024–65535）
+    pub callback_port: u16,
+}
 
-/// 获取并校验内置的微软 Azure Application Client ID。
-pub fn builtin_client_id() -> Result<&'static str> {
-    let id = MICROSOFT_CLIENT_ID.map(str::trim).unwrap_or("");
-    if id.is_empty() {
-        return Err(CoreError::Auth(
-            "尚未配置微软正版登录 Client ID（请在本地 .cargo/config.toml 或构建环境中设置 HATCHY_MS_CLIENT_ID）"
-                .to_string(),
-        ));
+/// 已启动本地回调监听的微软 OAuth 临时会话。
+#[derive(Debug)]
+pub struct MicrosoftLocalAuthSession {
+    listener: TcpListener,
+    callback_port: u16,
+    state: String,
+    code_verifier: String,
+    authorize_url: String,
+}
+
+impl MicrosoftLocalAuthSession {
+    /// 获取供 UI 唤起浏览器与“重新打开浏览器”按钮使用的启动信息。
+    pub fn start_info(&self) -> MicrosoftOAuthStartInfo {
+        MicrosoftOAuthStartInfo {
+            authorize_url: self.authorize_url.clone(),
+            callback_port: self.callback_port,
+        }
     }
-    Ok(id)
+
+    /// 等待浏览器完成微软授权并跳回 `http://127.0.0.1:<port>/callback`。
+    ///
+    /// - 严格使用常量时间比对校验 `state`，不匹配立即拒绝；
+    /// - 无论成功或失败均向浏览器返回简洁中文 HTML 页面并立即释放本地监听端口；
+    /// - 内置超时保护（`timeout`）与外部取消通道（`cancel_rx`），避免端口泄漏或任务挂起。
+    pub async fn wait_for_callback(
+        self,
+        timeout: Duration,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> Result<(String, String)> {
+        let Self {
+            listener,
+            callback_port,
+            state: expected_state,
+            code_verifier,
+            ..
+        } = self;
+
+        if *cancel_rx.borrow() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        info!(
+            port = callback_port,
+            timeout_secs = timeout.as_secs(),
+            "本地微软 OAuth 回调监听已启动，等待浏览器授权回跳"
+        );
+
+        loop {
+            let accept_res = tokio::select! {
+                changed = cancel_rx.changed() => {
+                    if changed.is_err() || *cancel_rx.borrow() {
+                        info!(port = callback_port, "用户已取消微软登录，关闭本地回调监听");
+                        return Err(CoreError::Cancelled);
+                    }
+                    continue;
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    warn!(port = callback_port, "等待微软浏览器授权回调超时，关闭本地回调监听");
+                    return Err(CoreError::Auth(
+                        "微软浏览器授权超时，请重新发起登录".to_string(),
+                    ));
+                }
+                res = listener.accept() => res,
+            };
+
+            let (mut stream, peer_addr) = match accept_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    warn!(port = callback_port, error = %err, "本地回调监听接收连接失败");
+                    return Err(CoreError::Io(err));
+                }
+            };
+
+            debug!(port = callback_port, peer = %peer_addr, "收到本地回调端口 HTTP 连接");
+
+            let Some(request_line) = read_http_request_line(&mut stream).await else {
+                // 忽略浏览器空预连接或读取超时连接，继续等待真正的回调请求
+                continue;
+            };
+
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("");
+            let (path, query) = match target.split_once('?') {
+                Some((p, q)) => (p, q),
+                None => (target, ""),
+            };
+
+            // 忽略浏览器自动发起的 /favicon.ico 等非回调路径请求
+            if !method.eq_ignore_ascii_case("GET") || path != "/callback" {
+                let _ = write_http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    "Not Found",
+                )
+                .await;
+                continue;
+            }
+
+            let params = parse_query_params(query);
+            let returned_state = params.get("state").map(String::as_str).unwrap_or("");
+
+            // 严格校验 state，防止 CSRF / 会话混淆攻击
+            if returned_state.is_empty()
+                || !constant_time_eq(returned_state.as_bytes(), expected_state.as_bytes())
+            {
+                let html = build_callback_html(
+                    false,
+                    "授权校验失败",
+                    "安全校验（state）未通过，本次登录已被拒绝。您可以关闭此标签页并返回启动器重试。",
+                );
+                let _ = write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/html; charset=utf-8",
+                    &html,
+                )
+                .await;
+                warn!(
+                    port = callback_port,
+                    "微软授权回调 state 不匹配，已拒绝本次登录"
+                );
+                return Err(CoreError::Auth(
+                    "微软授权回调 state 校验失败，已拒绝本次登录".to_string(),
+                ));
+            }
+
+            // 回调携带 OAuth error 时，返回友好中文页面并结束监听
+            if let Some(error_code) = params
+                .get("error")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                let error_desc = params
+                    .get("error_description")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty());
+
+                let (page_title, page_desc, core_err) =
+                    if error_code == "access_denied" || error_code == "authorization_declined" {
+                        (
+                            "已取消授权",
+                            "您已取消微软账号授权，可关闭此标签页并返回启动器。".to_string(),
+                            "用户已取消微软账号授权".to_string(),
+                        )
+                    } else {
+                        let detail = error_desc
+                            .map(|d| format!("（{error_code}: {d}）"))
+                            .unwrap_or_else(|| format!("（{error_code}）"));
+                        (
+                            "授权未完成",
+                            format!(
+                                "微软授权未能完成，可关闭此标签页并返回启动器重试。错误详情：{}",
+                                escape_html(error_desc.unwrap_or(error_code))
+                            ),
+                            format!("微软授权失败{detail}"),
+                        )
+                    };
+
+                let html = build_callback_html(false, page_title, &page_desc);
+                let _ =
+                    write_http_response(&mut stream, "200 OK", "text/html; charset=utf-8", &html)
+                        .await;
+                warn!(
+                    port = callback_port,
+                    error = error_code,
+                    "微软授权回调返回错误"
+                );
+                return Err(CoreError::Auth(core_err));
+            }
+
+            let Some(code) = params
+                .get("code")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+            else {
+                let html = build_callback_html(
+                    false,
+                    "授权参数缺失",
+                    "未收到有效的授权码，请关闭此标签页并返回启动器重试。",
+                );
+                let _ = write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/html; charset=utf-8",
+                    &html,
+                )
+                .await;
+                return Err(CoreError::Auth(
+                    "微软授权回调缺少有效的 code 参数".to_string(),
+                ));
+            };
+
+            let html = build_callback_html(
+                true,
+                "授权已完成",
+                "授权已完成，可关闭此标签页并返回启动器。",
+            );
+            let _ =
+                write_http_response(&mut stream, "200 OK", "text/html; charset=utf-8", &html).await;
+
+            info!(
+                port = callback_port,
+                "已成功接收微软 OAuth 回调并关闭本地监听"
+            );
+            return Ok((code, code_verifier));
+        }
+    }
 }
 
-/// 第一步：微软 Device Code 响应模型（供 UI 展示 8 位授权码与唤起浏览器）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeviceCodeInfo {
-    /// 展示给用户的短授权码（通常为 8 位大写字母数字）
-    pub user_code: String,
-    /// 用于后台轮询的设备码
-    pub device_code: String,
-    /// 用户需在浏览器打开的验证地址（通常为 `https://www.microsoft.com/link`）
-    pub verification_uri: String,
-    /// 授权码有效期（秒）
-    pub expires_in: u64,
-    /// 建议轮询间隔（秒）
-    #[serde(default = "default_poll_interval")]
-    pub interval: u64,
-    /// 微软返回的原始提示语
-    #[serde(default)]
-    pub message: Option<String>,
-}
-
-fn default_poll_interval() -> u64 {
-    5
-}
-
-/// 微软 OAuth Token 响应。
+/// 微软 OAuth Token 响应（对接 Worker `/token` 与 `/refresh`）。
 #[derive(Debug, Clone, Deserialize)]
 pub struct MicrosoftOAuthToken {
     pub access_token: String,
-    pub refresh_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
     #[serde(default)]
     pub expires_in: u64,
+    #[serde(default)]
+    pub token_type: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 /// 完整微软正版认证会话（包含游戏启动账号、Refresh Token 与皮肤信息）。
@@ -85,158 +281,460 @@ pub struct MicrosoftOAuthToken {
 pub struct MicrosoftAuthSession {
     /// 可直接用于启动正版 Minecraft 的账号凭据
     pub account: Account,
-    /// 新的 Refresh Token（必须存入系统钥匙串，绝不明文落盘）
-    pub refresh_token: String,
+    /// 新的 Refresh Token（响应返回新令牌时覆盖存入系统钥匙串，绝不明文落盘）
+    pub refresh_token: Option<String>,
     /// Minecraft Access Token 有效期（秒）
     pub mc_expires_in: u64,
     /// 玩家当前激活皮肤 URL（如存在）
     pub skin_url: Option<String>,
 }
 
-/// 1. 申请微软 OAuth 2.0 Device Code。
-pub async fn request_device_code(
-    client: &reqwest::Client,
-    client_id: &str,
-) -> Result<DeviceCodeInfo> {
-    let client_id = client_id.trim();
-    if client_id.is_empty() {
-        return Err(CoreError::Auth(
-            "未配置微软 Azure Application Client ID".to_string(),
-        ));
-    }
+/// 1. 绑定本地回环监听并生成 PKCE + state 参数，准备微软正版浏览器登录会话。
+pub async fn begin_microsoft_oauth() -> Result<MicrosoftLocalAuthSession> {
+    begin_microsoft_oauth_with_base_url(AUTH_WORKER_BASE_URL).await
+}
 
-    let resp = client
-        .post(MS_DEVICE_CODE_URL)
-        .form(&[("client_id", client_id), ("scope", MS_OAUTH_SCOPE)])
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(CoreError::Auth(format!(
-            "申请微软 Device Code 失败 (HTTP {status}): {body}"
-        )));
-    }
-
-    let info: DeviceCodeInfo = resp.json().await?;
-    info!(
-        verification_uri = %info.verification_uri,
-        expires_in = info.expires_in,
-        "已获取微软 Device Code，等待用户在浏览器完成授权"
+async fn begin_microsoft_oauth_with_base_url(base_url: &str) -> Result<MicrosoftLocalAuthSession> {
+    let (listener, callback_port) = bind_loopback_ephemeral().await?;
+    let state = generate_oauth_state()?;
+    let (code_verifier, code_challenge) = generate_pkce_pair()?;
+    let base = base_url.trim_end_matches('/');
+    let authorize_url = format!(
+        "{base}/start?port={callback_port}&state={state}&code_challenge={code_challenge}&code_challenge_method=S256"
     );
-    Ok(info)
+
+    info!(
+        callback_port,
+        worker_base = base,
+        "已创建本地回环 OAuth 回调监听与 PKCE 参数"
+    );
+
+    Ok(MicrosoftLocalAuthSession {
+        listener,
+        callback_port,
+        state,
+        code_verifier,
+        authorize_url,
+    })
 }
 
 #[derive(Debug, Deserialize)]
-struct OAuthErrorBody {
-    error: String,
+struct WorkerErrorBody {
+    #[serde(default)]
+    error: Option<String>,
     #[serde(default)]
     error_description: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
 }
 
-/// 2. 轮询等待用户在浏览器完成微软授权并换取 Microsoft OAuth Token。
-///
-/// 采用更敏捷的 2 秒基础轮询间隔以提升体感响应速度；若服务端返回 `slow_down` 则自动按协议退避。
-pub async fn poll_microsoft_token(
-    client: &reqwest::Client,
-    client_id: &str,
-    device_code: &DeviceCodeInfo,
-) -> Result<MicrosoftOAuthToken> {
-    let deadline = Instant::now() + Duration::from_secs(device_code.expires_in.max(60));
-    // 默认缩短至 2 秒（但不大于服务端声明值），兼顾响应速度与避免触发限流
-    let mut interval_secs = device_code.interval.clamp(2, 3);
-
-    loop {
-        if Instant::now() >= deadline {
-            return Err(CoreError::Auth(
-                "微软授权码已过期，请重新点击登录获取新的授权码".to_string(),
-            ));
+fn format_worker_error(action: &str, status: reqwest::StatusCode, body: &str) -> String {
+    if let Ok(parsed) = serde_json::from_str::<WorkerErrorBody>(body) {
+        if let Some(err) = parsed
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let desc = parsed
+                .error_description
+                .as_deref()
+                .or(parsed.message.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            return match desc {
+                Some(d) => format!("{action} (HTTP {status}, {err}): {d}"),
+                None => format!("{action} (HTTP {status}, {err})"),
+            };
         }
-
-        tokio::time::sleep(Duration::from_secs(interval_secs)).await;
-
-        let resp = client
-            .post(MS_TOKEN_URL)
-            .form(&[
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ("client_id", client_id.trim()),
-                ("device_code", device_code.device_code.as_str()),
-            ])
-            .send()
-            .await?;
-
-        if resp.status().is_success() {
-            let token: MicrosoftOAuthToken = resp.json().await?;
-            return Ok(token);
+        if let Some(msg) = parsed
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("{action} (HTTP {status}): {msg}");
         }
-
-        let body_text = resp.text().await.unwrap_or_default();
-        if let Ok(err_body) = serde_json::from_str::<OAuthErrorBody>(&body_text) {
-            match err_body.error.as_str() {
-                "authorization_pending" => {
-                    debug!("等待用户完成微软浏览器授权...");
-                    continue;
-                }
-                "slow_down" => {
-                    interval_secs = interval_secs.saturating_add(5);
-                    continue;
-                }
-                "authorization_declined" => {
-                    return Err(CoreError::Auth("用户已取消微软账号授权".to_string()));
-                }
-                "expired_token" => {
-                    return Err(CoreError::Auth("微软授权码已过期，请重新获取".to_string()));
-                }
-                other => {
-                    let detail = err_body.error_description.unwrap_or_default();
-                    return Err(CoreError::Auth(format!(
-                        "微软 OAuth 轮询失败 ({other}): {detail}"
-                    )));
-                }
-            }
-        }
-
-        return Err(CoreError::Auth(format!(
-            "微软 OAuth Token 接口返回异常: {body_text}"
-        )));
     }
+    format!("{action} (HTTP {status}): {body}")
 }
 
-/// 3. 使用钥匙串中保存的 Refresh Token 静默刷新 Microsoft OAuth Token。
-pub async fn refresh_microsoft_token(
+/// 2. 使用回调获得的授权码 `code` 与本地 PKCE `code_verifier`，通过 Worker `POST /token` 换取微软令牌。
+pub async fn exchange_microsoft_code(
     client: &reqwest::Client,
-    client_id: &str,
-    refresh_token: &str,
+    code: &str,
+    code_verifier: &str,
 ) -> Result<MicrosoftOAuthToken> {
-    let client_id = client_id.trim();
-    if client_id.is_empty() {
-        return Err(CoreError::Auth(
-            "缺少微软 Azure Client ID，无法执行静默续期".to_string(),
-        ));
-    }
+    exchange_microsoft_code_with_base_url(client, AUTH_WORKER_BASE_URL, code, code_verifier).await
+}
+
+async fn exchange_microsoft_code_with_base_url(
+    client: &reqwest::Client,
+    base_url: &str,
+    code: &str,
+    code_verifier: &str,
+) -> Result<MicrosoftOAuthToken> {
+    let url = format!("{}/token", base_url.trim_end_matches('/'));
+    let payload = serde_json::json!({
+        "code": code,
+        "code_verifier": code_verifier,
+    });
 
     let resp = client
-        .post(MS_TOKEN_URL)
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("client_id", client_id),
-            ("refresh_token", refresh_token),
-            ("scope", MS_OAUTH_SCOPE),
-        ])
+        .post(&url)
+        .json(&payload)
+        .timeout(Duration::from_secs(20))
         .send()
         .await?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(CoreError::Auth(format!(
-            "微软令牌静默续期失败 (HTTP {status})，请重新登录: {body}"
+        return Err(CoreError::Auth(format_worker_error(
+            "通过认证服务换取微软令牌失败",
+            status,
+            &body,
         )));
     }
 
-    let token: MicrosoftOAuthToken = resp.json().await?;
+    let mut token: MicrosoftOAuthToken = resp.json().await?;
+    token.refresh_token = token
+        .refresh_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if token.access_token.trim().is_empty() {
+        return Err(CoreError::Auth(
+            "认证服务返回的 access_token 为空".to_string(),
+        ));
+    }
+    if token.refresh_token.is_none() {
+        return Err(CoreError::Auth(
+            "认证服务返回的 refresh_token 为空".to_string(),
+        ));
+    }
     Ok(token)
+}
+
+/// 3. 使用钥匙串中保存的 Refresh Token，通过 Worker `POST /refresh` 静默刷新微软令牌。
+pub async fn refresh_microsoft_token(
+    client: &reqwest::Client,
+    refresh_token: &str,
+) -> Result<MicrosoftOAuthToken> {
+    refresh_microsoft_token_with_base_url(client, AUTH_WORKER_BASE_URL, refresh_token).await
+}
+
+async fn refresh_microsoft_token_with_base_url(
+    client: &reqwest::Client,
+    base_url: &str,
+    refresh_token: &str,
+) -> Result<MicrosoftOAuthToken> {
+    let refresh_token = refresh_token.trim();
+    if refresh_token.is_empty() {
+        return Err(CoreError::Auth(
+            "缺少有效的 Refresh Token，无法执行静默续期，请重新登录微软账号".to_string(),
+        ));
+    }
+
+    let url = format!("{}/refresh", base_url.trim_end_matches('/'));
+    let payload = serde_json::json!({
+        "refresh_token": refresh_token,
+    });
+
+    let resp = client
+        .post(&url)
+        .json(&payload)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(CoreError::Auth(format_worker_error(
+            "微软令牌静默续期失败，请重新登录",
+            status,
+            &body,
+        )));
+    }
+
+    let mut token: MicrosoftOAuthToken = resp.json().await?;
+    token.refresh_token = token
+        .refresh_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if token.access_token.trim().is_empty() {
+        return Err(CoreError::Auth(
+            "微软令牌静默续期响应缺少 access_token，请重新登录".to_string(),
+        ));
+    }
+    Ok(token)
+}
+
+async fn bind_loopback_ephemeral() -> Result<(TcpListener, u16)> {
+    for _ in 0..8 {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        if port >= 1024 {
+            return Ok((listener, port));
+        }
+    }
+    Err(CoreError::Auth(
+        "无法分配有效的本地回调端口（1024–65535）".to_string(),
+    ))
+}
+
+fn fill_csprng(buf: &mut [u8]) -> Result<()> {
+    getrandom::fill(buf).map_err(|e| CoreError::Auth(format!("系统密码学随机数生成器不可用: {e}")))
+}
+
+/// 生成 32 字节密码学安全随机 `state`（43 字符 Base64URL，无填充）。
+fn generate_oauth_state() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    fill_csprng(&mut bytes)?;
+    Ok(encode_base64_url_no_pad(&bytes))
+}
+
+/// 生成符合 RFC 7636 规范的 PKCE `(code_verifier, code_challenge)`（S256）。
+fn generate_pkce_pair() -> Result<(String, String)> {
+    // 48 字节 -> 64 字符 Base64URL（合法区间为 43–128 字符）
+    let mut bytes = [0u8; 48];
+    fill_csprng(&mut bytes)?;
+    let verifier = encode_base64_url_no_pad(&bytes);
+    let challenge = compute_pkce_s256_challenge(&verifier);
+    Ok((verifier, challenge))
+}
+
+fn compute_pkce_s256_challenge(code_verifier: &str) -> String {
+    let digest = Sha256::digest(code_verifier.as_bytes());
+    encode_base64_url_no_pad(&digest)
+}
+
+/// 零外部依赖的 RFC 4648 §5 Base64URL 无填充编码器（仅输出 `A-Z a-z 0-9 - _`）。
+fn encode_base64_url_no_pad(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// 常量时间字节切片比对，用于校验 OAuth `state`。
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn read_http_request_line(stream: &mut TcpStream) -> Option<String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+
+    let read_res = tokio::time::timeout(Duration::from_secs(5), async {
+        while buf.len() < 8192 {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        Some(())
+    })
+    .await;
+
+    if read_res.is_err() || buf.is_empty() {
+        return None;
+    }
+
+    let text = String::from_utf8_lossy(&buf);
+    let first_line = text.lines().next()?.trim();
+    if first_line.is_empty() {
+        None
+    } else {
+        Some(first_line.to_string())
+    }
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status_line: &str,
+    content_type: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    let body_bytes = body.as_bytes();
+    let header = format!(
+        "HTTP/1.1 {status_line}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(body_bytes).await?;
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+fn parse_query_params(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        let key = percent_decode(raw_k);
+        let val = percent_decode(raw_v);
+        map.insert(key, val);
+    }
+    map
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn build_callback_html(success: bool, title: &str, message: &str) -> String {
+    let accent = if success { "#16a34a" } else { "#dc2626" };
+    let badge = if success { "✓" } else { "!" };
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hatchy · {title}</title>
+  <style>
+    body {{
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #f6f7fb;
+      color: #1f2937;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }}
+    .card {{
+      width: min(420px, calc(100vw - 32px));
+      background: #ffffff;
+      border: 1px solid #e5e7eb;
+      border-radius: 16px;
+      padding: 28px 24px;
+      text-align: center;
+      box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
+    }}
+    .icon {{
+      width: 48px;
+      height: 48px;
+      margin: 0 auto 14px;
+      border-radius: 999px;
+      background: {accent};
+      color: #ffffff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 24px;
+      font-weight: 700;
+    }}
+    h1 {{
+      margin: 0 0 8px;
+      font-size: 19px;
+      font-weight: 700;
+    }}
+    p {{
+      margin: 0;
+      font-size: 14px;
+      line-height: 1.6;
+      color: #4b5563;
+      word-break: break-word;
+    }}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="icon">{badge}</div>
+    <h1>{title}</h1>
+    <p>{message}</p>
+  </main>
+</body>
+</html>"#
+    )
 }
 
 /// 4. 完整执行后半段凭据换取链路：`MS Token → XBL → XSTS → MC Token → 所有权验证 & Profile`。
@@ -1212,5 +1710,226 @@ mod tests {
         assert_eq!(profile.id, "01234567-89ab-cdef-0123-456789abcdef");
         assert_eq!(profile.active_skin().unwrap().variant, "SLIM");
         assert_eq!(profile.active_cape().unwrap().alias, "Migrator");
+    }
+
+    #[test]
+    fn pkce_s256_and_state_conform_to_rfc7636() {
+        // RFC 7636 Appendix B 标准测试向量
+        let rfc_verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let rfc_challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        assert_eq!(compute_pkce_s256_challenge(rfc_verifier), rfc_challenge);
+
+        let state = generate_oauth_state().expect("生成随机 state");
+        assert_eq!(state.len(), 43);
+        assert!(
+            state
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        );
+
+        let (verifier, challenge) = generate_pkce_pair().expect("生成 PKCE 密钥对");
+        assert!((43..=128).contains(&verifier.len()));
+        assert_eq!(challenge.len(), 43);
+        assert!(
+            verifier
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        );
+        assert!(
+            challenge
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        );
+    }
+
+    #[test]
+    fn query_parsing_and_percent_decoding_work() {
+        let params = parse_query_params(
+            "code=M.C510_BAY.2.U.abc-123&state=st_01&error_description=User+cancelled%20login%21",
+        );
+        assert_eq!(
+            params.get("code").map(String::as_str),
+            Some("M.C510_BAY.2.U.abc-123")
+        );
+        assert_eq!(params.get("state").map(String::as_str), Some("st_01"));
+        assert_eq!(
+            params.get("error_description").map(String::as_str),
+            Some("User cancelled login!")
+        );
+    }
+
+    #[tokio::test]
+    async fn local_callback_accepts_valid_state_and_closes_listener() {
+        let session = begin_microsoft_oauth().await.expect("启动本地监听");
+        let info = session.start_info();
+        assert!(info.callback_port >= 1024);
+        assert!(
+            info.authorize_url
+                .starts_with(&format!("{AUTH_WORKER_BASE_URL}/start?port="))
+        );
+        assert!(info.authorize_url.contains("&code_challenge_method=S256"));
+
+        let expected_state = session.state.clone();
+        let expected_verifier = session.code_verifier.clone();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let wait_handle = tokio::spawn(async move {
+            session
+                .wait_for_callback(Duration::from_secs(5), cancel_rx)
+                .await
+        });
+
+        // 先模拟浏览器请求 /favicon.ico（应返回 404 且不中断等待）
+        let mut fav_stream = TcpStream::connect(("127.0.0.1", info.callback_port))
+            .await
+            .expect("连接本地端口");
+        fav_stream
+            .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut fav_resp = String::new();
+        fav_stream.read_to_string(&mut fav_resp).await.unwrap();
+        assert!(fav_resp.starts_with("HTTP/1.1 404 Not Found"));
+
+        // 再发起合法 /callback 请求
+        let mut cb_stream = TcpStream::connect(("127.0.0.1", info.callback_port))
+            .await
+            .expect("连接本地回调端口");
+        let req = format!(
+            "GET /callback?code=test_auth_code_999&state={expected_state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        );
+        cb_stream.write_all(req.as_bytes()).await.unwrap();
+        let mut cb_resp = String::new();
+        cb_stream.read_to_string(&mut cb_resp).await.unwrap();
+        assert!(cb_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(cb_resp.contains("授权已完成，可关闭此标签页并返回启动器"));
+
+        let (code, verifier) = wait_handle.await.unwrap().expect("应成功返回 code");
+        assert_eq!(code, "test_auth_code_999");
+        assert_eq!(verifier, expected_verifier);
+    }
+
+    #[tokio::test]
+    async fn local_callback_rejects_mismatched_state() {
+        let session = begin_microsoft_oauth().await.expect("启动本地监听");
+        let port = session.start_info().callback_port;
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let wait_handle = tokio::spawn(async move {
+            session
+                .wait_for_callback(Duration::from_secs(5), cancel_rx)
+                .await
+        });
+
+        let mut cb_stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("连接本地回调端口");
+        cb_stream
+            .write_all(
+                b"GET /callback?code=evil_code&state=wrong_state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut cb_resp = String::new();
+        cb_stream.read_to_string(&mut cb_resp).await.unwrap();
+        assert!(cb_resp.starts_with("HTTP/1.1 400 Bad Request"));
+        assert!(cb_resp.contains("授权校验失败"));
+
+        let err = wait_handle
+            .await
+            .unwrap()
+            .expect_err("应拒绝不匹配的 state");
+        assert!(err.to_string().contains("state 校验失败"));
+    }
+
+    #[tokio::test]
+    async fn local_callback_supports_cancel() {
+        let session = begin_microsoft_oauth().await.expect("启动本地监听");
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let wait_handle = tokio::spawn(async move {
+            session
+                .wait_for_callback(Duration::from_secs(30), cancel_rx)
+                .await
+        });
+
+        let _ = cancel_tx.send(true);
+        let err = wait_handle.await.unwrap().expect_err("取消后应立即退出");
+        assert!(matches!(err, CoreError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn worker_token_and_refresh_follow_json_contract() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 2048];
+                loop {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let header = String::from_utf8_lossy(&raw[..pos]);
+                        let content_len = header
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req_text = String::from_utf8_lossy(&raw);
+                let (head, body) = req_text.split_once("\r\n\r\n").unwrap();
+                let head_lower = head.to_ascii_lowercase();
+                assert!(head_lower.contains("content-type: application/json"));
+                let json_body: serde_json::Value = serde_json::from_str(body).unwrap();
+
+                if idx == 0 {
+                    assert!(head.starts_with("POST /token HTTP/1.1"));
+                    assert_eq!(json_body["code"], "code_123");
+                    assert_eq!(json_body["code_verifier"], "verifier_456");
+                    let resp_body = r#"{"access_token":"ms_at_1","refresh_token":"ms_rt_1","expires_in":3600,"token_type":"Bearer","scope":"XboxLive.signin offline_access"}"#;
+                    write_http_response(&mut stream, "200 OK", "application/json", resp_body)
+                        .await
+                        .unwrap();
+                } else {
+                    assert!(head.starts_with("POST /refresh HTTP/1.1"));
+                    assert_eq!(json_body["refresh_token"], "ms_rt_1");
+                    let resp_body = r#"{"access_token":"ms_at_2","refresh_token":"ms_rt_2","expires_in":3600,"token_type":"Bearer","scope":"XboxLive.signin offline_access"}"#;
+                    write_http_response(&mut stream, "200 OK", "application/json", resp_body)
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let token =
+            exchange_microsoft_code_with_base_url(&client, &base_url, "code_123", "verifier_456")
+                .await
+                .expect("/token 换取成功");
+        assert_eq!(token.access_token, "ms_at_1");
+        assert_eq!(token.refresh_token.as_deref(), Some("ms_rt_1"));
+
+        let refreshed = refresh_microsoft_token_with_base_url(&client, &base_url, "ms_rt_1")
+            .await
+            .expect("/refresh 刷新成功");
+        assert_eq!(refreshed.access_token, "ms_at_2");
+        assert_eq!(refreshed.refresh_token.as_deref(), Some("ms_rt_2"));
+
+        server.await.unwrap();
     }
 }

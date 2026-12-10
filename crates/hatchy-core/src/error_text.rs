@@ -26,6 +26,17 @@ pub fn brief_ui_error(raw: &str, fallback: &str) -> String {
         return "请求过于频繁，请稍等几分钟后再试".to_string();
     }
 
+    // 1.5 浏览器 OAuth 回调交互类提示（需优先于通用网络超时 / 令牌失效规则保留精准语义）
+    if trimmed.contains("浏览器授权超时") {
+        return "浏览器授权超时，请重新发起登录".to_string();
+    }
+    if trimmed.contains("已取消微软账号授权") {
+        return "已取消微软账号授权".to_string();
+    }
+    if trimmed.contains("state 校验失败") {
+        return "授权安全校验失败，请重新登录".to_string();
+    }
+
     // 2. 登录态 / 令牌 / 钥匙串失效
     if lower.contains("401")
         || lower.contains("unauthorized")

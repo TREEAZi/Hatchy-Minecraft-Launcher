@@ -13,6 +13,8 @@ default = []
 embed-easytier = []
 
 [dependencies]
+encoding_rs.workspace = true
+getrandom.workspace = true
 image.workspace = true
 md-5.workspace = true
 reqwest.workspace = true

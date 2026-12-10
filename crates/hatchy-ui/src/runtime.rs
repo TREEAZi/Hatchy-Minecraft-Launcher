@@ -14,14 +14,14 @@ use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
 use hatchy_core::auth::{
-    Account, AccountType, CapeTextureData, DeviceCodeInfo, MinecraftProfile, SkinTextureData,
-    StoredYggdrasilSecret, YggdrasilAuthSession, YggdrasilProfile, authenticate_yggdrasil,
-    build_authlib_jvm_args, builtin_client_id, complete_minecraft_auth,
-    download_mojang_texture_bytes, ensure_authlib_injector_jar, fetch_minecraft_profile,
-    fetch_player_avatar_png, hide_active_minecraft_cape, is_valid_png_file, poll_microsoft_token,
-    refresh_microsoft_token, render_cape_card_preview_png, request_device_code,
-    resolve_yggdrasil_api_root, save_avatar_from_skin_bytes, set_active_minecraft_cape,
-    upload_minecraft_skin, validate_or_refresh_yggdrasil,
+    AUTH_CALLBACK_TIMEOUT, Account, AccountType, CapeTextureData, MicrosoftOAuthStartInfo,
+    MinecraftProfile, SkinTextureData, StoredYggdrasilSecret, YggdrasilAuthSession,
+    YggdrasilProfile, authenticate_yggdrasil, begin_microsoft_oauth, build_authlib_jvm_args,
+    complete_minecraft_auth, download_mojang_texture_bytes, ensure_authlib_injector_jar,
+    exchange_microsoft_code, fetch_minecraft_profile, fetch_player_avatar_png,
+    hide_active_minecraft_cape, is_valid_png_file, refresh_microsoft_token,
+    render_cape_card_preview_png, resolve_yggdrasil_api_root, save_avatar_from_skin_bytes,
+    set_active_minecraft_cape, upload_minecraft_skin, validate_or_refresh_yggdrasil,
 };
 use hatchy_core::download::{
     DownloadControl, DownloadEvent, DownloadScheduler, DownloadTask, MirrorSource,
@@ -197,8 +197,10 @@ pub enum CoreCommand {
         mirror: DownloadMirror,
         concurrency: usize,
     },
-    /// 发起微软 OAuth 2.0 Device Code 正版登录流程
-    StartMicrosoftDeviceLogin { avatars_dir: PathBuf },
+    /// 发起微软 OAuth 2.0 浏览器回调正版登录流程
+    StartMicrosoftLogin { avatars_dir: PathBuf },
+    /// 取消进行中的微软浏览器授权等待并释放本地监听端口
+    CancelMicrosoftLogin,
     /// 自动从系统钥匙串读取 Refresh Token 执行静默续期
     SilentRefreshMicrosoft {
         account_uuid: String,
@@ -480,7 +482,9 @@ pub enum CoreEvent {
         updated_count: usize,
         failed: Vec<String>,
     },
-    MsDeviceCodeReady(DeviceCodeInfo),
+    MsAuthBrowserReady(MicrosoftOAuthStartInfo),
+    MsAuthExchanging,
+    MsAuthCancelled,
     MsAuthSucceeded {
         account: Account,
         expires_at: i64,
@@ -758,6 +762,9 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
     let active_game: Arc<Mutex<Option<GameHandle>>> = Arc::new(Mutex::new(None));
     let active_download_ctrl: Arc<Mutex<Option<DownloadControl>>> = Arc::new(Mutex::new(None));
     let active_update_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+    type ActiveMsLoginCancel = Arc<Mutex<Option<(u64, tokio::sync::watch::Sender<bool>)>>>;
+    let active_ms_login_cancel: ActiveMsLoginCancel = Arc::new(Mutex::new(None));
+    let active_ms_login_seq = Arc::new(AtomicU64::new(0));
     let active_mp_session: Arc<tokio::sync::Mutex<Option<ActiveMultiplayerSession>>> =
         Arc::new(tokio::sync::Mutex::new(None));
     let active_lan_stop: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>> =
@@ -1747,19 +1754,55 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                     }
                 });
             }
-            CoreCommand::StartMicrosoftDeviceLogin { avatars_dir } => {
+            CoreCommand::StartMicrosoftLogin { avatars_dir } => {
+                let seq = active_ms_login_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                if let Ok(mut guard) = active_ms_login_cancel.lock()
+                    && let Some((_, prev_tx)) = guard.replace((seq, cancel_tx))
+                {
+                    let _ = prev_tx.send(true);
+                }
+
                 let tx = event_tx.clone();
+                let cancel_slot = Arc::clone(&active_ms_login_cancel);
+                let seq_counter = Arc::clone(&active_ms_login_seq);
                 tokio::spawn(async move {
-                    if let Err(err) = execute_ms_device_login(avatars_dir, tx.clone()).await {
-                        warn!(error = %err, "微软 Device Code 登录失败");
-                        let _ = tx
-                            .send(CoreEvent::MsAuthFailed {
-                                silent: false,
-                                error: err.to_string(),
-                            })
-                            .await;
+                    let res = execute_ms_browser_login(avatars_dir, cancel_rx, tx.clone()).await;
+
+                    if let Ok(mut guard) = cancel_slot.lock()
+                        && guard.as_ref().is_some_and(|(cur_seq, _)| *cur_seq == seq)
+                    {
+                        *guard = None;
+                    }
+
+                    if let Err(err) = res {
+                        // 若已被用户新发起的一轮登录取代，静默退出避免覆盖新状态
+                        if seq_counter.load(Ordering::SeqCst) != seq {
+                            return;
+                        }
+                        if matches!(
+                            err.downcast_ref::<hatchy_core::CoreError>(),
+                            Some(hatchy_core::CoreError::Cancelled)
+                        ) {
+                            let _ = tx.send(CoreEvent::MsAuthCancelled).await;
+                        } else {
+                            warn!(error = %err, "微软浏览器回调登录失败");
+                            let _ = tx
+                                .send(CoreEvent::MsAuthFailed {
+                                    silent: false,
+                                    error: err.to_string(),
+                                })
+                                .await;
+                        }
                     }
                 });
+            }
+            CoreCommand::CancelMicrosoftLogin => {
+                if let Ok(mut guard) = active_ms_login_cancel.lock()
+                    && let Some((_, cancel_tx)) = guard.take()
+                {
+                    let _ = cancel_tx.send(true);
+                }
             }
             CoreCommand::SilentRefreshMicrosoft {
                 account_uuid,
@@ -3124,23 +3167,30 @@ async fn load_wardrobe_textures(
     (skin_tex, skin_png_bytes, active_cape_tex, cape_previews)
 }
 
-async fn execute_ms_device_login(
+async fn execute_ms_browser_login(
     avatars_dir: PathBuf,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
     event_tx: Sender<CoreEvent>,
 ) -> anyhow::Result<()> {
-    let client_id = builtin_client_id()?;
-    let client = build_http_client()?;
-    let device_code = request_device_code(&client, client_id).await?;
+    let auth_session = begin_microsoft_oauth().await?;
     let _ = event_tx
-        .send(CoreEvent::MsDeviceCodeReady(device_code.clone()))
+        .send(CoreEvent::MsAuthBrowserReady(auth_session.start_info()))
         .await;
 
-    let ms_token = poll_microsoft_token(&client, client_id, &device_code).await?;
+    let (code, code_verifier) = auth_session
+        .wait_for_callback(AUTH_CALLBACK_TIMEOUT, cancel_rx)
+        .await?;
+
+    let _ = event_tx.send(CoreEvent::MsAuthExchanging).await;
+
+    let client = build_http_client()?;
+    let ms_token = exchange_microsoft_code(&client, &code, &code_verifier).await?;
     let session = complete_minecraft_auth(&client, ms_token).await?;
 
-    let uuid_for_kr = session.account.uuid.clone();
-    let rt_for_kr = session.refresh_token.clone();
-    tokio::task::spawn_blocking(move || save_refresh_token(&uuid_for_kr, &rt_for_kr)).await??;
+    if let Some(rt_for_kr) = session.refresh_token.clone() {
+        let uuid_for_kr = session.account.uuid.clone();
+        tokio::task::spawn_blocking(move || save_refresh_token(&uuid_for_kr, &rt_for_kr)).await??;
+    }
 
     let expires_at = unix_now_secs().saturating_add(session.mc_expires_in.max(3600) as i64);
     let uuid_avatar = session.account.uuid.clone();
@@ -3195,7 +3245,6 @@ async fn execute_ms_silent_refresh(
     avatars_dir: PathBuf,
     event_tx: Sender<CoreEvent>,
 ) -> anyhow::Result<()> {
-    let client_id = builtin_client_id()?;
     let uuid_read = account_uuid.clone();
     let saved_rt = tokio::task::spawn_blocking(move || load_refresh_token(&uuid_read)).await??;
     let Some(refresh_token) = saved_rt else {
@@ -3203,12 +3252,14 @@ async fn execute_ms_silent_refresh(
     };
 
     let client = build_http_client()?;
-    let ms_token = refresh_microsoft_token(&client, client_id, &refresh_token).await?;
+    let ms_token = refresh_microsoft_token(&client, &refresh_token).await?;
     let session = complete_minecraft_auth(&client, ms_token).await?;
 
-    let uuid_write = session.account.uuid.clone();
-    let rt_write = session.refresh_token.clone();
-    tokio::task::spawn_blocking(move || save_refresh_token(&uuid_write, &rt_write)).await??;
+    // 当刷新响应包含新 refresh_token 时，覆盖更新系统钥匙串中保存的凭据
+    if let Some(rt_write) = session.refresh_token.clone() {
+        let uuid_write = session.account.uuid.clone();
+        tokio::task::spawn_blocking(move || save_refresh_token(&uuid_write, &rt_write)).await??;
+    }
 
     let expires_at = unix_now_secs().saturating_add(session.mc_expires_in.max(3600) as i64);
     let uuid_avatar = session.account.uuid.clone();

@@ -527,16 +527,13 @@ fn render_microsoft_login_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
                         .text_color(colors.text)
                         .child("微软正版安全授权"),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(colors.muted)
-                        .child("点击下方按钮生成 8 位授权码并唤起系统浏览器。"),
-                ),
+                .child(div().text_size(px(11.5)).text_color(colors.muted).child(
+                    "点击下方按钮将在系统默认浏览器中打开微软登录页，授权完成后自动返回启动器。",
+                )),
         )
         .child(match &app.state.ms_login_state {
             MicrosoftLoginState::Idle => div()
-                .id("ms-start-device-login")
+                .id("ms-start-browser-login")
                 .w_full()
                 .py(px(10.))
                 .rounded(px(11.))
@@ -550,11 +547,129 @@ fn render_microsoft_login_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
                 .cursor_pointer()
                 .hover(|s| s.bg(colors.accent_hover))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.start_microsoft_device_login(cx);
+                    this.start_microsoft_login(cx);
                 }))
-                .child("获取 8 位授权码并打开微软登录页")
+                .child("使用浏览器登录微软账号")
                 .into_any_element(),
-            MicrosoftLoginState::RequestingCode => div()
+            MicrosoftLoginState::Starting => div()
+                .w_full()
+                .p(px(14.))
+                .rounded(px(11.))
+                .bg(colors.sidebar)
+                .border_1()
+                .border_color(colors.border)
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.))
+                        .text_size(px(12.5))
+                        .text_color(colors.muted)
+                        .child(loading_spinner(colors.beak))
+                        .child("正在启动本地回调服务并准备微软登录..."),
+                )
+                .child(
+                    div()
+                        .id("ms-cancel-starting")
+                        .px(px(12.))
+                        .py(px(6.))
+                        .rounded(px(9.))
+                        .bg(colors.card)
+                        .border_1()
+                        .border_color(colors.border)
+                        .text_size(px(12.))
+                        .text_color(colors.muted)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(colors.card_hover).text_color(colors.text))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_microsoft_login(cx);
+                        }))
+                        .child("取消登录"),
+                )
+                .into_any_element(),
+            MicrosoftLoginState::WaitingBrowser(info) => {
+                let url_open = info.authorize_url.clone();
+
+                div()
+                    .w_full()
+                    .p(px(16.))
+                    .rounded(px(12.))
+                    .bg(colors.sidebar)
+                    .border_1()
+                    .border_color(colors.accent)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.))
+                            .child(loading_spinner(colors.accent))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(colors.text)
+                                    .child("正在等待浏览器完成授权"),
+                            ),
+                    )
+                    .child(div().text_size(px(11.5)).text_color(colors.muted).child(
+                        "请在弹出的浏览器页面完成微软账号登录，授权成功后将自动返回启动器。",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("ms-open-browser")
+                                    .px(px(14.))
+                                    .py(px(7.))
+                                    .rounded(px(9.))
+                                    .bg(colors.accent)
+                                    .text_color(colors.accent_fg)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(colors.accent_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_external_url(&url_open, cx);
+                                    }))
+                                    .child("重新打开浏览器"),
+                            )
+                            .child(
+                                div()
+                                    .id("ms-cancel-login")
+                                    .px(px(14.))
+                                    .py(px(7.))
+                                    .rounded(px(9.))
+                                    .bg(colors.card)
+                                    .border_1()
+                                    .border_color(colors.border)
+                                    .text_size(px(12.))
+                                    .text_color(colors.text)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(colors.card_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_microsoft_login(cx);
+                                    }))
+                                    .child("取消登录"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            MicrosoftLoginState::Exchanging => div()
                 .w_full()
                 .p(px(14.))
                 .rounded(px(11.))
@@ -568,92 +683,9 @@ fn render_microsoft_login_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
                 .gap(px(8.))
                 .text_size(px(12.5))
                 .text_color(colors.muted)
-                .child(loading_spinner(colors.beak))
-                .child("正在向微软身份服务申请 Device Code 授权码...")
+                .child(loading_spinner(colors.mint))
+                .child("已收到授权回调，正在验证微软与 Minecraft 档案...")
                 .into_any_element(),
-            MicrosoftLoginState::WaitingBrowser(info) => {
-                let code = info.user_code.clone();
-                let code_copy = code.clone();
-                let uri = info.verification_uri.clone();
-                let uri_open = uri.clone();
-
-                div()
-                    .w_full()
-                    .p(px(14.))
-                    .rounded(px(12.))
-                    .bg(colors.sidebar)
-                    .border_1()
-                    .border_color(colors.accent)
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(colors.muted)
-                            .child("请在浏览器输入以下授权码，完成后立即自动登录："),
-                    )
-                    .child(
-                        div()
-                            .px(px(18.))
-                            .py(px(8.))
-                            .rounded(px(10.))
-                            .bg(colors.card)
-                            .border_1()
-                            .border_color(colors.border)
-                            .text_size(px(22.))
-                            .font_weight(FontWeight::EXTRA_BOLD)
-                            .text_color(colors.text)
-                            .child(code),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .id("ms-copy-code")
-                                    .px(px(12.))
-                                    .py(px(6.))
-                                    .rounded(px(9.))
-                                    .bg(colors.accent)
-                                    .text_color(colors.accent_fg)
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.copy_text(&code_copy, "已复制 8 位微软授权码", cx);
-                                    }))
-                                    .child("复制授权码"),
-                            )
-                            .child(
-                                div()
-                                    .id("ms-open-browser")
-                                    .px(px(12.))
-                                    .py(px(6.))
-                                    .rounded(px(9.))
-                                    .bg(colors.card)
-                                    .border_1()
-                                    .border_color(colors.border)
-                                    .text_size(px(12.))
-                                    .text_color(colors.text)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_external_url(&uri_open, cx);
-                                    }))
-                                    .child("再次打开浏览器"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(colors.muted)
-                            .child(format!("授权页：{uri}")),
-                    )
-                    .into_any_element()
-            }
             MicrosoftLoginState::Error(err) => div()
                 .w_full()
                 .p(px(12.))
@@ -681,8 +713,9 @@ fn render_microsoft_login_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
                         .text_size(px(12.))
                         .font_weight(FontWeight::BOLD)
                         .cursor_pointer()
+                        .hover(|s| s.bg(colors.accent_hover))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.start_microsoft_device_login(cx);
+                            this.start_microsoft_login(cx);
                         }))
                         .child("重试微软登录"),
                 )

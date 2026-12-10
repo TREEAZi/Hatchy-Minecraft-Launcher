@@ -1,6 +1,3 @@
 [env]
-# 微软 Client ID
-HATCHY_MS_CLIENT_ID = ''
-
 # CurseForge API Key
 HATCHY_CURSEFORGE_API_KEY = ''

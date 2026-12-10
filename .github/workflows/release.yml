@@ -77,7 +77,6 @@ jobs:
 
       - name: Build release binaries
         env:
-          HATCHY_MS_CLIENT_ID: ${{ secrets.HATCHY_MS_CLIENT_ID }}
           HATCHY_CURSEFORGE_API_KEY: ${{ secrets.HATCHY_CURSEFORGE_API_KEY }}
         run: cargo build --release -p hatchy-ui --features embed-easytier
 

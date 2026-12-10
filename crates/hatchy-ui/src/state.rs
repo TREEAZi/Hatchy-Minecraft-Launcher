@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hatchy_core::auth::{
-    Account, CapeTextureData, DeviceCodeInfo, MinecraftProfile, SkinTextureData,
+    Account, CapeTextureData, MicrosoftOAuthStartInfo, MinecraftProfile, SkinTextureData,
     YggdrasilAuthSession, ensure_official_default_skins, is_valid_png_file, offline_uuid,
 };
 use hatchy_core::download::set_global_http_proxy;
@@ -429,8 +429,12 @@ pub enum YggdrasilLoginState {
 pub enum MicrosoftLoginState {
     #[default]
     Idle,
-    RequestingCode,
-    WaitingBrowser(DeviceCodeInfo),
+    /// 正在启动本地回调监听并生成授权链接
+    Starting,
+    /// 已唤起系统浏览器，等待用户完成授权并回跳本地回调端口
+    WaitingBrowser(MicrosoftOAuthStartInfo),
+    /// 已收到浏览器授权回调，正在换取令牌与 Minecraft 档案
+    Exchanging,
     Error(String),
 }
 

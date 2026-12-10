@@ -1,7 +1,7 @@
 //! 账号认证模块。
 //!
 //! - Phase 1：离线模式（遵循 Minecraft 标准 UUID v3 规范生成 Offline UUID）
-//! - Phase 4：微软正版 OAuth 2.0 Device Code Flow 与 `XBL → XSTS → MC Token → Profile` 全链路
+//! - 微软正版 OAuth 2.0 授权码 + PKCE（经自建 Cloudflare Worker 中转）与本机直连 `XBL → XSTS → MC Token → Profile` 全链路
 
 pub mod microsoft;
 pub mod skin_3d;
@@ -11,13 +11,14 @@ use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 
 pub use microsoft::{
-    DeviceCodeInfo, MICROSOFT_CLIENT_ID, MicrosoftAuthSession, MicrosoftOAuthToken,
-    MinecraftCapeInfo, MinecraftProfile, MinecraftSkinInfo, build_skin_multipart_body,
-    builtin_client_id, complete_minecraft_auth, download_mojang_texture_bytes, explain_xsts_error,
+    AUTH_CALLBACK_TIMEOUT, AUTH_WORKER_BASE_URL, MicrosoftAuthSession, MicrosoftLocalAuthSession,
+    MicrosoftOAuthStartInfo, MicrosoftOAuthToken, MinecraftCapeInfo, MinecraftProfile,
+    MinecraftSkinInfo, begin_microsoft_oauth, build_skin_multipart_body, complete_minecraft_auth,
+    download_mojang_texture_bytes, exchange_microsoft_code, explain_xsts_error,
     fetch_minecraft_profile, fetch_player_avatar_png, format_dashed_uuid,
-    hide_active_minecraft_cape, is_valid_png_file, poll_microsoft_token, refresh_microsoft_token,
-    render_avatar_from_skin_png, request_device_code, reset_minecraft_skin,
-    save_avatar_from_skin_bytes, set_active_minecraft_cape, upload_minecraft_skin,
+    hide_active_minecraft_cape, is_valid_png_file, refresh_microsoft_token,
+    render_avatar_from_skin_png, reset_minecraft_skin, save_avatar_from_skin_bytes,
+    set_active_minecraft_cape, upload_minecraft_skin,
 };
 pub use skin_3d::{
     CapeTextureData, MOJANG_MAX_SKIN_BYTES, Skin3dAnimMode, Skin3dCamera, SkinTextureData,

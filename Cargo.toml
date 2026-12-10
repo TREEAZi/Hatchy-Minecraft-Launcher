@@ -38,8 +38,10 @@ toml = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 # 压缩、图像与哈希校验
+encoding_rs = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+getrandom = "0.3"
 md-5 = "0.10"
 sha1 = "0.10"
 sha2 = "0.10"

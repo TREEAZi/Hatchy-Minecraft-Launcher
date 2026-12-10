@@ -372,8 +372,7 @@ impl HatchyApp {
             mirror: state.config.download_mirror,
         });
 
-        // 若已保存微软正版账号且内置 Client ID 有效，启动时自动静默续期；外置账号同步校验刷新
-        let has_ms_client = hatchy_core::auth::builtin_client_id().is_ok();
+        // 若已保存微软正版账号，启动时自动静默续期；外置账号同步校验刷新
         for acc in &state.account_store.accounts {
             if acc.kind == StoredAccountKind::Microsoft {
                 if acc.avatar_path.is_none() {
@@ -383,7 +382,7 @@ impl HatchyApp {
                         avatars_dir: state.avatars_dir(),
                     });
                 }
-                if has_ms_client && state.ms_refresh_inflight.insert(acc.uuid.clone()) {
+                if state.ms_refresh_inflight.insert(acc.uuid.clone()) {
                     bridge.send(CoreCommand::SilentRefreshMicrosoft {
                         account_uuid: acc.uuid.clone(),
                         avatars_dir: state.avatars_dir(),
@@ -1269,17 +1268,31 @@ impl HatchyApp {
                     self.show_toast(msg, cx);
                 }
             }
-            CoreEvent::MsDeviceCodeReady(info) => {
-                let code = info.user_code.clone();
-                let uri = info.verification_uri.clone();
+            CoreEvent::MsAuthBrowserReady(info) => {
+                let url = info.authorize_url.clone();
+                let port = info.callback_port;
                 self.state.ms_login_state = MicrosoftLoginState::WaitingBrowser(info);
-                cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
-                self.open_external_url(&uri, cx);
+                self.open_external_url(&url, cx);
                 self.state.push_log(
                     false,
-                    format!("[Auth/INFO] 微软授权码已生成（已自动复制）：{code} -> {uri}"),
+                    format!("[Auth/INFO] 本地微软回调监听已就绪 (127.0.0.1:{port})，已打开浏览器等待授权"),
                 );
-                self.show_toast(format!("授权码 {code} 已复制，请在浏览器粘贴授权"), cx);
+                self.show_toast("已打开浏览器，请在网页中完成微软授权", cx);
+            }
+            CoreEvent::MsAuthExchanging => {
+                self.state.ms_login_state = MicrosoftLoginState::Exchanging;
+                self.state.push_log(
+                    false,
+                    "[Auth/INFO] 已收到微软浏览器授权回调，正在换取令牌并拉取 Minecraft 档案..."
+                        .to_string(),
+                );
+                cx.notify();
+            }
+            CoreEvent::MsAuthCancelled => {
+                if !matches!(self.state.ms_login_state, MicrosoftLoginState::Idle) {
+                    self.state.ms_login_state = MicrosoftLoginState::Idle;
+                    cx.notify();
+                }
             }
             CoreEvent::MsAuthSucceeded {
                 account,
@@ -2505,12 +2518,20 @@ impl HatchyApp {
         self.show_toast(format!("已添加并切换至离线账号：{username}"), cx);
     }
 
-    pub fn start_microsoft_device_login(&mut self, cx: &mut Context<Self>) {
-        self.state.ms_login_state = MicrosoftLoginState::RequestingCode;
-        self.bridge.send(CoreCommand::StartMicrosoftDeviceLogin {
+    pub fn start_microsoft_login(&mut self, cx: &mut Context<Self>) {
+        self.state.ms_login_state = MicrosoftLoginState::Starting;
+        self.bridge.send(CoreCommand::StartMicrosoftLogin {
             avatars_dir: self.state.avatars_dir(),
         });
         cx.notify();
+    }
+
+    pub fn cancel_microsoft_login(&mut self, cx: &mut Context<Self>) {
+        self.bridge.send(CoreCommand::CancelMicrosoftLogin);
+        self.state.ms_login_state = MicrosoftLoginState::Idle;
+        self.state
+            .push_log(false, "[Auth/INFO] 已取消微软正版浏览器登录".to_string());
+        self.show_toast("已取消微软正版登录", cx);
     }
 
     /// 快捷填充常见外置皮肤站地址（如 LittleSkin）。
@@ -2577,14 +2598,23 @@ impl HatchyApp {
     }
 
     pub fn open_external_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        let url = url.trim();
         #[cfg(windows)]
         let res = {
             use std::os::windows::process::CommandExt as _;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            std::process::Command::new("cmd")
-                .args(["/C", "start", "", url])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
+            if url.starts_with("https://") || url.starts_with("http://") {
+                // 使用 rundll32 直接调用系统默认浏览器，避免 cmd.exe 将查询串中的 '&' 误解析为命令分隔符
+                std::process::Command::new("rundll32")
+                    .args(["url.dll,FileProtocolHandler", url])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+            } else {
+                std::process::Command::new("cmd")
+                    .args(["/C", "start", "", url])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+            }
         };
         #[cfg(target_os = "macos")]
         let res = std::process::Command::new("open").arg(url).spawn();
