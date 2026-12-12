@@ -6,7 +6,7 @@
 
 use gpui_kit::component::{Theme, ThemeMode as ComponentThemeMode};
 use gpui_kit::{App, Hsla, SharedString, Window, px, rgb};
-use hatchy_storage::ThemeMode;
+use hatchy_storage::{CustomThemeSpec, ThemeMode};
 
 /// Hatchy 界面语义色板（提供十六进制字符串与 GPUI `Hsla` 双形态）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +174,75 @@ impl HatchyColors {
             },
         }
     }
+
+    /// 基于用户自定义主题配置构建 GPUI 颜色集（未定义的颜色字段自动沿用基底明暗主题）。
+    pub fn from_custom_theme(spec: &CustomThemeSpec) -> Self {
+        let mut colors = Self::for_mode(spec.base);
+        let c = &spec.colors;
+        let is_dark = spec.base == ThemeMode::Dark;
+
+        if let Some(v) = c.bg {
+            colors.bg = hex(v);
+        }
+        if let Some(v) = c.sidebar {
+            colors.sidebar = hex(v);
+        }
+        if let Some(v) = c.card {
+            colors.card = hex(v);
+        }
+        if let Some(v) = c.card_hover {
+            colors.card_hover = hex(v);
+        }
+        if let Some(v) = c.border {
+            colors.border = hex(v);
+        }
+        if let Some(v) = c.text {
+            colors.text = hex(v);
+        }
+        if let Some(v) = c.muted {
+            colors.muted = hex(v);
+        }
+        if let Some(v) = c.accent {
+            colors.accent = hex(v);
+            colors.accent_soft = colors.accent.opacity(if is_dark { 0.24 } else { 0.25 });
+            if c.accent_hover.is_none() {
+                colors.accent_hover = colors.accent.opacity(0.88);
+            }
+        }
+        if let Some(v) = c.accent_hover {
+            colors.accent_hover = hex(v);
+        }
+        if let Some(v) = c.accent_fg {
+            colors.accent_fg = hex(v);
+        }
+        if let Some(v) = c.beak {
+            colors.beak = hex(v);
+        }
+        if let Some(v) = c.wattle {
+            colors.wattle = hex(v);
+        }
+        if let Some(v) = c.mint {
+            colors.mint = hex(v);
+            colors.mint_soft = colors.mint.opacity(if is_dark { 0.20 } else { 0.16 });
+        }
+        if let Some(v) = c.mint_fg {
+            colors.mint_fg = hex(v);
+        }
+        if let Some(v) = c.hero_from {
+            colors.hero_from = hex(v);
+        }
+        if let Some(v) = c.hero_to {
+            colors.hero_to = hex(v);
+        }
+        if let Some(v) = c.pill_active {
+            colors.pill_active = hex(v);
+        }
+        if let Some(v) = c.terminal_bg {
+            colors.terminal_bg = hex(v);
+        }
+
+        colors
+    }
 }
 
 /// 将 24 位十六进制 RGB 整数转换为 GPUI `Hsla`。
@@ -182,9 +251,10 @@ pub fn hex(value: u32) -> Hsla {
     rgb(value).into()
 }
 
-/// 实时同步 Hatchy 双主题到 `gpui-component` 全局主题（包含标题栏、按钮与中文字体）。
-pub fn apply_hatchy_theme(
+/// 实时同步 Hatchy 主题（含自定义主题色板）到 `gpui-component` 全局主题。
+pub fn apply_hatchy_theme_colors(
     mode: ThemeMode,
+    colors: HatchyColors,
     font_family: Option<&str>,
     window: Option<&mut Window>,
     cx: &mut App,
@@ -195,7 +265,6 @@ pub fn apply_hatchy_theme(
     };
     Theme::change(comp_mode, window, cx);
 
-    let colors = HatchyColors::for_mode(mode);
     let theme = Theme::global_mut(cx);
     theme.background = colors.bg;
     theme.foreground = colors.text;
@@ -215,4 +284,14 @@ pub fn apply_hatchy_theme(
     if let Some(family) = font_family {
         theme.font_family = SharedString::from(family.to_string());
     }
+}
+
+/// 实时同步 Hatchy 双主题到 `gpui-component` 全局主题（包含标题栏、按钮与中文字体）。
+pub fn apply_hatchy_theme(
+    mode: ThemeMode,
+    font_family: Option<&str>,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    apply_hatchy_theme_colors(mode, HatchyColors::for_mode(mode), font_family, window, cx);
 }

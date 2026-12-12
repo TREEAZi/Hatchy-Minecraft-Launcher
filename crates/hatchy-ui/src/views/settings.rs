@@ -26,7 +26,7 @@ use crate::components::motion::{
 use crate::components::pixel_art::pixel_chick_logo;
 use crate::components::scroll_box::isolated_scroll_y;
 use crate::state::AppUpdateState;
-use crate::theme::hex;
+use crate::theme::{HatchyColors, hex};
 
 /// 渲染启动器设置页。
 pub fn render_settings_view(
@@ -36,6 +36,8 @@ pub fn render_settings_view(
 ) -> impl IntoElement {
     let colors = app.state.colors();
     let current_theme = app.state.config.theme;
+    let active_custom_theme = app.state.active_custom_theme().map(|t| t.name.clone());
+    let custom_themes = &app.state.custom_themes;
     let current_icon_pack = app.state.config.icon_pack;
     let current_mem = app.state.config.max_memory_mb;
 
@@ -147,11 +149,15 @@ pub fn render_settings_view(
                                         .bg(hex(0xFCFBF7))
                                         .text_color(hex(0x292524))
                                         .border_1()
-                                        .border_color(if current_theme == ThemeMode::Light {
-                                            colors.accent
-                                        } else {
-                                            hex(0xE7E1D3)
-                                        })
+                                        .border_color(
+                                            if active_custom_theme.is_none()
+                                                && current_theme == ThemeMode::Light
+                                            {
+                                                colors.accent
+                                            } else {
+                                                hex(0xE7E1D3)
+                                            },
+                                        )
                                         .text_size(px(12.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .cursor_pointer()
@@ -169,11 +175,15 @@ pub fn render_settings_view(
                                         .bg(hex(0x181715))
                                         .text_color(hex(0xF5F2EB))
                                         .border_1()
-                                        .border_color(if current_theme == ThemeMode::Dark {
-                                            colors.accent
-                                        } else {
-                                            hex(0x36322C)
-                                        })
+                                        .border_color(
+                                            if active_custom_theme.is_none()
+                                                && current_theme == ThemeMode::Dark
+                                            {
+                                                colors.accent
+                                            } else {
+                                                hex(0x36322C)
+                                            },
+                                        )
                                         .text_size(px(12.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .cursor_pointer()
@@ -184,6 +194,76 @@ pub fn render_settings_view(
                                 ),
                         ),
                 )
+                .when(!custom_themes.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(12.))
+                                    .text_color(colors.muted)
+                                    .child("自定义主题"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .justify_end()
+                                    .gap(px(8.))
+                                    .children(custom_themes.iter().enumerate().map(
+                                        |(idx, spec)| {
+                                            let preview = HatchyColors::from_custom_theme(spec);
+                                            let is_selected = active_custom_theme.as_deref()
+                                                == Some(spec.name.as_str());
+                                            let theme_name = spec.name.clone();
+                                            div()
+                                                .id(("settings-custom-theme", idx))
+                                                .px(px(12.))
+                                                .py(px(6.))
+                                                .rounded(px(9.))
+                                                .bg(preview.bg)
+                                                .text_color(preview.text)
+                                                .border_1()
+                                                .border_color(if is_selected {
+                                                    colors.accent
+                                                } else {
+                                                    preview.border
+                                                })
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.set_custom_theme(
+                                                            theme_name.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .w(px(8.))
+                                                        .h(px(8.))
+                                                        .rounded_full()
+                                                        .bg(preview.accent),
+                                                )
+                                                .child(spec.name.clone())
+                                        },
+                                    )),
+                            ),
+                    )
+                })
                 .child(div().w_full().h(px(1.)).bg(colors.border))
                 .child(
                     div()

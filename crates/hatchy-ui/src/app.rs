@@ -69,7 +69,7 @@ use crate::state::{
     PendingWardrobeAction, UNKNOWN_MC_VERSION_GROUP, VersionManageTab, YggdrasilLoginState,
     build_mc_version_dropdown_items, compare_mc_version_desc, default_expanded_mc_groups,
 };
-use crate::theme::apply_hatchy_theme;
+use crate::theme::apply_hatchy_theme_colors;
 use crate::tray::{TrayAction, TrayController, init_system_tray};
 use crate::views::download::render_download_view;
 use crate::views::home::render_home_view;
@@ -201,7 +201,13 @@ impl HatchyApp {
         let (bridge, event_rx) = CoreBridge::start();
         let mut state = AppState::load_from_disk();
 
-        apply_hatchy_theme(state.config.theme, font_family, Some(window), cx);
+        apply_hatchy_theme_colors(
+            state.effective_theme_mode(),
+            state.colors(),
+            font_family,
+            Some(window),
+            cx,
+        );
         cx.set_reduce_motion(state.config.reduce_motion);
 
         let version_search_input =
@@ -654,7 +660,13 @@ impl HatchyApp {
 
     /// 从系统托盘重新打开主窗口时，重新绑定窗口主题并刷新界面。
     pub fn on_window_reopened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        apply_hatchy_theme(self.state.config.theme, self.font_family, Some(window), cx);
+        apply_hatchy_theme_colors(
+            self.state.effective_theme_mode(),
+            self.state.colors(),
+            self.font_family,
+            Some(window),
+            cx,
+        );
         cx.notify();
     }
 
@@ -4064,6 +4076,15 @@ impl HatchyApp {
             self.instances_list_focus_anchor.request_focus_center();
         }
         if route == AppRoute::Settings {
+            if self.state.refresh_custom_themes() {
+                apply_hatchy_theme_colors(
+                    self.state.effective_theme_mode(),
+                    self.state.colors(),
+                    self.font_family,
+                    None,
+                    cx,
+                );
+            }
             self.rebuild_global_memory_slider(cx);
         }
         if route == AppRoute::Multiplayer {
@@ -5325,7 +5346,7 @@ impl HatchyApp {
     // ========================================================================
 
     pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = match self.state.config.theme {
+        let next = match self.state.effective_theme_mode() {
             ThemeMode::Light => ThemeMode::Dark,
             ThemeMode::Dark => ThemeMode::Light,
         };
@@ -5334,13 +5355,53 @@ impl HatchyApp {
 
     pub fn set_theme(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
         self.state.config.theme = mode;
+        self.state.config.custom_theme = None;
         self.state.save_config();
-        apply_hatchy_theme(mode, self.font_family, Some(window), cx);
+        apply_hatchy_theme_colors(mode, self.state.colors(), self.font_family, Some(window), cx);
         let label = match mode {
             ThemeMode::Light => "已切换至：蛋壳浅色主题",
             ThemeMode::Dark => "已切换至：暖巢深色主题",
         };
         self.show_toast(label, cx);
+    }
+
+    /// 设置页：切换至指定自定义主题（与自带风格主题互斥，并即时重新读取最新配色文件）。
+    pub fn set_custom_theme(
+        &mut self,
+        theme_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.refresh_custom_themes();
+        if !self
+            .state
+            .custom_themes
+            .iter()
+            .any(|spec| spec.name == theme_name)
+        {
+            self.state.config.custom_theme = None;
+            self.state.save_config();
+            apply_hatchy_theme_colors(
+                self.state.effective_theme_mode(),
+                self.state.colors(),
+                self.font_family,
+                Some(window),
+                cx,
+            );
+            self.show_toast("自定义主题文件已不存在，已恢复内置主题", cx);
+            return;
+        }
+
+        self.state.config.custom_theme = Some(theme_name.clone());
+        self.state.save_config();
+        apply_hatchy_theme_colors(
+            self.state.effective_theme_mode(),
+            self.state.colors(),
+            self.font_family,
+            Some(window),
+            cx,
+        );
+        self.show_toast(format!("已切换至自定义主题：{theme_name}"), cx);
     }
 
     /// 设置页：切换像素图标组（新版像素 / 旧版图标）并实时同步系统托盘图标。

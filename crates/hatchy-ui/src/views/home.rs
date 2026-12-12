@@ -34,7 +34,7 @@ pub fn render_home_view(
     let colors = app.state.colors();
     let reduce_motion = app.state.config.reduce_motion;
     let current_with_dir = app.state.current_version_with_dir();
-    let is_dark = app.state.config.theme == ThemeMode::Dark;
+    let is_dark = app.state.effective_theme_mode() == ThemeMode::Dark;
     let has_any_game_dir = !app.state.config.game_dirs.is_empty();
     let is_game_active = !matches!(app.state.launch_state, HatchLaunchState::Idle);
 

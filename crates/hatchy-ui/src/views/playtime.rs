@@ -24,7 +24,7 @@ pub fn render_playtime_view(
     cx: &mut Context<HatchyApp>,
 ) -> AnyElement {
     let colors = app.state.colors();
-    let theme_mode = app.state.config.theme;
+    let theme_mode = app.state.effective_theme_mode();
     let reduce_motion = app.state.config.reduce_motion;
     let dash = &app.state.playtime_dashboard;
     let range = app.state.playtime_range;

@@ -25,7 +25,18 @@ pub fn render_title_bar(
     cx: &mut Context<HatchyApp>,
 ) -> AnyElement {
     let colors = app.state.colors();
-    let is_dark = app.state.config.theme == ThemeMode::Dark;
+    let is_dark = app.state.effective_theme_mode() == ThemeMode::Dark;
+    let theme_label = app
+        .state
+        .active_custom_theme()
+        .map(|spec| spec.name.clone())
+        .unwrap_or_else(|| {
+            if !is_dark {
+                "蛋壳奶白".to_string()
+            } else {
+                "暖巢碳黑".to_string()
+            }
+        });
     let theme_icon = animated_theme_icon(
         "titlebar-theme-icon",
         is_dark,
@@ -229,7 +240,7 @@ pub fn render_title_bar(
                             this.toggle_theme(window, cx);
                         }))
                         .child(theme_icon)
-                        .child(if !is_dark { "蛋壳奶白" } else { "暖巢碳黑" }),
+                        .child(theme_label),
                 ),
         )
         // 3. 最右侧原生窗口控制按钮（Windows / Linux CSD）

@@ -28,9 +28,9 @@ use hatchy_core::platform::{
 use hatchy_core::system::{SystemMemoryInfo, query_system_memory};
 use hatchy_core::updater::AvailableUpdate;
 use hatchy_storage::{
-    AccountStore, AppConfig, PlaytimeDashboardSnapshot, PlaytimeRange, PlaytimeRepository,
-    SavedSkinEntry, SkinLibraryRepository, SkinModelVariant, StoredAccount, StoredAccountKind,
-    unix_now_secs,
+    AccountStore, AppConfig, CustomThemeSpec, PlaytimeDashboardSnapshot, PlaytimeRange,
+    PlaytimeRepository, SavedSkinEntry, SkinLibraryRepository, SkinModelVariant, StoredAccount,
+    StoredAccountKind, ThemeMode, scan_custom_themes, unix_now_secs,
 };
 use tracing::warn;
 
@@ -601,6 +601,8 @@ pub struct AppState {
     pub data_dir: PathBuf,
     /// 全局持久化配置（含多游戏目录列表与活动目录）
     pub config: AppConfig,
+    /// 从 `.hatchy/theme/` 扫描到的有效用户自定义主题列表
+    pub custom_themes: Vec<CustomThemeSpec>,
     /// 全部已添加游戏目录实时扫描 `versions/` 得到的版本映射（不依赖 `instances.toml`）
     pub versions_by_dir: HashMap<PathBuf, Vec<ScannedVersion>>,
     /// 多账号持久化容器
@@ -908,10 +910,24 @@ impl AppState {
             init_wardrobe.current_skin_label = "Steve".to_string();
         }
 
+        // 扫描 `.hatchy/theme/` 下的用户自定义主题配置；若已选自定义主题被移除则回退到内置主题
+        let (custom_themes, theme_warnings) = scan_custom_themes(&data_dir.join("theme"));
+        for msg in theme_warnings {
+            warn!("{msg}");
+        }
+        if let Some(active_name) = config.custom_theme.as_deref()
+            && !custom_themes.iter().any(|t| t.name == active_name)
+        {
+            warn!(theme = active_name, "已配置的自定义主题文件不存在，已自动回退至内置主题");
+            config.custom_theme = None;
+            let _ = config.save(&config_path);
+        }
+
         let init_mp_max_players = config.mp_default_max_players.clamp(2, 16);
         let mut state = Self {
             data_dir,
             config,
+            custom_themes,
             versions_by_dir,
             account_store,
             live_microsoft_sessions: HashMap::new(),
@@ -1032,6 +1048,10 @@ impl AppState {
         self.data_dir.join("skins")
     }
 
+    pub fn themes_dir(&self) -> PathBuf {
+        self.data_dir.join("theme")
+    }
+
     pub fn wardrobe_cache_dir(&self) -> PathBuf {
         self.data_dir.join("wardrobe-cache")
     }
@@ -1089,12 +1109,47 @@ impl AppState {
         Ok(default_dir)
     }
 
+    /// 重新扫描 `.hatchy/theme/` 目录刷新自定义主题列表。
+    /// 若当前启用的自定义主题已被删除，则自动回退到内置主题并返回 `true`。
+    pub fn refresh_custom_themes(&mut self) -> bool {
+        let (themes, warnings) = scan_custom_themes(&self.themes_dir());
+        for msg in warnings {
+            warn!("{msg}");
+        }
+        self.custom_themes = themes;
+
+        if let Some(active_name) = self.config.custom_theme.as_deref()
+            && !self.custom_themes.iter().any(|t| t.name == active_name)
+        {
+            self.config.custom_theme = None;
+            self.save_config();
+            return true;
+        }
+        false
+    }
+
+    /// 获取当前生效的自定义主题规格（若正在使用内置主题则返回 `None`）。
+    pub fn active_custom_theme(&self) -> Option<&CustomThemeSpec> {
+        let name = self.config.custom_theme.as_deref()?;
+        self.custom_themes.iter().find(|t| t.name == name)
+    }
+
+    /// 返回当前生效的明暗基底模式（自定义主题按其 `base` 决定，否则为内置 `config.theme`）。
+    pub fn effective_theme_mode(&self) -> ThemeMode {
+        self.active_custom_theme()
+            .map_or(self.config.theme, |spec| spec.base)
+    }
+
     pub const fn palette(&self) -> HatchyPalette {
         HatchyPalette::for_mode(self.config.theme)
     }
 
     pub fn colors(&self) -> HatchyColors {
-        HatchyColors::for_mode(self.config.theme)
+        if let Some(spec) = self.active_custom_theme() {
+            HatchyColors::from_custom_theme(spec)
+        } else {
+            HatchyColors::for_mode(self.config.theme)
+        }
     }
 
     pub fn active_account(&self) -> Option<&StoredAccount> {

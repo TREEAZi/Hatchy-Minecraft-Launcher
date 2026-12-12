@@ -46,6 +46,9 @@ pub enum DownloadMirror {
 pub struct AppConfig {
     /// 外观主题
     pub theme: ThemeMode,
+    /// 当前启用的自定义主题名（对应 `.hatchy/theme/<主题名>.toml`；为 `Some` 时与内置 `theme` 互斥覆盖）
+    #[serde(default)]
+    pub custom_theme: Option<String>,
     /// 吉祥物与启动器图标组（新版像素 / 旧版图标）
     #[serde(default)]
     pub icon_pack: IconPack,
@@ -113,6 +116,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Light,
+            custom_theme: None,
             icon_pack: IconPack::New,
             max_memory_mb: 4096,
             default_java_path: None,
@@ -175,6 +179,7 @@ mod tests {
 
         let cfg = AppConfig {
             theme: ThemeMode::Dark,
+            custom_theme: Some("深海蓝".into()),
             icon_pack: IconPack::Legacy,
             max_memory_mb: 6144,
             default_java_path: Some(PathBuf::from(r"C:\Program Files\Zulu\zulu-21\bin\java.exe")),
