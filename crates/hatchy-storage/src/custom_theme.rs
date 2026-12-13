@@ -91,8 +91,7 @@ pub fn parse_hex_rgb(raw: &str) -> Result<u32, String> {
     let trimmed = raw.trim();
     let hex_part = trimmed.strip_prefix('#').unwrap_or(trimmed);
     match hex_part.len() {
-        6 => u32::from_str_radix(hex_part, 16)
-            .map_err(|_| format!("无效的十六进制颜色值 `{raw}`")),
+        6 => u32::from_str_radix(hex_part, 16).map_err(|_| format!("无效的十六进制颜色值 `{raw}`")),
         3 => {
             let short = u32::from_str_radix(hex_part, 16)
                 .map_err(|_| format!("无效的十六进制颜色值 `{raw}`"))?;
@@ -101,9 +100,7 @@ pub fn parse_hex_rgb(raw: &str) -> Result<u32, String> {
             let b = short & 0xF;
             Ok((r << 20) | (r << 16) | (g << 12) | (g << 8) | (b << 4) | b)
         }
-        _ => Err(format!(
-            "颜色值 `{raw}` 格式错误，应为 #RRGGBB 或 #RGB"
-        )),
+        _ => Err(format!("颜色值 `{raw}` 格式错误，应为 #RRGGBB 或 #RGB")),
     }
 }
 
@@ -212,17 +209,11 @@ pub fn scan_custom_themes(theme_dir: &Path) -> (Vec<CustomThemeSpec>, Vec<String
         match std::fs::read_to_string(&path) {
             Ok(content) => match parse_custom_theme_str(name, path.clone(), &content) {
                 Ok(spec) => themes.push(spec),
-                Err(err) => warnings.push(format!(
-                    "忽略无效自定义主题 `{}`：{}",
-                    path.display(),
-                    err
-                )),
+                Err(err) => {
+                    warnings.push(format!("忽略无效自定义主题 `{}`：{}", path.display(), err))
+                }
             },
-            Err(err) => warnings.push(format!(
-                "读取自定义主题 `{}` 失败：{}",
-                path.display(),
-                err
-            )),
+            Err(err) => warnings.push(format!("读取自定义主题 `{}` 失败：{}", path.display(), err)),
         }
     }
 

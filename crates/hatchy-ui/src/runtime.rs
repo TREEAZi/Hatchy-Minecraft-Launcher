@@ -854,8 +854,9 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                 tokio::spawn(async move {
                     let guard = ActiveDownloadGuard::acquire(&ctrl_slot);
                     let control = guard.control();
-                    let (prog_tx, mut prog_rx) =
-                        tokio::sync::mpsc::unbounded_channel::<hatchy_core::server::ServerInstallProgress>();
+                    let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<
+                        hatchy_core::server::ServerInstallProgress,
+                    >();
                     let tx_prog = tx.clone();
                     let forwarder = tokio::spawn(async move {
                         while let Some(progress) = prog_rx.recv().await {

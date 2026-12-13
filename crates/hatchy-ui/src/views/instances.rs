@@ -677,14 +677,7 @@ impl VersionManagePage {
             store.update(cx, |s, cx| s.refresh_system_memory_now(false, cx));
         }
 
-        let (
-            ver_opt,
-            alloc_max_mb,
-            global_mem_mb,
-            versions_rev,
-            mem_epoch,
-            content_snapshot,
-        ) = {
+        let (ver_opt, alloc_max_mb, global_mem_mb, versions_rev, mem_epoch, content_snapshot) = {
             let s = store.read(cx);
             let ver = s.state.find_version(&game_dir, &ver_name).cloned();
             let snap = if active_tab == VersionManageTab::Content {
@@ -952,8 +945,9 @@ impl VersionManagePage {
                 self.store.update(cx, |s, cx| s.show_toast(msg, cx));
             }
             Err(err) => {
-                self.store
-                    .update(cx, |s, cx| s.show_error_toast("保存版本内存设置失败", err, cx));
+                self.store.update(cx, |s, cx| {
+                    s.show_error_toast("保存版本内存设置失败", err, cx)
+                });
             }
         }
         cx.notify();
@@ -980,8 +974,9 @@ impl VersionManagePage {
                 self.store.update(cx, |s, cx| s.show_toast(msg, cx));
             }
             Err(err) => {
-                self.store
-                    .update(cx, |s, cx| s.show_error_toast("保存独立 Java 配置失败", err, cx));
+                self.store.update(cx, |s, cx| {
+                    s.show_error_toast("保存独立 Java 配置失败", err, cx)
+                });
             }
         }
         cx.notify();
@@ -1045,8 +1040,9 @@ impl VersionManagePage {
                 self.store.update(cx, |s, cx| s.show_toast(msg, cx));
             }
             Err(err) => {
-                self.store
-                    .update(cx, |s, cx| s.show_error_toast("保存分辨率设置失败", err, cx));
+                self.store.update(cx, |s, cx| {
+                    s.show_error_toast("保存分辨率设置失败", err, cx)
+                });
             }
         }
         cx.notify();
@@ -1125,10 +1121,9 @@ impl VersionManagePage {
         }
         let game_dir = self.game_dir.clone();
         let old_name = self.ver_name.clone();
-        if let Some(new_name) = self
-            .store
-            .update(cx, |s, cx| s.rename_version(&game_dir, &old_name, &new_raw, cx))
-        {
+        if let Some(new_name) = self.store.update(cx, |s, cx| {
+            s.rename_version(&game_dir, &old_name, &new_raw, cx)
+        }) {
             self.ver_name = new_name.clone();
             cx.emit(NavAction::RenameManagingVersion(new_name));
             cx.notify();
@@ -1176,7 +1171,13 @@ impl VersionManagePage {
         let game_dir = self.game_dir.clone();
         let toast = format!("正在更新 Mod 至 v{}...", latest.version_number);
         self.store.update(cx, |s, cx| {
-            s.update_local_mods(game_dir, ver.version_dir, vec![(mod_path, latest)], toast, cx);
+            s.update_local_mods(
+                game_dir,
+                ver.version_dir,
+                vec![(mod_path, latest)],
+                toast,
+                cx,
+            );
         });
     }
 
@@ -1293,7 +1294,11 @@ impl VersionManagePage {
         }
     }
 
-    fn unlink_current_version_resource(&mut self, kind: SharedResourceKind, cx: &mut Context<Self>) {
+    fn unlink_current_version_resource(
+        &mut self,
+        kind: SharedResourceKind,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ver) = self.current_version(cx) else {
             return;
         };
@@ -2197,7 +2202,10 @@ fn render_ver_content_tab(
 
         let global_for_panel = global_shared_target.clone();
         let picker_reveal = reveal_panel(
-            ("ver-res-picker-reveal", page.page_id.wrapping_mul(17).wrapping_add(kind_idx as u64)),
+            (
+                "ver-res-picker-reveal",
+                page.page_id.wrapping_mul(17).wrapping_add(kind_idx as u64),
+            ),
             is_picker_open,
             window,
             cx,

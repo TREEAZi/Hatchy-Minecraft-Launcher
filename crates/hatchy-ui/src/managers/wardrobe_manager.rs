@@ -73,7 +73,8 @@ impl WardrobeManager {
         let Some(entry) = self.saved_skins.iter().find(|s| s.id == skin_id).cloned() else {
             return Err("未找到对应的本地皮肤条目".to_string());
         };
-        let bytes = std::fs::read(&entry.file_path).map_err(|e| format!("读取皮肤文件失败：{e}"))?;
+        let bytes =
+            std::fs::read(&entry.file_path).map_err(|e| format!("读取皮肤文件失败：{e}"))?;
         let tex = SkinTextureData::from_png_bytes(&bytes)
             .map_err(|e| format!("解析皮肤 PNG 失败：{e}"))?;
         self.state.skin_texture = Arc::new(tex);

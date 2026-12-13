@@ -44,7 +44,12 @@ impl PlaytimePage {
             .unwrap_or_default();
         let sub = cx.observe(&store, |this, store, cx| {
             // 游戏运行心跳或退出封口时自动刷新当前窗口统计
-            if let Ok(snap) = store.read(cx).state.playtime_repo().query_dashboard(this.range) {
+            if let Ok(snap) = store
+                .read(cx)
+                .state
+                .playtime_repo()
+                .query_dashboard(this.range)
+            {
                 this.dashboard = snap;
             }
             cx.notify();
@@ -117,7 +122,12 @@ impl PlaytimePage {
         ver_name: String,
         cx: &mut Context<Self>,
     ) {
-        if self.store.read(cx).state.version_exists(&game_dir, &ver_name) {
+        if self
+            .store
+            .read(cx)
+            .state
+            .version_exists(&game_dir, &ver_name)
+        {
             cx.emit(NavAction::EnterVersionManage {
                 game_dir,
                 ver_name,
@@ -834,7 +844,11 @@ fn render_version_ranking_card(
         let store = page.store.read(cx);
         rankings
             .iter()
-            .map(|item| store.state.version_exists(&item.game_dir, &item.version_name))
+            .map(|item| {
+                store
+                    .state
+                    .version_exists(&item.game_dir, &item.version_name)
+            })
             .collect()
     };
 

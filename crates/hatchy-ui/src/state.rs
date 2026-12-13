@@ -762,7 +762,10 @@ impl AppState {
         if let Some(active_name) = config.custom_theme.as_deref()
             && !custom_themes.iter().any(|t| t.name == active_name)
         {
-            warn!(theme = active_name, "已配置的自定义主题文件不存在，已自动回退至内置主题");
+            warn!(
+                theme = active_name,
+                "已配置的自定义主题文件不存在，已自动回退至内置主题"
+            );
             config.custom_theme = None;
             let _ = config.save(&config_path);
         }
@@ -770,7 +773,8 @@ impl AppState {
         // 解析可执行文件同级 `./hatchy` 壁纸缓存；若原缓存文件已被手动删除则安全回退
         let wallpaper_base_dir = executable_base_dir();
         config.wallpaper.sanitize();
-        let resolved_wallpaper = resolve_active_wallpaper_in(&wallpaper_base_dir, &config.wallpaper);
+        let resolved_wallpaper =
+            resolve_active_wallpaper_in(&wallpaper_base_dir, &config.wallpaper);
         if config.wallpaper.enabled && resolved_wallpaper.is_none() {
             warn!("已启用的壁纸缓存文件不存在，已安全回退为默认主题底色");
             config.wallpaper.enabled = false;
@@ -1125,10 +1129,7 @@ impl AppState {
     }
 
     /// 构建指定版本的「存档与资源」磁盘快照（集中一次性探测目录联接与条目数，渲染期零磁盘 I/O）。
-    pub fn build_version_content_snapshot(
-        &self,
-        ver: &ScannedVersion,
-    ) -> VersionContentSnapshot {
+    pub fn build_version_content_snapshot(&self, ver: &ScannedVersion) -> VersionContentSnapshot {
         let mut dirs = HashMap::with_capacity(SharedResourceKind::ALL.len());
         for kind in SharedResourceKind::ALL {
             let dir = ver.version_dir.join(kind.dir_name());

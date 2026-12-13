@@ -446,13 +446,14 @@ impl DownloadManager {
             restricted_mods: Vec::new(),
             import_warnings: Vec::new(),
         });
-        self.bridge.send(CoreCommand::InstallModrinthModpackVersion {
-            version,
-            title,
-            game_dir,
-            mirror,
-            concurrency,
-        });
+        self.bridge
+            .send(CoreCommand::InstallModrinthModpackVersion {
+                version,
+                title,
+                game_dir,
+                mirror,
+                concurrency,
+            });
         cx.notify();
     }
 
@@ -536,7 +537,10 @@ impl DownloadManager {
         }
     }
 
-    pub fn modrinth_page_mut(&mut self, project_type: ModrinthProjectType) -> &mut SearchPagination {
+    pub fn modrinth_page_mut(
+        &mut self,
+        project_type: ModrinthProjectType,
+    ) -> &mut SearchPagination {
         match project_type {
             ModrinthProjectType::Mod => &mut self.modrinth_mod_page,
             ModrinthProjectType::Modpack => &mut self.modrinth_pack_page,
@@ -639,10 +643,7 @@ impl DownloadManager {
             cx.notify();
             return;
         };
-        let next_epoch = self
-            .curseforge_mod_page
-            .scroll_reset_epoch
-            .wrapping_add(1);
+        let next_epoch = self.curseforge_mod_page.scroll_reset_epoch.wrapping_add(1);
         self.curseforge_mod_page = SearchPagination {
             total_hits: 0,
             loading_more: false,
@@ -1174,8 +1175,7 @@ impl DownloadManager {
             ModrinthProjectType::Shader => &mut self.modrinth_shader_hits,
         };
         if append {
-            let mut existing: HashSet<String> =
-                list.iter().map(|h| h.project_id.clone()).collect();
+            let mut existing: HashSet<String> = list.iter().map(|h| h.project_id.clone()).collect();
             for h in hits {
                 if existing.insert(h.project_id.clone()) {
                     list.push(h);
@@ -1282,18 +1282,16 @@ impl DownloadManager {
                             .map(|l| l.slug().to_string());
                         preferred
                             .filter(|p| {
-                                versions.iter().any(|v| {
-                                    v.loaders.iter().any(|l| l.eq_ignore_ascii_case(p))
-                                })
+                                versions
+                                    .iter()
+                                    .any(|v| v.loaders.iter().any(|l| l.eq_ignore_ascii_case(p)))
                             })
                             .or_else(|| {
                                 ["fabric", "neoforge", "forge", "quilt"]
                                     .into_iter()
                                     .find(|&slug| {
                                         versions.iter().any(|v| {
-                                            v.loaders
-                                                .iter()
-                                                .any(|l| l.eq_ignore_ascii_case(slug))
+                                            v.loaders.iter().any(|l| l.eq_ignore_ascii_case(slug))
                                         })
                                     })
                                     .map(String::from)

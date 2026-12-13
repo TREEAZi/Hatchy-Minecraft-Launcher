@@ -39,7 +39,11 @@ impl LogsPage {
             let next_epoch = store.read(cx).log_append_epoch;
             if next_epoch != this.last_log_epoch {
                 this.last_log_epoch = next_epoch;
-                let count = store.read(cx).state.filtered_logs_with(this.log_filter).len();
+                let count = store
+                    .read(cx)
+                    .state
+                    .filtered_logs_with(this.log_filter)
+                    .len();
                 if count > 0 {
                     this.scroll_handle
                         .scroll_to_item(count - 1, ScrollStrategy::Bottom);

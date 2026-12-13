@@ -114,8 +114,9 @@ impl DownloadPage {
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索版本号（如 1.21.4）"));
         let install_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入实例文件夹名称"));
-        let modrinth_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索 Modrinth 模组（支持中文/英文）..."));
+        let modrinth_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索 Modrinth 模组（支持中文/英文）...")
+        });
         let curseforge_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索 CurseForge 模组（支持英文关键词）...")
         });
@@ -164,9 +165,8 @@ impl DownloadPage {
             },
         ));
 
-        subscriptions.push(cx.subscribe(
-            &install_name_input,
-            |this, _, event: &InputEvent, _| {
+        subscriptions.push(
+            cx.subscribe(&install_name_input, |this, _, event: &InputEvent, _| {
                 if matches!(event, InputEvent::Change) && !this.suppress_name_edit_flag {
                     if let DownloadCoreStep::Configure {
                         name_edited_manually,
@@ -176,8 +176,8 @@ impl DownloadPage {
                         *name_edited_manually = true;
                     }
                 }
-            },
-        ));
+            }),
+        );
 
         subscriptions.push(cx.subscribe(
             &modrinth_search_input,
@@ -501,11 +501,7 @@ impl DownloadPage {
         cx.notify();
     }
 
-    fn reload_wizard_loader_versions(
-        &mut self,
-        loader_kind: LoaderKind,
-        cx: &mut Context<Self>,
-    ) {
+    fn reload_wizard_loader_versions(&mut self, loader_kind: LoaderKind, cx: &mut Context<Self>) {
         let DownloadCoreStep::Configure { mc_version, .. } = &self.core_step else {
             return;
         };
@@ -530,8 +526,9 @@ impl DownloadPage {
 
     fn start_wizard_install(&mut self, cx: &mut Context<Self>) {
         if self.download.read(cx).is_installing_busy() {
-            self.store
-                .update(cx, |s, cx| s.show_toast("当前已有下载安装任务正在进行中", cx));
+            self.store.update(cx, |s, cx| {
+                s.show_toast("当前已有下载安装任务正在进行中", cx)
+            });
             return;
         }
         let DownloadCoreStep::Configure {
@@ -619,7 +616,11 @@ impl DownloadPage {
         cx.emit(NavAction::SwitchRoute(AppRoute::Home));
     }
 
-    fn search_modrinth_current(&mut self, project_type: ModrinthProjectType, cx: &mut Context<Self>) {
+    fn search_modrinth_current(
+        &mut self,
+        project_type: ModrinthProjectType,
+        cx: &mut Context<Self>,
+    ) {
         let query = match project_type {
             ModrinthProjectType::Mod => self.modrinth_search_input.read(cx).value().to_string(),
             ModrinthProjectType::Modpack => self.modpack_search_input.read(cx).value().to_string(),
@@ -650,7 +651,8 @@ impl DownloadPage {
     }
 
     fn load_more_curseforge(&mut self, cx: &mut Context<Self>) {
-        self.download.update(cx, |dl, cx| dl.load_more_curseforge(cx));
+        self.download
+            .update(cx, |dl, cx| dl.load_more_curseforge(cx));
     }
 
     fn open_modrinth_project_detail(
@@ -1331,10 +1333,7 @@ fn render_step_select_version(
 }
 
 /// Step 2：配置实例名称与模组加载器（无原版选项，不选 Loader 即原版；列表带原生垂直滚动条且防穿透）。
-fn render_step_configure(
-    page: &DownloadPage,
-    cx: &mut Context<DownloadPage>,
-) -> impl IntoElement {
+fn render_step_configure(page: &DownloadPage, cx: &mut Context<DownloadPage>) -> impl IntoElement {
     let store = page.store.read(cx);
     let colors = store.state.colors();
     let target_dir_hint = match &store.state.config.active_game_dir {
@@ -2818,7 +2817,9 @@ fn render_mods_tab(
         .child(page_enter(
             (
                 "mod-source-list-transition",
-                page.page_id.wrapping_mul(13).wrapping_add(source_idx as u64),
+                page.page_id
+                    .wrapping_mul(13)
+                    .wrapping_add(source_idx as u64),
             ),
             px(0.),
             px(5.),
@@ -3223,8 +3224,9 @@ fn build_curseforge_detail_model(
                 label: badge_text,
                 active,
                 on_click: Box::new(cx.listener(move |this, _, _, cx| {
-                    this.download
-                        .update(cx, |dl, cx| dl.select_curseforge_loader_group(slug.clone(), cx));
+                    this.download.update(cx, |dl, cx| {
+                        dl.select_curseforge_loader_group(slug.clone(), cx)
+                    });
                 })),
             }
         })
@@ -3356,8 +3358,9 @@ fn build_curseforge_detail_model(
                 count_label,
                 latest_date,
                 on_toggle: Box::new(cx.listener(move |this, _, _, cx| {
-                    this.download
-                        .update(cx, |dl, cx| dl.toggle_curseforge_mc_group(mc_ver_toggle.clone(), cx));
+                    this.download.update(cx, |dl, cx| {
+                        dl.toggle_curseforge_mc_group(mc_ver_toggle.clone(), cx)
+                    });
                 })),
                 items,
             }
@@ -3369,7 +3372,8 @@ fn build_curseforge_detail_model(
         back_btn_id: "cf-detail-back",
         back_label: "返回模组列表".to_string(),
         on_back: Box::new(cx.listener(|this, _, _, cx| {
-            this.download.update(cx, |dl, cx| dl.close_curseforge_detail(cx));
+            this.download
+                .update(cx, |dl, cx| dl.close_curseforge_detail(cx));
         })),
         icon_url: detail.hit.icon_url.clone(),
         title: detail.hit.name,
@@ -3513,8 +3517,9 @@ fn build_modrinth_detail_model(
                 label: format!("{label} ({count})"),
                 active,
                 on_click: Box::new(cx.listener(move |this, _, _, cx| {
-                    this.download
-                        .update(cx, |dl, cx| dl.select_modrinth_loader_group(slug.clone(), cx));
+                    this.download.update(cx, |dl, cx| {
+                        dl.select_modrinth_loader_group(slug.clone(), cx)
+                    });
                 })),
             }
         })
@@ -3683,8 +3688,9 @@ fn build_modrinth_detail_model(
                 count_label,
                 latest_date,
                 on_toggle: Box::new(cx.listener(move |this, _, _, cx| {
-                    this.download
-                        .update(cx, |dl, cx| dl.toggle_modrinth_mc_group(mc_ver_toggle.clone(), cx));
+                    this.download.update(cx, |dl, cx| {
+                        dl.toggle_modrinth_mc_group(mc_ver_toggle.clone(), cx)
+                    });
                 })),
                 items,
             }
@@ -3708,7 +3714,8 @@ fn build_modrinth_detail_model(
         back_btn_id: "mod-detail-back",
         back_label: format!("返回{kind_zh}列表"),
         on_back: Box::new(cx.listener(|this, _, _, cx| {
-            this.download.update(cx, |dl, cx| dl.close_modrinth_detail(cx));
+            this.download
+                .update(cx, |dl, cx| dl.close_modrinth_detail(cx));
         })),
         icon_url: detail.hit.icon_url.clone(),
         title: detail.hit.title,
@@ -5182,8 +5189,7 @@ fn render_mcmod_link_button(
         .cursor_pointer()
         .hover(|s| s.bg(colors.accent_soft).border_color(colors.accent))
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.store
-                .update(cx, |s, cx| s.open_external_url(&url, cx));
+            this.store.update(cx, |s, cx| s.open_external_url(&url, cx));
         }))
         .child(Icon::new(IconName::Globe).xsmall().text_color(colors.muted))
         .child("MC 百科 ↗")

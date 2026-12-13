@@ -110,8 +110,9 @@ impl WardrobePage {
                 });
             }
             Err(err) => {
-                self.store
-                    .update(cx, |s, cx| s.show_error_toast("扫描本地皮肤文件夹失败", err, cx));
+                self.store.update(cx, |s, cx| {
+                    s.show_error_toast("扫描本地皮肤文件夹失败", err, cx)
+                });
             }
         }
     }
@@ -183,7 +184,8 @@ fn render_wardrobe_view(
             .cursor_pointer()
             .hover(|s| s.bg(colors.card_hover))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.store.update(cx, |s, cx| s.refresh_wardrobe_profile(cx));
+                this.store
+                    .update(cx, |s, cx| s.refresh_wardrobe_profile(cx));
             }))
             .child(if wardrobe_loading || wardrobe_busy {
                 loading_spinner(colors.beak)

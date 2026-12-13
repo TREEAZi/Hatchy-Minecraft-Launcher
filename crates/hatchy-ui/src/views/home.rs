@@ -73,7 +73,9 @@ impl HomePage {
             self.store
                 .update(cx, |s, cx| s.open_path_in_explorer(&dir, cx));
         } else {
-            cx.emit(NavAction::PromptEmptyGameDir(PendingGameDirAction::SetupOnly));
+            cx.emit(NavAction::PromptEmptyGameDir(
+                PendingGameDirAction::SetupOnly,
+            ));
         }
     }
 
@@ -832,7 +834,15 @@ fn render_version_quick_picker(
     window: &mut Window,
     cx: &mut Context<HomePage>,
 ) -> AnyElement {
-    let (colors, current_name, current_loader_kind, active_dir, active_name, all_versions, multi_dir) = {
+    let (
+        colors,
+        current_name,
+        current_loader_kind,
+        active_dir,
+        active_name,
+        all_versions,
+        multi_dir,
+    ) = {
         let store = page.store.read(cx);
         let colors = store.state.colors();
         let current_with_dir = store.state.current_version_with_dir();
@@ -989,8 +999,9 @@ fn render_version_quick_picker(
                         .hover(|s| s.bg(colors.card_hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.instance_picker_open = false;
-                            this.store
-                                .update(cx, |s, cx| s.select_version(dir_click.clone(), &name_click, cx));
+                            this.store.update(cx, |s, cx| {
+                                s.select_version(dir_click.clone(), &name_click, cx)
+                            });
                             cx.notify();
                         }))
                         .flex()

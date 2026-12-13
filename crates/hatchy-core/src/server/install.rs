@@ -236,7 +236,10 @@ async fn list_forge_official(
                 .strip_suffix(&format!("-{mc_version}"))
                 .unwrap_or(forge_ver)
                 .trim();
-            if !clean.is_empty() && !list.iter().any(|item: &CoreVersionOption| item.version == clean)
+            if !clean.is_empty()
+                && !list
+                    .iter()
+                    .any(|item: &CoreVersionOption| item.version == clean)
             {
                 list.push(CoreVersionOption {
                     version: clean.to_string(),
@@ -282,11 +285,19 @@ pub async fn list_core_versions(
             }
         }
         Core::Paper | Core::Folia => {
-            let project = if core == Core::Paper { "paper" } else { "folia" };
+            let project = if core == Core::Paper {
+                "paper"
+            } else {
+                "folia"
+            };
             let url = format!(
                 "https://fill.papermc.io/v3/projects/{project}/versions/{mc_version}/builds"
             );
-            let resp = client.get(&url).header("User-Agent", USER_AGENT).send().await?;
+            let resp = client
+                .get(&url)
+                .header("User-Agent", USER_AGENT)
+                .send()
+                .await?;
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 return Ok(Vec::new());
             }
@@ -317,7 +328,11 @@ pub async fn list_core_versions(
         }
         Core::Purpur => {
             let url = format!("https://api.purpurmc.org/v2/purpur/{mc_version}");
-            let resp = client.get(&url).header("User-Agent", USER_AGENT).send().await?;
+            let resp = client
+                .get(&url)
+                .header("User-Agent", USER_AGENT)
+                .send()
+                .await?;
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 return Ok(Vec::new());
             }
@@ -349,10 +364,13 @@ pub async fn list_core_versions(
                 .collect())
         }
         Core::Leaves => {
-            let url = format!(
-                "https://api.leavesmc.org/v2/projects/leaves/versions/{mc_version}/builds"
-            );
-            let resp = client.get(&url).header("User-Agent", USER_AGENT).send().await?;
+            let url =
+                format!("https://api.leavesmc.org/v2/projects/leaves/versions/{mc_version}/builds");
+            let resp = client
+                .get(&url)
+                .header("User-Agent", USER_AGENT)
+                .send()
+                .await?;
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 return Ok(Vec::new());
             }
@@ -397,7 +415,8 @@ pub async fn list_core_versions(
         }
         Core::NeoForge => {
             if mirror == MirrorSource::Bmclapi {
-                let bmcl_url = format!("https://bmclapi2.bangbang93.com/neoforge/list/{mc_version}");
+                let bmcl_url =
+                    format!("https://bmclapi2.bangbang93.com/neoforge/list/{mc_version}");
                 if let Ok(resp) = client
                     .get(&bmcl_url)
                     .header("User-Agent", USER_AGENT)
@@ -856,7 +875,17 @@ pub async fn install(
     mirror: MirrorSource,
     default_java: Option<PathBuf>,
 ) -> Result<()> {
-    install_with_progress(root, name, settings, agreed, mirror, default_java, None, None).await
+    install_with_progress(
+        root,
+        name,
+        settings,
+        agreed,
+        mirror,
+        default_java,
+        None,
+        None,
+    )
+    .await
 }
 
 /// 下载并安装专用服务端核心（支持全局镜像源策略、实时进度上报、暂停/继续与即时取消）。
@@ -890,7 +919,10 @@ pub async fn install_with_progress(
     emit_progress(
         &progress_tx,
         ServerInstallProgress::stage_only(
-            format!("正在获取 MC {} 版本元数据（{mirror_label}）...", settings.version),
+            format!(
+                "正在获取 MC {} 版本元数据（{mirror_label}）...",
+                settings.version
+            ),
             4,
             true,
         ),
@@ -906,16 +938,16 @@ pub async fn install_with_progress(
     let entry = manifest
         .find(&settings.version)
         .context("游戏版本不在 Mojang 清单中")?;
-    let meta: VersionMeta =
-        run_cancellable(&control, fetch_json_with_mirror(&client, &entry.url, mirror)).await?;
+    let meta: VersionMeta = run_cancellable(
+        &control,
+        fetch_json_with_mirror(&client, &entry.url, mirror),
+    )
+    .await?;
     check_control(&control).await?;
 
     settings.java_major = meta.java_version.map(|v| v.major_version);
     let mc = settings.version.clone();
-    let requested_loader = settings
-        .loader
-        .clone()
-        .filter(|s| !s.trim().is_empty());
+    let requested_loader = settings.loader.clone().filter(|s| !s.trim().is_empty());
 
     emit_progress(
         &progress_tx,
@@ -1043,9 +1075,7 @@ pub async fn install_with_progress(
             };
             let id = build["build"].as_u64().context("缺少 Leaves 构建号")?;
             let app = &build["downloads"]["application"];
-            let file_name = app["name"]
-                .as_str()
-                .context("缺少 Leaves 下载文件名")?;
+            let file_name = app["name"].as_str().context("缺少 Leaves 下载文件名")?;
             sha256 = app["sha256"].as_str().map(str::to_owned);
             settings.loader = Some(id.to_string());
             format!(
@@ -1064,9 +1094,11 @@ pub async fn install_with_progress(
                     .version
             };
             let official_inst = "https://meta.fabricmc.net/v2/versions/installer";
-            let versions: Vec<Value> =
-                run_cancellable(&control, fetch_json_with_mirror(&client, official_inst, mirror))
-                    .await?;
+            let versions: Vec<Value> = run_cancellable(
+                &control,
+                fetch_json_with_mirror(&client, official_inst, mirror),
+            )
+            .await?;
             let installer = versions
                 .iter()
                 .find(|v| v["stable"] == true)
@@ -1158,7 +1190,8 @@ pub async fn install_with_progress(
         && let Some(vanilla_srv) = meta.downloads.as_ref().and_then(|d| d.server.as_ref())
     {
         let vanilla_primary = mirror.rewrite_url(&vanilla_srv.url);
-        let vanilla_fallback = (mirror == MirrorSource::Bmclapi).then_some(vanilla_srv.url.as_str());
+        let vanilla_fallback =
+            (mirror == MirrorSource::Bmclapi).then_some(vanilla_srv.url.as_str());
         download_with_progress(
             &client,
             &vanilla_primary,
@@ -1213,7 +1246,8 @@ pub async fn install_with_progress(
                 false,
             ),
         );
-        let java = run_cancellable(&control, settings.resolve_java(default_java.as_deref())).await?;
+        let java =
+            run_cancellable(&control, settings.resolve_java(default_java.as_deref())).await?;
         check_control(&control).await?;
 
         let (ok, stderr_tail) = match settings.core {
@@ -1245,12 +1279,15 @@ pub async fn install_with_progress(
                         emit_progress(
                             &progress_tx,
                             ServerInstallProgress::stage_only(
-                                format!("镜像参数执行失败，正在使用官方源重试 {core_name} 安装器..."),
+                                format!(
+                                    "镜像参数执行失败，正在使用官方源重试 {core_name} 安装器..."
+                                ),
                                 dl_end,
                                 false,
                             ),
                         );
-                        let fallback_args = vec!["-jar".into(), jar.into(), "--installServer".into()];
+                        let fallback_args =
+                            vec!["-jar".into(), jar.into(), "--installServer".into()];
                         run_installer_process(
                             &java,
                             dir,

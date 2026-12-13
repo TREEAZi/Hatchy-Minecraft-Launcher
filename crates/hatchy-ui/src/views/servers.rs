@@ -462,14 +462,16 @@ impl ServersWorkspacePage {
         set_input(&max, "4096", window, cx);
 
         let mut subs = Vec::new();
-        subs.push(cx.subscribe(&ver_search, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change)
-                && let ActiveServerSubPage::Create(st) = &mut this.active_subpage
-            {
-                st.ver_scroll_epoch = st.ver_scroll_epoch.wrapping_add(1);
-                cx.notify();
-            }
-        }));
+        subs.push(
+            cx.subscribe(&ver_search, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let ActiveServerSubPage::Create(st) = &mut this.active_subpage
+                {
+                    st.ver_scroll_epoch = st.ver_scroll_epoch.wrapping_add(1);
+                    cx.notify();
+                }
+            }),
+        );
         subs.push(cx.subscribe(&name, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
                 && let ActiveServerSubPage::Create(st) = &mut this.active_subpage
@@ -610,8 +612,8 @@ impl ServersWorkspacePage {
         }
 
         let et_password = cx.new(|cx| {
-            let mut s = InputState::new(window, cx)
-                .placeholder("留空则公开加入，填写后好友需输入密码");
+            let mut s =
+                InputState::new(window, cx).placeholder("留空则公开加入，填写后好友需输入密码");
             s.set_masked(true, window, cx);
             s
         });
@@ -754,9 +756,8 @@ impl ServersWorkspacePage {
             }
             Page::Settings => {
                 if let Some(inst) = self.current_instance(cx) {
-                    self.active_subpage = ActiveServerSubPage::Settings(
-                        Self::build_settings_sub(&inst, window, cx),
-                    );
+                    self.active_subpage =
+                        ActiveServerSubPage::Settings(Self::build_settings_sub(&inst, window, cx));
                 } else {
                     self.selected = None;
                     self.active_subpage =
@@ -814,8 +815,7 @@ impl ServersWorkspacePage {
         self.selected = Some(instance.path.clone());
         // 顺手统计一次该实例的模组与插件数量供侧边栏徽章显示
         let files_preview = Self::build_files_sub(instance);
-        self.selected_ext_count =
-            files_preview.mod_files.len() + files_preview.plugin_files.len();
+        self.selected_ext_count = files_preview.mod_files.len() + files_preview.plugin_files.len();
         self.active_subpage = ActiveServerSubPage::Console(Self::build_console_sub(window, cx));
         cx.notify();
         Ok(())
@@ -941,7 +941,10 @@ impl ServersWorkspacePage {
         };
         settings.validate()?;
         ensure!(st.agreed, "请先阅读并同意 Mojang EULA 协议");
-        ensure!(!self.servers.read(cx).is_installing(), "正在安装服务端，请稍候");
+        ensure!(
+            !self.servers.read(cx).is_installing(),
+            "正在安装服务端，请稍候"
+        );
 
         let (root, mirror, default_java) = {
             let store = self.store.read(cx);
@@ -962,11 +965,7 @@ impl ServersWorkspacePage {
     // 实例控制、基础与 JVM 设置、server.properties、模组插件、EasyTier 联机
     // ------------------------------------------------------------------------
 
-    fn apply_instance_settings(
-        &mut self,
-        inst: &Instance,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
+    fn apply_instance_settings(&mut self, inst: &Instance, cx: &mut Context<Self>) -> Result<()> {
         let ActiveServerSubPage::Settings(st) = &self.active_subpage else {
             return Ok(());
         };
@@ -1108,11 +1107,7 @@ impl ServersWorkspacePage {
         Ok(())
     }
 
-    fn save_instance_easytier_settings(
-        &self,
-        path: &Path,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
+    fn save_instance_easytier_settings(&self, path: &Path, cx: &mut Context<Self>) -> Result<()> {
         let ActiveServerSubPage::Properties(props) = &self.active_subpage else {
             return Ok(());
         };
@@ -1139,11 +1134,7 @@ impl ServersWorkspacePage {
         Ok(())
     }
 
-    fn add_server_extra_port(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
+    fn add_server_extra_port(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         let ActiveServerSubPage::Properties(props) = &mut self.active_subpage else {
             return Ok(());
         };
@@ -1376,8 +1367,12 @@ fn action_btn(
     icon: Option<IconName>,
     variant: BtnVariant,
     disabled: bool,
-    action: impl Fn(&mut ServersWorkspacePage, &mut Window, &mut Context<ServersWorkspacePage>) -> Result<()>
-        + 'static,
+    action: impl Fn(
+        &mut ServersWorkspacePage,
+        &mut Window,
+        &mut Context<ServersWorkspacePage>,
+    ) -> Result<()>
+    + 'static,
 ) -> AnyElement {
     let c = page.colors(cx);
     let (bg, border, fg, hover_bg) = match variant {
@@ -1503,9 +1498,7 @@ fn status_pill(
 ) -> Div {
     let (label, dot_color, bg, text_color, pulse) = match live {
         Some(l) if l.stopping => ("停止中...", c.wattle, c.wattle_soft, c.wattle, true),
-        Some(l) if l.sender.is_some() && l.ready => {
-            ("运行中", c.mint, c.mint_soft, c.mint, true)
-        }
+        Some(l) if l.sender.is_some() && l.ready => ("运行中", c.mint, c.mint_soft, c.mint, true),
         Some(l) if l.sender.is_some() => ("启动中...", c.beak, c.beak_soft, c.beak, true),
         _ => ("已停止", c.muted, c.muted_soft, c.muted, false),
     };
@@ -1737,12 +1730,7 @@ fn sidebar(
                     ),
                 )
                 .child({
-                    let mut nav = div()
-                        .relative()
-                        .px(px(12.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.));
+                    let mut nav = div().relative().px(px(12.)).flex().flex_col().gap(px(4.));
                     for (target_page, label, icon) in INSTANCE_MENU.iter().copied() {
                         let is_active = target_page == current_page;
                         let show_dot = (target_page == Page::Console && is_running)
@@ -1857,12 +1845,7 @@ fn sidebar(
                     ),
                 )
                 .child({
-                    let mut nav = div()
-                        .relative()
-                        .px(px(12.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.));
+                    let mut nav = div().relative().px(px(12.)).flex().flex_col().gap(px(4.));
                     for (target_page, label, icon) in WORKSPACE_MENU.iter().copied() {
                         let is_active = target_page == current_page;
                         let badge = if target_page == Page::List {
@@ -2026,7 +2009,11 @@ impl Render for ServersWorkspacePage {
                         .gap(px(8.))
                         .flex_1()
                         .min_w(px(0.))
-                        .child(Icon::new(IconName::CircleAlert).xsmall().text_color(c.wattle))
+                        .child(
+                            Icon::new(IconName::CircleAlert)
+                                .xsmall()
+                                .text_color(c.wattle),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -2051,7 +2038,9 @@ impl Render for ServersWorkspacePage {
 
         let anim_key = self.active_subpage.anim_key();
         let body = match (&self.active_subpage, selected_instance.as_ref()) {
-            (ActiveServerSubPage::List(st), _) => server_list_view(self, st, window, cx).into_any_element(),
+            (ActiveServerSubPage::List(st), _) => {
+                server_list_view(self, st, window, cx).into_any_element()
+            }
             (ActiveServerSubPage::Create(st), _) => creation(self, st, window, cx),
             (ActiveServerSubPage::Directory(st), _) => smooth_scroll_y(
                 ("server-dir-scroll", st.sub_id),
@@ -2066,7 +2055,12 @@ impl Render for ServersWorkspacePage {
                 .gap(px(12.))
                 .overflow_hidden()
                 .child(instance_header(self, cx, inst))
-                .child(div().flex_1().min_h(px(0.)).child(console(self, st, cx, inst)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .child(console(self, st, cx, inst)),
+                )
                 .into_any_element(),
             (ActiveServerSubPage::Settings(st), Some(inst)) => div()
                 .size_full()
@@ -2131,19 +2125,13 @@ impl Render for ServersWorkspacePage {
             .gap(px(12.))
             .overflow_hidden()
             .when_some(error_banner, |el, banner| el.child(banner))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .w_full()
-                    .child(page_enter(
-                        ("server-subpage-enter", anim_key),
-                        px(0.),
-                        px(8.),
-                        reduce_motion,
-                        div().size_full().child(body),
-                    )),
-            );
+            .child(div().flex_1().min_h(px(0.)).w_full().child(page_enter(
+                ("server-subpage-enter", anim_key),
+                px(0.),
+                px(8.),
+                reduce_motion,
+                div().size_full().child(body),
+            )));
 
         div()
             .id(("servers-workspace-root", self.page_id))
@@ -2861,12 +2849,10 @@ fn instance_header(
         let live = srv.live.get(&inst.path);
         let ready = live.is_some_and(|l| l.ready && l.is_active() && !l.stopping);
         let connecting = live.is_some_and(|l| l.connecting);
-        let room_info = live
-            .and_then(|l| l.room.clone())
-            .map(|code| {
-                let copied = srv.is_code_recently_copied(&code);
-                (code, copied)
-            });
+        let room_info = live.and_then(|l| l.room.clone()).map(|code| {
+            let copied = srv.is_code_recently_copied(&code);
+            (code, copied)
+        });
         let status_el = status_pill("inst-hdr-status-dot".into(), live, &c, reduce_motion);
         (ready, connecting, room_info, status_el)
     };
@@ -2994,7 +2980,9 @@ fn instance_header(
                         Some(IconName::Zap),
                         BtnVariant::OutlineAccent,
                         false,
-                        move |p, _, cx| p.share_server_instance(&path_share, name_share.clone(), cx),
+                        move |p, _, cx| {
+                            p.share_server_instance(&path_share, name_share.clone(), cx)
+                        },
                     ))
             }
         } else {
@@ -3106,14 +3094,9 @@ fn console(
         .items_center()
         .justify_between()
         .gap(px(8.))
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(c.muted)
-                .child(format!(
-                    "实时控制台日志（虚拟列表渲染 · {logs_len} / {MAX_SERVER_LOGS} 行）"
-                )),
-        )
+        .child(div().text_size(px(12.)).text_color(c.muted).child(format!(
+            "实时控制台日志（虚拟列表渲染 · {logs_len} / {MAX_SERVER_LOGS} 行）"
+        )))
         .child(
             div()
                 .flex()
@@ -3204,24 +3187,24 @@ fn console(
                         range
                             .map(|idx| {
                                 let line = &logs[idx];
-                                let (badge, badge_color, line_color) =
-                                    if line.starts_with("[CMD]") {
-                                        ("CMD", term_cmd, term_cmd)
-                                    } else if line.contains("ERROR")
-                                        || line.contains("[stderr]")
-                                        || line.contains("FATAL")
-                                        || line.contains("Exception")
-                                    {
-                                        ("ERR", term_err, term_err)
-                                    } else if line.contains("WARN") {
-                                        ("WRN", term_warn, term_warn)
-                                    } else if line.contains("Done (")
-                                        || line.contains("joined the game")
-                                    {
-                                        ("INF", term_info, term_info)
-                                    } else {
-                                        ("INF", term_muted, term_text)
-                                    };
+                                let (badge, badge_color, line_color) = if line.starts_with("[CMD]")
+                                {
+                                    ("CMD", term_cmd, term_cmd)
+                                } else if line.contains("ERROR")
+                                    || line.contains("[stderr]")
+                                    || line.contains("FATAL")
+                                    || line.contains("Exception")
+                                {
+                                    ("ERR", term_err, term_err)
+                                } else if line.contains("WARN") {
+                                    ("WRN", term_warn, term_warn)
+                                } else if line.contains("Done (")
+                                    || line.contains("joined the game")
+                                {
+                                    ("INF", term_info, term_info)
+                                } else {
+                                    ("INF", term_muted, term_text)
+                                };
 
                                 div()
                                     .id(("srv-log-row", idx))
@@ -3269,7 +3252,12 @@ fn console(
         .flex_wrap()
         .items_center()
         .gap(px(8.))
-        .child(div().flex_1().min_w(px(220.)).child(Input::new(&st.command)))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(220.))
+                .child(Input::new(&st.command)),
+        )
         .child(action_btn(
             page,
             cx,
@@ -3484,18 +3472,18 @@ fn settings(
                         .flex_row()
                         .flex_wrap()
                         .gap(px(12.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(160.))
-                                .child(labeled_field("最小内存 -Xms (MiB)", None, &st.min, &c)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(160.))
-                                .child(labeled_field("最大内存 -Xmx (MiB)", None, &st.max, &c)),
-                        ),
+                        .child(div().flex_1().min_w(px(160.)).child(labeled_field(
+                            "最小内存 -Xms (MiB)",
+                            None,
+                            &st.min,
+                            &c,
+                        )))
+                        .child(div().flex_1().min_w(px(160.)).child(labeled_field(
+                            "最大内存 -Xmx (MiB)",
+                            None,
+                            &st.max,
+                            &c,
+                        ))),
                 )
                 .child(
                     div()
@@ -3624,12 +3612,9 @@ fn properties_view(
                                     .text_color(c.text)
                                     .child("EasyTier 联机设置"),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(c.muted)
-                                    .child("设置当前服务器的联机房间密码与附加模组端口（下次开启联机生效）"),
-                            ),
+                            .child(div().text_size(px(11.5)).text_color(c.muted).child(
+                                "设置当前服务器的联机房间密码与附加模组端口（下次开启联机生效）",
+                            )),
                     )
                     .child(action_btn(
                         page,
@@ -3675,10 +3660,9 @@ fn properties_view(
                                     )),
                             )
                             .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(c.muted)
-                                    .child("用于语音等额外端口模组（如 24454/UDP），仅向进服访客放行"),
+                                div().text_size(px(11.)).text_color(c.muted).child(
+                                    "用于语音等额外端口模组（如 24454/UDP），仅向进服访客放行",
+                                ),
                             ),
                     )
                     .when(can_add, |el| {
@@ -4194,7 +4178,11 @@ fn properties_view(
                 ))
                 .child(metric_row(
                     "服务端核心",
-                    format!("{} {}", inst.settings.core.display_name(), inst.settings.version),
+                    format!(
+                        "{} {}",
+                        inst.settings.core.display_name(),
+                        inst.settings.version
+                    ),
                     None,
                 ))
                 .child(metric_row(
@@ -4412,17 +4400,11 @@ fn properties_view(
                 .flex_row()
                 .gap(px(14.))
                 .overflow_hidden()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .h_full()
-                        .child(smooth_scroll_y(
-                            ("server-props-left-scroll", st.sub_id),
-                            &st.scroll_handle,
-                            left_panel,
-                        )),
-                )
+                .child(div().flex_1().min_w(px(0.)).h_full().child(smooth_scroll_y(
+                    ("server-props-left-scroll", st.sub_id),
+                    &st.scroll_handle,
+                    left_panel,
+                )))
                 .child(overview_sidebar),
         )
         .child(footer_bar)
@@ -4464,14 +4446,9 @@ fn render_extension_card(
                     .text_color(c.text)
                     .child(format!("{dir_hint} 目录下暂无 .jar 文件")),
             )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(c.muted)
-                    .child(format!(
-                        "可点击上方按钮打开 {dir_hint} 目录拖入文件，再点击刷新即可管理。"
-                    )),
-            )
+            .child(div().text_size(px(11.5)).text_color(c.muted).child(format!(
+                "可点击上方按钮打开 {dir_hint} 目录拖入文件，再点击刷新即可管理。"
+            )))
             .into_any_element()
     } else {
         let mut list = div().flex().flex_col().gap(px(8.));
@@ -4619,7 +4596,11 @@ fn files(
         dir_entries.push(("open-mods-dir", "打开 mods 目录", "mods".to_string()));
     }
     if flags.has_plugins {
-        dir_entries.push(("open-plugins-dir", "打开 plugins 目录", "plugins".to_string()));
+        dir_entries.push((
+            "open-plugins-dir",
+            "打开 plugins 目录",
+            "plugins".to_string(),
+        ));
     }
     if flags.has_world {
         dir_entries.push(("open-world-dir", "打开世界存档目录", world_name.clone()));
@@ -4651,51 +4632,41 @@ fn files(
         ));
     }
 
-    let mut root = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(12.))
-        .child(
-            card(&c)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(c.text)
-                                .child("目录快捷入口"),
-                        )
-                        .child(action_btn(
-                            page,
-                            cx,
-                            "srv-rescan-dirs",
-                            "重新扫描目录",
-                            Some(IconName::RefreshCw),
-                            BtnVariant::Secondary,
-                            false,
-                            |p, _, cx| {
-                                p.refresh_selected_jars(cx);
-                                Ok(())
-                            },
-                        )),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(c.muted)
-                        .child(format!(
-                            "仅展示实例中已创建的目录入口（配置存档名：{world_name}）"
-                        )),
-                )
-                .child(dir_buttons),
-        );
+    let mut root = div().w_full().flex().flex_col().gap(px(12.)).child(
+        card(&c)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(c.text)
+                            .child("目录快捷入口"),
+                    )
+                    .child(action_btn(
+                        page,
+                        cx,
+                        "srv-rescan-dirs",
+                        "重新扫描目录",
+                        Some(IconName::RefreshCw),
+                        BtnVariant::Secondary,
+                        false,
+                        |p, _, cx| {
+                            p.refresh_selected_jars(cx);
+                            Ok(())
+                        },
+                    )),
+            )
+            .child(div().text_size(px(12.)).text_color(c.muted).child(format!(
+                "仅展示实例中已创建的目录入口（配置存档名：{world_name}）"
+            )))
+            .child(dir_buttons),
+    );
 
     if flags.has_mods {
         root = root.child(render_extension_card(
@@ -4862,7 +4833,11 @@ fn room(
                             page,
                             cx,
                             "room-copy-code",
-                            if copied { "已复制 ✓" } else { "复制房间码" },
+                            if copied {
+                                "已复制 ✓"
+                            } else {
+                                "复制房间码"
+                            },
                             Some(if copied {
                                 IconName::Check
                             } else {
@@ -4951,10 +4926,9 @@ fn room(
             .justify_between()
             .gap(px(12.))
             .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(c.muted)
-                    .child("请先启动服务器并等待控制台输出 Done 就绪后，再开启 EasyTier 房间码联机。"),
+                div().text_size(px(13.)).text_color(c.muted).child(
+                    "请先启动服务器并等待控制台输出 Done 就绪后，再开启 EasyTier 房间码联机。",
+                ),
             )
             .child(action_btn(
                 page,
@@ -5619,8 +5593,18 @@ fn creation_step_select_version(
         VersionFilter::All => 2,
     };
     let filter_items = [
-        ("srv-ver-filter-release", "正式版", 64.0, VersionFilter::Release),
-        ("srv-ver-filter-snapshot", "快照版", 64.0, VersionFilter::Snapshot),
+        (
+            "srv-ver-filter-release",
+            "正式版",
+            64.0,
+            VersionFilter::Release,
+        ),
+        (
+            "srv-ver-filter-snapshot",
+            "快照版",
+            64.0,
+            VersionFilter::Snapshot,
+        ),
         ("srv-ver-filter-all", "全部", 52.0, VersionFilter::All),
     ]
     .into_iter()
@@ -5682,11 +5666,9 @@ fn creation_step_select_version(
                         .items_center()
                         .gap(px(8.))
                         .child(
-                            div().w(px(210.)).child(
-                                Input::new(&st.ver_search)
-                                    .h(px(32.))
-                                    .text_size(px(12.5)),
-                            ),
+                            div()
+                                .w(px(210.))
+                                .child(Input::new(&st.ver_search).h(px(32.)).text_size(px(12.5))),
                         )
                         .child(action_btn(
                             page,
@@ -5784,9 +5766,7 @@ fn creation_step_select_version(
                                         let ver_id = v.id.clone();
                                         let ver_id_click = ver_id.clone();
                                         let (tag_text, tag_bg, tag_fg) = match v.version_type {
-                                            VersionType::Release => {
-                                                ("正式版", c.mint_soft, c.mint)
-                                            }
+                                            VersionType::Release => ("正式版", c.mint_soft, c.mint),
                                             VersionType::Snapshot => {
                                                 ("快照版", c.accent_soft, c.beak)
                                             }
@@ -5918,8 +5898,14 @@ fn creation_step_select_core(
     // 互斥手风琴抽屉（插件服 / 模组服 / 其他）：同一时间仅展开一个分组，释放下方版本列表高度
     let mut accordions = div().flex().flex_col().gap(px(6.));
     for (cat_idx, (cat, desc)) in [
-        (CoreCategory::Plugin, "支持 Bukkit / Spigot / Paper 插件生态"),
-        (CoreCategory::Mod, "支持各类客户端/服务端模组生态（跟随全局下载源）"),
+        (
+            CoreCategory::Plugin,
+            "支持 Bukkit / Spigot / Paper 插件生态",
+        ),
+        (
+            CoreCategory::Mod,
+            "支持各类客户端/服务端模组生态（跟随全局下载源）",
+        ),
         (CoreCategory::Other, "官方原版等其他服务端核心"),
     ]
     .into_iter()
@@ -5931,7 +5917,10 @@ fn creation_step_select_core(
         let (sel_fg, sel_bg) = core_colors(current_core, &c);
 
         let chevron = animated_chevron(
-            ("create-core-cat-chevron", st.sub_id.wrapping_mul(8) + cat_idx as u64),
+            (
+                "create-core-cat-chevron",
+                st.sub_id.wrapping_mul(8) + cat_idx as u64,
+            ),
             IconName::ChevronRight,
             is_open,
             0.25,
@@ -6023,7 +6012,10 @@ fn creation_step_select_core(
             );
 
         let body = reveal_panel(
-            ("create-core-cat-panel", st.sub_id.wrapping_mul(8) + cat_idx as u64),
+            (
+                "create-core-cat-panel",
+                st.sub_id.wrapping_mul(8) + cat_idx as u64,
+            ),
             is_open,
             window,
             cx,
@@ -6042,7 +6034,10 @@ fn creation_step_select_core(
                     let (fg, bg_soft) = core_colors(core, &c);
                     row = row.child(
                         div()
-                            .id(SharedString::from(format!("create-core-{}", core.display_name())))
+                            .id(SharedString::from(format!(
+                                "create-core-{}",
+                                core.display_name()
+                            )))
                             .w(px(164.))
                             .px(px(10.))
                             .py(px(8.))
@@ -6178,7 +6173,12 @@ fn creation_step_select_core(
                 current_core,
                 Core::Paper | Core::Purpur | Core::Folia | Core::Leaves
             ) {
-                format!("{} {} · 构建 #{}", current_core.display_name(), mc_ver, opt.version)
+                format!(
+                    "{} {} · 构建 #{}",
+                    current_core.display_name(),
+                    mc_ver,
+                    opt.version
+                )
             } else if current_core == Core::Vanilla {
                 format!("原版官方服务端 {}", opt.version)
             } else {
@@ -6267,7 +6267,13 @@ fn creation_step_select_core(
                 .flex_col()
                 .gap(px(10.))
                 .overflow_hidden()
-                .child(card(&c).p(px(11.)).gap(px(6.)).flex_shrink_0().child(accordions))
+                .child(
+                    card(&c)
+                        .p(px(11.))
+                        .gap(px(6.))
+                        .flex_shrink_0()
+                        .child(accordions),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -6377,8 +6383,8 @@ fn creation_step_select_core(
                                 cs.selected_core_version.is_some(),
                                 "请先选择一个服务端核心版本"
                             );
-                            let need_fill = !cs.name_manual
-                                || cs.name.read(cx).value().trim().is_empty();
+                            let need_fill =
+                                !cs.name_manual || cs.name.read(cx).value().trim().is_empty();
                             if need_fill {
                                 Some((
                                     cs.name.clone(),

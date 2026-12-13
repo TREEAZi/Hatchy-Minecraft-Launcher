@@ -169,7 +169,11 @@ pub fn process_and_cache_wallpaper_in(
 
     // 1. 原画降采样图：仅当超出 1920x1080 时保持原始长宽比执行 Lanczos3 高质量缩放
     let resized: DynamicImage = if src_w > WALLPAPER_MAX_WIDTH || src_h > WALLPAPER_MAX_HEIGHT {
-        decoded.resize(WALLPAPER_MAX_WIDTH, WALLPAPER_MAX_HEIGHT, FilterType::Lanczos3)
+        decoded.resize(
+            WALLPAPER_MAX_WIDTH,
+            WALLPAPER_MAX_HEIGHT,
+            FilterType::Lanczos3,
+        )
     } else {
         decoded
     };
@@ -221,10 +225,8 @@ mod tests {
 
     #[test]
     fn process_downsamples_4k_blurs_and_cleans_old_cache() {
-        let base_dir = std::env::temp_dir().join(format!(
-            "hatchy-wallpaper-test-{}",
-            std::process::id()
-        ));
+        let base_dir =
+            std::env::temp_dir().join(format!("hatchy-wallpaper-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base_dir);
         std::fs::create_dir_all(&base_dir).unwrap();
 
@@ -284,10 +286,8 @@ mod tests {
 
     #[test]
     fn process_rejects_invalid_extension_and_corrupted_bytes() {
-        let base_dir = std::env::temp_dir().join(format!(
-            "hatchy-wallpaper-err-test-{}",
-            std::process::id()
-        ));
+        let base_dir =
+            std::env::temp_dir().join(format!("hatchy-wallpaper-err-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base_dir);
         std::fs::create_dir_all(&base_dir).unwrap();
 

@@ -55,14 +55,7 @@ impl SettingsPage {
             s.refresh_system_memory_now(false, cx);
         });
 
-        let (
-            init_proxy,
-            alloc_max_mb,
-            init_mem_mb,
-            init_mem_epoch,
-            init_wp_blur,
-            init_wp_overlay,
-        ) = {
+        let (init_proxy, alloc_max_mb, init_mem_mb, init_mem_epoch, init_wp_blur, init_wp_overlay) = {
             let s = store.read(cx);
             let max_mb = s.state.system_memory.allocatable_max_mb();
             (
@@ -76,8 +69,8 @@ impl SettingsPage {
         };
 
         let proxy_url_input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx)
-                .placeholder("例如 http://127.0.0.1:7890（留空则直连）");
+            let mut input =
+                InputState::new(window, cx).placeholder("例如 http://127.0.0.1:7890（留空则直连）");
             if !init_proxy.is_empty() {
                 input.set_value(&init_proxy, window, cx);
             }
@@ -100,11 +93,13 @@ impl SettingsPage {
                 .step(0.01)
                 .default_value(init_wp_blur)
         });
-        let sub_wp_blur = cx.subscribe(&wallpaper_blur_slider, |this, _, event: &SliderEvent, cx| {
-            match event {
+        let sub_wp_blur = cx.subscribe(
+            &wallpaper_blur_slider,
+            |this, _, event: &SliderEvent, cx| match event {
                 SliderEvent::Change(val) => {
                     let v = val.end().clamp(0.0, 1.0);
-                    this.store.update(cx, |s, cx| s.preview_wallpaper_blur(v, cx));
+                    this.store
+                        .update(cx, |s, cx| s.preview_wallpaper_blur(v, cx));
                 }
                 SliderEvent::Release(val) => {
                     let v = val.end().clamp(0.0, 1.0);
@@ -113,8 +108,8 @@ impl SettingsPage {
                         s.commit_wallpaper_sliders_debounced(cx);
                     });
                 }
-            }
-        });
+            },
+        );
 
         let wallpaper_overlay_slider = cx.new(|_| {
             SliderState::new()
@@ -123,23 +118,23 @@ impl SettingsPage {
                 .step(0.01)
                 .default_value(init_wp_overlay)
         });
-        let sub_wp_overlay =
-            cx.subscribe(&wallpaper_overlay_slider, |this, _, event: &SliderEvent, cx| {
-                match event {
-                    SliderEvent::Change(val) => {
-                        let v = val.end().clamp(0.0, 0.85);
-                        this.store
-                            .update(cx, |s, cx| s.preview_wallpaper_overlay(v, cx));
-                    }
-                    SliderEvent::Release(val) => {
-                        let v = val.end().clamp(0.0, 0.85);
-                        this.store.update(cx, |s, cx| {
-                            s.preview_wallpaper_overlay(v, cx);
-                            s.commit_wallpaper_sliders_debounced(cx);
-                        });
-                    }
+        let sub_wp_overlay = cx.subscribe(
+            &wallpaper_overlay_slider,
+            |this, _, event: &SliderEvent, cx| match event {
+                SliderEvent::Change(val) => {
+                    let v = val.end().clamp(0.0, 0.85);
+                    this.store
+                        .update(cx, |s, cx| s.preview_wallpaper_overlay(v, cx));
                 }
-            });
+                SliderEvent::Release(val) => {
+                    let v = val.end().clamp(0.0, 0.85);
+                    this.store.update(cx, |s, cx| {
+                        s.preview_wallpaper_overlay(v, cx);
+                        s.commit_wallpaper_sliders_debounced(cx);
+                    });
+                }
+            },
+        );
 
         let sub_store = cx.observe(&store, |this, store, cx| {
             let (epoch, new_max) = {
@@ -221,7 +216,9 @@ impl SettingsPage {
     }
 
     fn set_memory_preset(&mut self, mb: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let clamped = self.store.update(cx, |s, cx| s.set_memory_mb(mb, false, cx));
+        let clamped = self
+            .store
+            .update(cx, |s, cx| s.set_memory_mb(mb, false, cx));
         self.memory_slider.update(cx, |slider, cx| {
             slider.set_value(clamped as f32, window, cx);
         });
@@ -229,8 +226,7 @@ impl SettingsPage {
 
     fn save_proxy_url(&mut self, cx: &mut Context<Self>) {
         let raw = self.proxy_url_input.read(cx).value().to_string();
-        self.store
-            .update(cx, |s, cx| s.save_proxy_url(raw, cx));
+        self.store.update(cx, |s, cx| s.save_proxy_url(raw, cx));
     }
 
     fn clear_proxy_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1051,7 +1047,10 @@ fn render_wallpaper_settings_card(
     let status_text = if processing {
         "正在后台降采样并生成离线模糊层...".to_string()
     } else if has_cached {
-        let rel = wp.raw_path.as_deref().unwrap_or("./hatchy/wallpaper_raw.png");
+        let rel = wp
+            .raw_path
+            .as_deref()
+            .unwrap_or("./hatchy/wallpaper_raw.png");
         if wp.enabled {
             format!("当前已启用 · 缓存文件：{rel}")
         } else {
@@ -1062,7 +1061,8 @@ fn render_wallpaper_settings_card(
     };
 
     let on_toggle_wallpaper = cx.listener(|this, _, _, cx| {
-        this.store.update(cx, |s, cx| s.toggle_wallpaper_enabled(cx));
+        this.store
+            .update(cx, |s, cx| s.toggle_wallpaper_enabled(cx));
     });
     let wallpaper_switch = animated_switch_pill(
         "settings-toggle-wallpaper",
@@ -2185,10 +2185,7 @@ fn render_shared_resources_card(
 
 /// 渲染启动器日志持久化与自动清理卡片（独立栈帧）。
 #[inline(never)]
-fn render_launcher_logs_card(
-    page: &SettingsPage,
-    cx: &mut Context<SettingsPage>,
-) -> AnyElement {
+fn render_launcher_logs_card(page: &SettingsPage, cx: &mut Context<SettingsPage>) -> AnyElement {
     let store = page.store.read(cx);
     let colors = store.state.colors();
     let logs_dir = store.state.launcher_logs_dir();
@@ -2248,8 +2245,7 @@ fn render_launcher_logs_card(
                         .cursor_pointer()
                         .hover(|s| s.bg(colors.card_hover))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.store
-                                .update(cx, |s, cx| s.open_launcher_logs_dir(cx));
+                            this.store.update(cx, |s, cx| s.open_launcher_logs_dir(cx));
                         }))
                         .child("打开日志目录"),
                 )
@@ -2285,7 +2281,10 @@ fn render_about_update_card(
 ) -> AnyElement {
     let store = page.store.read(cx);
     let colors = store.state.colors();
-    let checking = matches!(store.state.app_update_state, AppUpdateState::Checking { .. });
+    let checking = matches!(
+        store.state.app_update_state,
+        AppUpdateState::Checking { .. }
+    );
     let has_modal_update = store.state.app_update_state.available_update().is_some();
     let is_ready = matches!(
         store.state.app_update_state,

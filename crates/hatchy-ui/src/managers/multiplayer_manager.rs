@@ -78,7 +78,8 @@ impl MultiplayerManager {
         self.busy = true;
         self.busy_label = "正在探活本地世界并建立 P2P 隧道...".to_string();
         self.error = None;
-        self.bridge.send(CoreCommand::HostMultiplayerRoom { params });
+        self.bridge
+            .send(CoreCommand::HostMultiplayerRoom { params });
         cx.notify();
     }
 
@@ -89,7 +90,8 @@ impl MultiplayerManager {
         self.busy = true;
         self.busy_label = "正在通过房间码查询并建立直连...".to_string();
         self.error = None;
-        self.bridge.send(CoreCommand::JoinMultiplayerRoom { params });
+        self.bridge
+            .send(CoreCommand::JoinMultiplayerRoom { params });
         cx.notify();
     }
 

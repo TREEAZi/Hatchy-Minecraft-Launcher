@@ -392,9 +392,11 @@ impl HatchyApp {
             ActivePage::Instances(p) => Some(cx.subscribe_in(p, window, |this, _, a, w, cx| {
                 this.handle_nav_action(a.clone(), w, cx);
             })),
-            ActivePage::VersionManage(p) => Some(cx.subscribe_in(p, window, |this, _, a, w, cx| {
-                this.handle_nav_action(a.clone(), w, cx);
-            })),
+            ActivePage::VersionManage(p) => {
+                Some(cx.subscribe_in(p, window, |this, _, a, w, cx| {
+                    this.handle_nav_action(a.clone(), w, cx);
+                }))
+            }
             ActivePage::Download(p) => Some(cx.subscribe_in(p, window, |this, _, a, w, cx| {
                 this.handle_nav_action(a.clone(), w, cx);
             })),
@@ -464,7 +466,8 @@ impl HatchyApp {
                     && self.active_route == AppRoute::Wardrobe
                     && kind == StoredAccountKind::Microsoft
                 {
-                    self.store.update(cx, |s, cx| s.refresh_wardrobe_profile(cx));
+                    self.store
+                        .update(cx, |s, cx| s.refresh_wardrobe_profile(cx));
                 }
             }
         }
@@ -683,9 +686,10 @@ impl HatchyApp {
         let store = self.store.clone();
         let servers = self.servers.clone();
         let download = self.download.clone();
-        self.active_page = ActivePage::Servers(
-            cx.new(|cx| ServersWorkspacePage::new_at_create(store, servers, download, window, cx)),
-        );
+        self.active_page =
+            ActivePage::Servers(cx.new(|cx| {
+                ServersWorkspacePage::new_at_create(store, servers, download, window, cx)
+            }));
         self.subscribe_current_page(window, cx);
         cx.notify();
     }
@@ -709,9 +713,10 @@ impl HatchyApp {
                 self.nav_epoch = self.nav_epoch.wrapping_add(1);
                 let store = self.store.clone();
                 let download = self.download.clone();
-                self.active_page = ActivePage::Download(cx.new(|cx| {
-                    DownloadPage::new_with_tab(store, download, Some(tab), window, cx)
-                }));
+                self.active_page =
+                    ActivePage::Download(cx.new(|cx| {
+                        DownloadPage::new_with_tab(store, download, Some(tab), window, cx)
+                    }));
                 self.subscribe_current_page(window, cx);
                 cx.notify();
             }
@@ -733,8 +738,7 @@ impl HatchyApp {
                 self.exit_version_manage(window, cx);
             }
             NavAction::OpenAccountModal(tab) => {
-                self.store
-                    .update(cx, |s, cx| s.open_account_modal(tab, cx));
+                self.store.update(cx, |s, cx| s.open_account_modal(tab, cx));
             }
             NavAction::OpenUpdateModal => {
                 self.store.update(cx, |s, cx| s.open_update_modal(cx));
@@ -1098,7 +1102,10 @@ impl Render for HatchyApp {
                         .child(self.active_page.into_any_element()),
                 );
             let animated_main_content = page_enter(
-                ("main-route-transition", route_anim_key * 1000 + (self.nav_epoch as usize % 997)),
+                (
+                    "main-route-transition",
+                    route_anim_key * 1000 + (self.nav_epoch as usize % 997),
+                ),
                 px(0.),
                 px(6.),
                 reduce_motion,

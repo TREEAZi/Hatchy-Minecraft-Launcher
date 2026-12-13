@@ -144,7 +144,8 @@ pub fn render_account_modal(
         label,
         width_px,
         on_click: Box::new(cx.listener(move |this, _, _, cx| {
-            this.store.update(cx, |s, cx| s.set_account_modal_tab(tab, cx));
+            this.store
+                .update(cx, |s, cx| s.set_account_modal_tab(tab, cx));
         })),
     })
     .collect();
@@ -664,8 +665,7 @@ fn render_microsoft_login_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
                                     .cursor_pointer()
                                     .hover(|s| s.bg(colors.card_hover))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.store
-                                            .update(cx, |s, cx| s.cancel_microsoft_login(cx));
+                                        this.store.update(cx, |s, cx| s.cancel_microsoft_login(cx));
                                     }))
                                     .child("取消登录"),
                             ),
@@ -718,8 +718,7 @@ fn render_microsoft_login_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
                         .cursor_pointer()
                         .hover(|s| s.bg(colors.accent_hover))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.store
-                                .update(cx, |s, cx| s.start_microsoft_login(cx));
+                            this.store.update(cx, |s, cx| s.start_microsoft_login(cx));
                         }))
                         .child("重试微软登录"),
                 )

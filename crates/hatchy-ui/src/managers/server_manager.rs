@@ -438,9 +438,7 @@ impl ServerManager {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         ensure!(
-            self.live
-                .get(path)
-                .is_some_and(|l| l.ready && !l.stopping),
+            self.live.get(path).is_some_and(|l| l.ready && !l.stopping),
             "请等待服务端启动完成"
         );
         ensure!(
@@ -570,12 +568,7 @@ impl ServerManager {
     // ========================================================================
 
     /// 处理单条服务端后台事件；返回是否刚刚进入 `Ready` 就绪态。
-    pub fn on_server_event(
-        &mut self,
-        path: PathBuf,
-        event: Event,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub fn on_server_event(&mut self, path: PathBuf, event: Event, cx: &mut Context<Self>) -> bool {
         let live = self.live.entry(path.clone()).or_default();
         let mut became_ready = false;
         let mut appended_log = false;

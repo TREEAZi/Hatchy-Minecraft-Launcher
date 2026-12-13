@@ -63,8 +63,9 @@ impl MultiplayerPage {
         let default_max_players = store.read(cx).state.config.mp_default_max_players;
         multiplayer.update(cx, |m, cx| m.on_page_enter(cx));
 
-        let mp_room_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如：周末生存小窝（留空自动生成）"));
+        let mp_room_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("例如：周末生存小窝（留空自动生成）")
+        });
         let mp_host_port_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("如 54321（或点击上方世界自动填充）")
         });
@@ -133,13 +134,15 @@ impl MultiplayerPage {
     fn submit_extra_port_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.mp_extra_port_input.read(cx).value().trim().to_string();
         let Ok(port) = raw.parse::<u16>() else {
-            self.store
-                .update(cx, |s, cx| s.show_toast("请输入有效的端口号（1024~65535）", cx));
+            self.store.update(cx, |s, cx| {
+                s.show_toast("请输入有效的端口号（1024~65535）", cx)
+            });
             return;
         };
         if port < 1024 {
-            self.store
-                .update(cx, |s, cx| s.show_toast("端口号必须位于 1024~65535 之间", cx));
+            self.store.update(cx, |s, cx| {
+                s.show_toast("端口号必须位于 1024~65535 之间", cx)
+            });
             return;
         }
         if self.extra_ports.len() >= MAX_EXTRA_PORTS {
@@ -175,13 +178,8 @@ impl MultiplayerPage {
         }
         let port_raw = self.mp_host_port_input.read(cx).value().trim().to_string();
         let port = if port_raw.is_empty() {
-            self.selected_lan_port.or_else(|| {
-                self.multiplayer
-                    .read(cx)
-                    .lan_worlds
-                    .first()
-                    .map(|w| w.port)
-            })
+            self.selected_lan_port
+                .or_else(|| self.multiplayer.read(cx).lan_worlds.first().map(|w| w.port))
         } else {
             port_raw.parse::<u16>().ok()
         };
@@ -269,8 +267,9 @@ impl MultiplayerPage {
 
     fn kick_multiplayer_peer(&mut self, guest_ip: Ipv4Addr, cx: &mut Context<Self>) {
         self.multiplayer.update(cx, |m, _| m.kick_peer(guest_ip));
-        self.store
-            .update(cx, |s, cx| s.show_toast(format!("已踢出并封禁访客 {guest_ip}"), cx));
+        self.store.update(cx, |s, cx| {
+            s.show_toast(format!("已踢出并封禁访客 {guest_ip}"), cx)
+        });
     }
 
     fn copy_text_with_toast(&mut self, text: String, msg: &'static str, cx: &mut Context<Self>) {
@@ -963,7 +962,10 @@ fn render_setup_panels(
     };
 
     div().w_full().overflow_hidden().child(page_enter(
-        ("mp-setup-panel-slide", page.page_id.wrapping_mul(31).wrapping_add(tab_seq)),
+        (
+            "mp-setup-panel-slide",
+            page.page_id.wrapping_mul(31).wrapping_add(tab_seq),
+        ),
         slide_offset_x,
         px(0.),
         reduce_motion,

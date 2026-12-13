@@ -335,7 +335,9 @@ impl AppStore {
                             store.show_toast("服务器总根目录已更新", cx);
                         }
                         Err(e) => {
-                            store.servers.update(cx, |srv, cx| srv.set_error(e.to_string(), cx));
+                            store
+                                .servers
+                                .update(cx, |srv, cx| srv.set_error(e.to_string(), cx));
                         }
                     }
                 });
@@ -1045,9 +1047,7 @@ impl AppStore {
                 self.state.save_accounts();
                 self.state.ms_login_state = MicrosoftLoginState::Idle;
 
-                let pending_wardrobe = self
-                    .wardrobe
-                    .update(cx, |w, _| w.pending_action.take());
+                let pending_wardrobe = self.wardrobe.update(cx, |w, _| w.pending_action.take());
                 if let Some(pending) = pending_wardrobe {
                     self.dispatch_wardrobe_action(pending, cx);
                 }
@@ -1067,9 +1067,7 @@ impl AppStore {
                     self.state.account_modal_tab = AccountModalTab::List;
                     self.state.push_log(
                         false,
-                        format!(
-                            "[Auth/INFO] 微软正版登录成功：{username}（凭据已存入系统钥匙串）"
-                        ),
+                        format!("[Auth/INFO] 微软正版登录成功：{username}（凭据已存入系统钥匙串）"),
                     );
                     self.show_toast(format!("欢迎回来，正版玩家 {username}！"), cx);
                 }
@@ -1457,10 +1455,8 @@ impl AppStore {
                     match exit_code {
                         Some(0) => {
                             self.state.last_crash_diagnosis = None;
-                            self.state.push_log(
-                                false,
-                                "[Hatchy/INFO] 游戏进程已正常退出 (exit code: 0)",
-                            );
+                            self.state
+                                .push_log(false, "[Hatchy/INFO] 游戏进程已正常退出 (exit code: 0)");
                             self.show_toast("游戏进程已正常结束", cx);
                         }
                         code => {
@@ -1481,10 +1477,9 @@ impl AppStore {
                                 .collect();
                             let diag = diagnose_crash(code, &recent_lines);
                             let toast_msg = match &diag {
-                                Some(d) => format!(
-                                    "崩溃诊断：{}（前往「运行日志」查看修复建议）",
-                                    d.title
-                                ),
+                                Some(d) => {
+                                    format!("崩溃诊断：{}（前往「运行日志」查看修复建议）", d.title)
+                                }
                                 None => "游戏进程异常退出，请前往「运行日志」查看详情".to_string(),
                             };
                             self.state.last_crash_diagnosis = diag;
@@ -1725,8 +1720,7 @@ impl AppStore {
             CoreEvent::MultiplayerFailed(err) => {
                 self.state
                     .push_log(true, format!("[Multiplayer/ERROR] {err}"));
-                self.multiplayer
-                    .update(cx, |mp, cx| mp.on_failed(err, cx));
+                self.multiplayer.update(cx, |mp, cx| mp.on_failed(err, cx));
             }
         }
     }
@@ -1972,7 +1966,11 @@ impl AppStore {
         }
     }
 
-    pub fn add_offline_account_by_name(&mut self, username: String, cx: &mut Context<Self>) -> bool {
+    pub fn add_offline_account_by_name(
+        &mut self,
+        username: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let username = username.trim().to_string();
         if username.is_empty() {
             self.show_toast("请输入有效的离线玩家名", cx);
@@ -3427,9 +3425,7 @@ impl AppStore {
                 store._wallpaper_task = Some(cx.spawn(async move |this, cx| {
                     let result = cx
                         .background_executor()
-                        .spawn(async move {
-                            process_and_cache_wallpaper_in(&base_dir, &src_path)
-                        })
+                        .spawn(async move { process_and_cache_wallpaper_in(&base_dir, &src_path) })
                         .await;
 
                     let _ = this.update(cx, |store, cx| {
