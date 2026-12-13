@@ -73,6 +73,32 @@ use crate::state::{DetailDependencyMeta, ModDownloadSource};
 /// UI 发往后台 Tokio 核心引擎的异步指令。
 #[derive(Debug, Clone)]
 pub enum CoreCommand {
+    InstallServer {
+        root: PathBuf,
+        name: String,
+        settings: hatchy_core::server::Settings,
+        agreed: bool,
+        mirror: hatchy_core::download::MirrorSource,
+        java: Option<PathBuf>,
+    },
+    /// 暂停正在进行的服务端核心下载
+    PauseServerInstall,
+    /// 恢复已暂停的服务端核心下载
+    ResumeServerInstall,
+    /// 取消正在进行的服务端下载与安装并清理临时目录
+    CancelServerInstall,
+    /// 查询指定游戏版本与服务端核心可用的构建/版本列表（供新建服务器向导使用）
+    FetchServerCoreVersions {
+        request_id: u64,
+        mc_version: String,
+        core: hatchy_core::server::Core,
+        mirror: hatchy_core::download::MirrorSource,
+    },
+    StartServer {
+        instance: hatchy_core::server::Instance,
+        java: Option<PathBuf>,
+        commands: Receiver<crate::server_runtime::Control>,
+    },
     /// 扫描本机全部可用 Java 运行时
     ScanJava,
     /// 探测用户手动浏览选择的单个 Java 可执行文件（写入全局设置）
@@ -381,11 +407,13 @@ pub struct DownloadTaskSnapshot {
     pub done_files: usize,
     pub total_files: usize,
     pub paused: bool,
+    /// 当前阶段是否支持暂停（外部安装器/处理器、解压覆盖与写盘阶段为 `false`）
+    pub can_pause: bool,
 }
 
 impl DownloadTaskSnapshot {
     pub fn pill_text(&self) -> String {
-        if self.paused {
+        if self.paused && self.can_pause {
             format!("已暂停 {} · {}%", self.instance_name, self.percent)
         } else if self.speed_bps > 0 {
             format!(
@@ -403,6 +431,22 @@ impl DownloadTaskSnapshot {
 /// 后台核心引擎推回 GPUI 主线程的结构化事件。
 #[derive(Debug, Clone)]
 pub enum CoreEvent {
+    ServerInstallProgress(hatchy_core::server::ServerInstallProgress),
+    ServerInstallCancelled,
+    ServerInstalled(Result<(), String>),
+    ServerCoreVersionsLoaded {
+        request_id: u64,
+        mc_version: String,
+        core: hatchy_core::server::Core,
+        versions: Vec<hatchy_core::server::CoreVersionOption>,
+    },
+    ServerCoreVersionsFailed {
+        request_id: u64,
+        mc_version: String,
+        core: hatchy_core::server::Core,
+        error: String,
+    },
+    Server(PathBuf, crate::server_runtime::Event),
     JavaDiscovered(Vec<JavaInstallation>),
     JavaProbed(Result<JavaInstallation, String>),
     VersionJavaProbed(Result<JavaInstallation, String>),
@@ -778,6 +822,8 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
 
     let active_game: Arc<Mutex<Option<GameHandle>>> = Arc::new(Mutex::new(None));
     let active_download_ctrl: Arc<Mutex<Option<DownloadControl>>> = Arc::new(Mutex::new(None));
+    let active_server_install_ctrl: Arc<Mutex<Option<DownloadControl>>> =
+        Arc::new(Mutex::new(None));
     let active_update_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
     type ActiveMsLoginCancel = Arc<Mutex<Option<(u64, tokio::sync::watch::Sender<bool>)>>>;
     let active_ms_login_cancel: ActiveMsLoginCancel = Arc::new(Mutex::new(None));
@@ -795,6 +841,121 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
 
     while let Ok(cmd) = cmd_rx.recv().await {
         match cmd {
+            CoreCommand::InstallServer {
+                root,
+                name,
+                settings,
+                agreed,
+                mirror,
+                java,
+            } => {
+                let tx = event_tx.clone();
+                let ctrl_slot = Arc::clone(&active_server_install_ctrl);
+                tokio::spawn(async move {
+                    let guard = ActiveDownloadGuard::acquire(&ctrl_slot);
+                    let control = guard.control();
+                    let (prog_tx, mut prog_rx) =
+                        tokio::sync::mpsc::unbounded_channel::<hatchy_core::server::ServerInstallProgress>();
+                    let tx_prog = tx.clone();
+                    let forwarder = tokio::spawn(async move {
+                        while let Some(progress) = prog_rx.recv().await {
+                            let _ = tx_prog
+                                .send(CoreEvent::ServerInstallProgress(progress))
+                                .await;
+                        }
+                    });
+                    let result = hatchy_core::server::install_with_progress(
+                        root,
+                        name,
+                        settings,
+                        agreed,
+                        mirror,
+                        java,
+                        Some(control),
+                        Some(prog_tx),
+                    )
+                    .await;
+                    let _ = forwarder.await;
+                    drop(guard);
+                    match result {
+                        Ok(()) => {
+                            let _ = tx.send(CoreEvent::ServerInstalled(Ok(()))).await;
+                        }
+                        Err(e)
+                            if e.downcast_ref::<hatchy_core::server::ServerInstallCancelled>()
+                                .is_some() =>
+                        {
+                            let _ = tx.send(CoreEvent::ServerInstallCancelled).await;
+                        }
+                        Err(e) => {
+                            let _ = tx
+                                .send(CoreEvent::ServerInstalled(Err(format!("{e:#}"))))
+                                .await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::PauseServerInstall => {
+                if let Ok(guard) = active_server_install_ctrl.lock()
+                    && let Some(ctrl) = guard.as_ref()
+                {
+                    ctrl.pause();
+                }
+            }
+            CoreCommand::ResumeServerInstall => {
+                if let Ok(guard) = active_server_install_ctrl.lock()
+                    && let Some(ctrl) = guard.as_ref()
+                {
+                    ctrl.resume();
+                }
+            }
+            CoreCommand::CancelServerInstall => {
+                if let Ok(guard) = active_server_install_ctrl.lock()
+                    && let Some(ctrl) = guard.as_ref()
+                {
+                    ctrl.cancel();
+                }
+            }
+            CoreCommand::FetchServerCoreVersions {
+                request_id,
+                mc_version,
+                core,
+                mirror,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    match hatchy_core::server::list_core_versions(core, &mc_version, mirror).await {
+                        Ok(versions) => {
+                            let _ = tx
+                                .send(CoreEvent::ServerCoreVersionsLoaded {
+                                    request_id,
+                                    mc_version,
+                                    core,
+                                    versions,
+                                })
+                                .await;
+                        }
+                        Err(e) => {
+                            let _ = tx
+                                .send(CoreEvent::ServerCoreVersionsFailed {
+                                    request_id,
+                                    mc_version,
+                                    core,
+                                    error: format!("{e:#}"),
+                                })
+                                .await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::StartServer {
+                instance,
+                java,
+                commands,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(crate::server_runtime::run(instance, java, commands, tx));
+            }
             CoreCommand::ScanJava => {
                 let tx = event_tx.clone();
                 tokio::spawn(async move {
@@ -3407,6 +3568,7 @@ async fn execute_loader_install(
             done_files: 0,
             total_files: 0,
             paused: false,
+            can_pause: true,
         })))
         .await;
 
@@ -3494,6 +3656,7 @@ async fn execute_mrpack_version_install(
             done_files: 0,
             total_files: 1,
             paused: false,
+            can_pause: true,
         })))
         .await;
 
@@ -3795,6 +3958,8 @@ fn spawn_download_progress_bridge(
     emit_launch_stage: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut stage_text = stage;
+        let mut can_pause = true;
         let mut total_files = 1usize;
         let mut done_files = 0usize;
         let mut total_bytes = 0u64;
@@ -3810,19 +3975,50 @@ fn spawn_download_progress_bridge(
                     total_files: tf,
                     total_bytes: tb,
                 } => {
+                    can_pause = true;
                     total_files = tf.max(1);
                     total_bytes = tb;
                     let _ = ui_tx
                         .send(CoreEvent::DownloadUpdated(Some(DownloadTaskSnapshot {
                             instance_name: instance_name.clone(),
-                            stage: stage.clone(),
+                            stage: stage_text.clone(),
                             percent: 0,
                             speed_bps: 0,
                             done_files: 0,
                             total_files,
                             paused: control.is_paused(),
+                            can_pause: true,
                         })))
                         .await;
+                }
+                DownloadEvent::StageChanged {
+                    stage: next_stage,
+                    can_pause: next_can_pause,
+                } => {
+                    stage_text = next_stage;
+                    can_pause = next_can_pause;
+                    current_speed_bps = 0;
+                    let pct = processed_bytes
+                        .saturating_mul(100)
+                        .checked_div(total_bytes)
+                        .unwrap_or_else(|| {
+                            (done_files as u64).saturating_mul(100) / (total_files as u64)
+                        })
+                        .min(100) as u8;
+                    let _ = ui_tx
+                        .send(CoreEvent::DownloadUpdated(Some(DownloadTaskSnapshot {
+                            instance_name: instance_name.clone(),
+                            stage: stage_text.clone(),
+                            percent: pct.max(15),
+                            speed_bps: 0,
+                            done_files,
+                            total_files,
+                            paused: can_pause && control.is_paused(),
+                            can_pause,
+                        })))
+                        .await;
+                    last_emit = Instant::now();
+                    continue;
                 }
                 DownloadEvent::FileSkipped { bytes, .. } => {
                     done_files += 1;
@@ -3861,18 +4057,19 @@ fn spawn_download_progress_bridge(
                     })
                     .min(100) as u8;
 
-                let paused = control.is_paused();
+                let paused = can_pause && control.is_paused();
                 let speed = if paused { 0 } else { current_speed_bps };
 
                 let _ = ui_tx
                     .send(CoreEvent::DownloadUpdated(Some(DownloadTaskSnapshot {
                         instance_name: instance_name.clone(),
-                        stage: stage.clone(),
+                        stage: stage_text.clone(),
                         percent,
                         speed_bps: speed,
                         done_files,
                         total_files,
                         paused,
+                        can_pause,
                     })))
                     .await;
 
@@ -3908,6 +4105,7 @@ fn spawn_modpack_progress_bridge(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut stage_text = "正在探测并解析整合包清单...".to_string();
+        let mut can_pause = false;
         // 当前下载阶段占总进度的区间 [range_start, range_end]
         let mut range_start: u8 = 5;
         let mut range_end: u8 = 50;
@@ -3935,10 +4133,12 @@ fn spawn_modpack_progress_bridge(
                     match ev {
                         ModpackStageEvent::Detecting => {
                             stage_text = "1/5 正在探测整合包格式并解析清单...".to_string();
+                            can_pause = false;
                             current_percent = 2;
                         }
                         ModpackStageEvent::InstallingRuntime { mc_version, loader_label } => {
                             stage_text = format!("2/5 正在安装 Minecraft {mc_version} 与 {loader_label}...");
+                            can_pause = true;
                             range_start = 5;
                             range_end = 50;
                             current_percent = current_percent.max(5);
@@ -3949,6 +4149,7 @@ fn spawn_modpack_progress_bridge(
                         }
                         ModpackStageEvent::ResolvingCurseForge { total } => {
                             stage_text = format!("3/5 正在通过 CurseForge 查询 {total} 个 Mod 下载信息...");
+                            can_pause = true;
                             current_percent = current_percent.max(52);
                             current_speed_bps = 0;
                             done_files = 0;
@@ -3956,6 +4157,7 @@ fn spawn_modpack_progress_bridge(
                         }
                         ModpackStageEvent::DownloadingMods { done, total } => {
                             stage_text = format!("3/5 正在并发下载整合包 Mod 与资源（{done}/{total}）...");
+                            can_pause = true;
                             range_start = 55;
                             range_end = 85;
                             done_files = done;
@@ -3971,6 +4173,7 @@ fn spawn_modpack_progress_bridge(
                         }
                         ModpackStageEvent::ExtractingOverrides { done, total } => {
                             stage_text = format!("4/5 正在解压覆盖整合包配置与内置文件（{done}/{total}）...");
+                            can_pause = false;
                             current_speed_bps = 0;
                             done_files = done;
                             total_files = total;
@@ -3985,17 +4188,19 @@ fn spawn_modpack_progress_bridge(
                         }
                         ModpackStageEvent::ApplyingSettings => {
                             stage_text = "5/5 正在写入实例启动配置与内存参数...".to_string();
+                            can_pause = false;
                             current_speed_bps = 0;
                             current_percent = current_percent.max(98);
                         }
                         ModpackStageEvent::Completed => {
                             stage_text = "整合包导入完成".to_string();
+                            can_pause = false;
                             current_speed_bps = 0;
                             current_percent = 100;
                         }
                     }
 
-                    let paused = control.is_paused();
+                    let paused = can_pause && control.is_paused();
                     let _ = ui_tx
                         .send(CoreEvent::DownloadUpdated(Some(DownloadTaskSnapshot {
                             instance_name: instance_name.clone(),
@@ -4005,6 +4210,7 @@ fn spawn_modpack_progress_bridge(
                             done_files,
                             total_files,
                             paused,
+                            can_pause,
                         })))
                         .await;
                     last_emit = Instant::now();
@@ -4019,10 +4225,34 @@ fn spawn_modpack_progress_bridge(
                             total_files: tf,
                             total_bytes: tb,
                         } => {
+                            can_pause = true;
                             total_files = tf.max(1);
                             done_files = 0;
                             total_bytes = tb;
                             processed_bytes = 0;
+                        }
+                        DownloadEvent::StageChanged {
+                            stage: next_stage,
+                            can_pause: next_can_pause,
+                        } => {
+                            stage_text = next_stage;
+                            can_pause = next_can_pause;
+                            current_speed_bps = 0;
+                            let paused = can_pause && control.is_paused();
+                            let _ = ui_tx
+                                .send(CoreEvent::DownloadUpdated(Some(DownloadTaskSnapshot {
+                                    instance_name: instance_name.clone(),
+                                    stage: stage_text.clone(),
+                                    percent: current_percent,
+                                    speed_bps: 0,
+                                    done_files,
+                                    total_files,
+                                    paused,
+                                    can_pause,
+                                })))
+                                .await;
+                            last_emit = Instant::now();
+                            continue;
                         }
                         DownloadEvent::FileSkipped { bytes, .. } => {
                             done_files += 1;
@@ -4073,7 +4303,7 @@ fn spawn_modpack_progress_bridge(
                             .min(range_end);
                         current_percent = current_percent.max(mapped);
 
-                        let paused = control.is_paused();
+                        let paused = can_pause && control.is_paused();
                         let speed = if paused { 0 } else { current_speed_bps };
                         let _ = ui_tx
                             .send(CoreEvent::DownloadUpdated(Some(DownloadTaskSnapshot {
@@ -4084,6 +4314,7 @@ fn spawn_modpack_progress_bridge(
                                 done_files,
                                 total_files,
                                 paused,
+                                can_pause,
                             })))
                             .await;
                     }

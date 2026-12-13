@@ -26,18 +26,22 @@ pub fn render_modpack_import_modal(
     window: &mut Window,
     cx: &mut Context<HatchyApp>,
 ) -> Option<AnyElement> {
-    let colors = app.state.colors();
-    let open = app.state.modpack_import_modal.is_some();
+    let store = app.store.read(cx);
+    let colors = store.state.colors();
+    let open = store.state.modpack_import_modal.is_some();
 
-    let active_modal = app
+    let active_modal = store
         .state
         .modpack_import_modal
         .as_ref()
-        .or(app.state.last_modpack_import_modal.as_ref())
+        .or(store.state.last_modpack_import_modal.as_ref())
         .cloned();
 
     let Some(modal) = active_modal else {
-        let on_empty_close = cx.listener(|this, _, _, cx| this.dismiss_modpack_import_modal(cx));
+        let on_empty_close = cx.listener(|this, _, _, cx| {
+            this.store
+                .update(cx, |s, cx| s.dismiss_modpack_import_modal(cx));
+        });
         return modal_presence(
             "modpack-import-modal-presence",
             false,
@@ -154,19 +158,23 @@ pub fn render_modpack_import_modal(
     let loader_ver_select = app.modpack_loader_ver_select.clone();
 
     let on_backdrop_close = cx.listener(|this, _, _, cx| {
-        this.dismiss_modpack_import_modal(cx);
+        this.store
+            .update(cx, |s, cx| s.dismiss_modpack_import_modal(cx));
     });
     let on_close_btn = cx.listener(|this, _, _, cx| {
-        this.dismiss_modpack_import_modal(cx);
+        this.store
+            .update(cx, |s, cx| s.dismiss_modpack_import_modal(cx));
     });
     let on_cancel_btn = cx.listener(|this, _, _, cx| {
-        this.dismiss_modpack_import_modal(cx);
+        this.store
+            .update(cx, |s, cx| s.dismiss_modpack_import_modal(cx));
     });
     let on_toggle_manual = cx.listener(|this, _, _, cx| {
-        this.toggle_modpack_manual_runtime(cx);
+        this.store
+            .update(cx, |s, cx| s.toggle_modpack_manual_runtime(cx));
     });
-    let on_confirm_btn = cx.listener(|this, _, _, cx| {
-        this.confirm_modpack_import_modal(cx);
+    let on_confirm_btn = cx.listener(|this, _, window, cx| {
+        this.confirm_modpack_import_modal(window, cx);
     });
 
     let loader_options = [
@@ -208,7 +216,8 @@ pub fn render_modpack_import_modal(
                     }
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_modpack_modal_loader_kind(kind, cx);
+                    this.store
+                        .update(cx, |s, cx| s.select_modpack_modal_loader_kind(kind, cx));
                 }))
                 .child(label)
                 .into_any_element()
@@ -227,7 +236,7 @@ pub fn render_modpack_import_modal(
                 .max_h(px(540.))
                 .p(px(20.))
                 .rounded(px(16.))
-                .bg(colors.card)
+                .bg(colors.modal_surface())
                 .border_1()
                 .border_color(colors.border)
                 .shadow_lg()

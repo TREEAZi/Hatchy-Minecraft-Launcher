@@ -17,7 +17,7 @@ use crate::components::pixel_art::{
 use crate::state::{AppRoute, HatchLaunchState, VersionManageTab};
 
 /// 渲染侧边栏贴左边框激活指示条（右上/右下圆角）。
-fn sidebar_active_indicator(top: Pixels, accent: Hsla) -> Div {
+pub(crate) fn sidebar_active_indicator(top: Pixels, accent: Hsla) -> Div {
     div()
         .absolute()
         .left(px(0.))
@@ -30,7 +30,7 @@ fn sidebar_active_indicator(top: Pixels, accent: Hsla) -> Div {
 }
 
 /// 构造侧边栏通用半圆胶囊菜单项骨架（供全局导航与版本独立管理菜单复用）。
-fn sidebar_pill_base(
+pub(crate) fn sidebar_pill_base(
     id: &'static str,
     label: &'static str,
     icon: IconName,
@@ -86,10 +86,16 @@ pub fn render_sidebar(
     window: &mut Window,
     cx: &mut Context<HatchyApp>,
 ) -> AnyElement {
-    if app.state.active_route == AppRoute::Instances
-        && let Some(ver) = app.state.managing_version().cloned()
+    if let Some(nav) = &app.managing_version
+        && let Some(ver) = app
+            .store
+            .read(cx)
+            .state
+            .find_version(&nav.game_dir, &nav.ver_name)
+            .cloned()
     {
-        return render_version_manage_sidebar(app, ver, window, cx).into_any_element();
+        return render_version_manage_sidebar(app, ver, nav.tab, nav.return_route, window, cx)
+            .into_any_element();
     }
     render_global_sidebar(app, window, cx).into_any_element()
 }
@@ -98,12 +104,14 @@ pub fn render_sidebar(
 fn render_version_manage_sidebar(
     app: &HatchyApp,
     ver: hatchy_core::instance::ScannedVersion,
+    active_tab: VersionManageTab,
+    return_route: AppRoute,
     window: &mut Window,
     cx: &mut Context<HatchyApp>,
 ) -> impl IntoElement {
-    let colors = app.state.colors();
-    let reduce_motion = app.state.config.reduce_motion;
-    let active_tab = app.state.version_manage_tab;
+    let store = app.store.read(cx);
+    let colors = store.state.colors();
+    let reduce_motion = store.state.config.reduce_motion;
     let has_mods_dir = ver.has_mods_dir();
     let total_mods = ver.stats.enabled_mods + ver.stats.disabled_mods;
     let saves_count = ver.stats.saves_count;
@@ -141,8 +149,8 @@ fn render_version_manage_sidebar(
                     badge: Option<String>| {
         let is_active = tab == active_tab;
         sidebar_pill_base(id, label, icon, is_active, &colors)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.switch_version_manage_tab(tab, cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.switch_version_manage_tab(tab, window, cx);
             }))
             .when_some(badge, |this, text| {
                 this.child(
@@ -204,11 +212,11 @@ fn render_version_manage_sidebar(
                                 .text_color(colors.text)
                                 .cursor_pointer()
                                 .hover(|s| s.bg(colors.card_hover))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.exit_version_manage(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.exit_version_manage(window, cx);
                                 }))
                                 .child(Icon::new(IconName::ChevronLeft).xsmall())
-                                .child(match app.state.version_manage_return_route {
+                                .child(match return_route {
                                     AppRoute::Home => "返回主页",
                                     AppRoute::Playtime => "返回游戏时间",
                                     _ => "返回实例列表",
@@ -303,17 +311,64 @@ fn render_global_sidebar(
     window: &mut Window,
     cx: &mut Context<HatchyApp>,
 ) -> impl IntoElement {
-    let colors = app.state.colors();
-    let reduce_motion = app.state.config.reduce_motion;
-    let icon_pack = app.state.config.icon_pack;
-    let active_route = app.state.active_route;
-    let version_count = app.state.total_versions_count().to_string();
+    let (colors, reduce_motion, icon_pack, version_count, launch_state, acc_info) = {
+        let store = app.store.read(cx);
+        let colors = store.state.colors();
+        let reduce_motion = store.state.config.reduce_motion;
+        let icon_pack = store.state.config.icon_pack;
+        let version_count = store.state.total_versions_count().to_string();
+        let launch_state = store.state.launch_state.clone();
+        let acc_info = if let Some(acc) = store.state.active_account() {
+            let (sub, dot) = match acc.kind {
+                StoredAccountKind::Microsoft => ("微软正版账号".to_string(), colors.mint),
+                StoredAccountKind::AuthlibInjector => {
+                    let server = acc
+                        .auth_server_name
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("皮肤站");
+                    (format!("外置 · {server}"), colors.beak)
+                }
+                StoredAccountKind::Offline => ("离线本地账号".to_string(), colors.muted),
+            };
+            let avatar = if let Some(path) = &acc.avatar_path
+                && path.is_file()
+            {
+                img(path.clone())
+                    .w(px(36.))
+                    .h(px(36.))
+                    .rounded(px(9.))
+                    .object_fit(ObjectFit::Contain)
+                    .with_fallback(|| pixel_player_avatar(36.0).into_any_element())
+                    .into_any_element()
+            } else {
+                pixel_player_avatar(36.0).into_any_element()
+            };
+            (acc.username.clone(), sub, dot, avatar)
+        } else {
+            (
+                store.state.config.player_name.clone(),
+                "离线本地账号".to_string(),
+                colors.muted,
+                pixel_player_avatar(36.0).into_any_element(),
+            )
+        };
+        (
+            colors,
+            reduce_motion,
+            icon_pack,
+            version_count,
+            launch_state,
+            acc_info,
+        )
+    };
+    let active_route = app.active_route;
     let is_running = matches!(
-        app.state.launch_state,
+        launch_state,
         HatchLaunchState::Running { .. } | HatchLaunchState::Stopping { .. }
     );
-    let has_bg_download = app.state.active_download.is_some();
-    let is_mp_connected = app.state.multiplayer.active_room.is_some();
+    let has_bg_download = app.download.read(cx).is_installing_busy();
+    let is_mp_connected = app.multiplayer.read(cx).active_room.is_some();
 
     // 计算当前激活导航项在可见列表中的索引（每行 38px + 4px 间距 = 42px）
     let active_idx: usize = match active_route {
@@ -339,47 +394,13 @@ fn render_global_sidebar(
         cx,
     );
 
-    let (acc_name, acc_sub, acc_dot, acc_avatar) = if let Some(acc) = app.state.active_account() {
-        let (sub, dot) = match acc.kind {
-            StoredAccountKind::Microsoft => ("微软正版账号".to_string(), colors.mint),
-            StoredAccountKind::AuthlibInjector => {
-                let server = acc
-                    .auth_server_name
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("皮肤站");
-                (format!("外置 · {server}"), colors.beak)
-            }
-            StoredAccountKind::Offline => ("离线本地账号".to_string(), colors.muted),
-        };
-        let avatar = if let Some(path) = &acc.avatar_path
-            && path.is_file()
-        {
-            img(path.clone())
-                .w(px(36.))
-                .h(px(36.))
-                .rounded(px(9.))
-                .object_fit(ObjectFit::Contain)
-                .with_fallback(|| pixel_player_avatar(36.0).into_any_element())
-                .into_any_element()
-        } else {
-            pixel_player_avatar(36.0).into_any_element()
-        };
-        (acc.username.clone(), sub, dot, avatar)
-    } else {
-        (
-            app.state.config.player_name.clone(),
-            "离线本地账号".to_string(),
-            colors.muted,
-            pixel_player_avatar(36.0).into_any_element(),
-        )
-    };
+    let (acc_name, acc_sub, acc_dot, acc_avatar) = acc_info;
 
     let nap_anim_id = match icon_pack {
         IconPack::New => "sidebar-chick-nap-new",
         IconPack::Legacy => "sidebar-chick-nap-legacy",
     };
-    let (mascot_title, mascot_sub, mascot_icon) = match &app.state.launch_state {
+    let (mascot_title, mascot_sub, mascot_icon) = match &launch_state {
         HatchLaunchState::Idle => (
             "小鸡正在打盹",
             "点击右侧 Hatch! 唤醒",
@@ -658,12 +679,14 @@ fn nav_item(
     app: &HatchyApp,
     cx: &mut Context<HatchyApp>,
 ) -> impl IntoElement {
-    let colors = app.state.colors();
+    let store = app.store.read(cx);
+    let colors = store.state.colors();
+    let reduce_motion = store.state.config.reduce_motion;
     let is_active = route == active_route;
 
     sidebar_pill_base(id, label, icon, is_active, &colors)
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.switch_route(route, cx);
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.switch_route(route, window, cx);
         }))
         .when_some(badge, |this, (text, bg, fg)| {
             this.child(
@@ -684,7 +707,7 @@ fn nav_item(
                 7.0,
                 colors.beak,
                 true,
-                app.state.config.reduce_motion,
+                reduce_motion,
             ))
         })
 }

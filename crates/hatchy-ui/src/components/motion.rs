@@ -208,6 +208,82 @@ pub fn animated_chevron(
         .into_any_element()
 }
 
+/// 双态交错旋转缩放变形图标（弹簧物理驱动，自动遵循 `reduce_motion`）。
+///
+/// 切换为 `toggled = true` 时，`off_icon` 顺时针旋出缩隐、`on_icon` 从反角轻盈旋入舒展；
+/// 切换回 `false` 时平滑逆向回旋。
+#[allow(clippy::too_many_arguments)]
+pub fn animated_toggle_icon(
+    id: impl Into<ElementId>,
+    toggled: bool,
+    off_icon: IconName,
+    on_icon: IconName,
+    off_color: Hsla,
+    on_color: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let target = if toggled { 1.0 } else { 0.0 };
+    // 轻微过冲的弹性弹簧，让双图标交错落位时带一丝精致灵动感
+    let raw_t = spring(
+        id.into(),
+        target,
+        Spring::new(Duration::from_millis(340))
+            .with_damping(0.76)
+            .with_epsilon(0.003),
+        window,
+        cx,
+    );
+    let p = raw_t.clamp(0.0, 1.0);
+    let off_opacity = (1.0 - p * 1.45).clamp(0.0, 1.0);
+    let on_opacity = ((p - 0.30) / 0.70).clamp(0.0, 1.0);
+    let off_turns = raw_t * 0.35;
+    let on_turns = (raw_t - 1.0) * 0.35;
+    let off_size = 7.5 + 6.0 * (1.0 - p);
+    let on_size = 7.5 + 6.0 * p;
+
+    div()
+        .w(px(15.))
+        .h(px(15.))
+        .relative()
+        .flex_shrink_0()
+        .when(off_opacity > 0.01, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(off_opacity)
+                    .child(
+                        Icon::new(off_icon)
+                            .size(px(off_size))
+                            .text_color(off_color)
+                            .transform(Transformation::rotate(percentage(off_turns))),
+                    ),
+            )
+        })
+        .when(on_opacity > 0.01, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(on_opacity)
+                    .child(
+                        Icon::new(on_icon)
+                            .size(px(on_size))
+                            .text_color(on_color)
+                            .transform(Transformation::rotate(percentage(on_turns))),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
 /// 主题切换太阳 ↔ 月亮交错旋转缩放变形图标（弹簧物理驱动，自动遵循 `reduce_motion`）。
 ///
 /// 切换至深色时，太阳顺时针旋出缩隐、月亮从反角轻盈旋入舒展；切换至浅色时平滑逆向回旋。
@@ -219,65 +295,16 @@ pub fn animated_theme_icon(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let target = if is_dark { 1.0 } else { 0.0 };
-    // 轻微过冲的弹性弹簧，让太阳与月亮落位时带一丝精致灵动感
-    let raw_t = spring(
-        id.into(),
-        target,
-        Spring::new(Duration::from_millis(340))
-            .with_damping(0.76)
-            .with_epsilon(0.003),
+    animated_toggle_icon(
+        id,
+        is_dark,
+        IconName::Sun,
+        IconName::Moon,
+        sun_color,
+        moon_color,
         window,
         cx,
-    );
-    let p = raw_t.clamp(0.0, 1.0);
-    let sun_opacity = (1.0 - p * 1.45).clamp(0.0, 1.0);
-    let moon_opacity = ((p - 0.30) / 0.70).clamp(0.0, 1.0);
-    let sun_turns = raw_t * 0.35;
-    let moon_turns = (raw_t - 1.0) * 0.35;
-    let sun_size = 7.5 + 6.0 * (1.0 - p);
-    let moon_size = 7.5 + 6.0 * p;
-
-    div()
-        .w(px(15.))
-        .h(px(15.))
-        .relative()
-        .flex_shrink_0()
-        .when(sun_opacity > 0.01, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .opacity(sun_opacity)
-                    .child(
-                        Icon::new(IconName::Sun)
-                            .size(px(sun_size))
-                            .text_color(sun_color)
-                            .transform(Transformation::rotate(percentage(sun_turns))),
-                    ),
-            )
-        })
-        .when(moon_opacity > 0.01, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .opacity(moon_opacity)
-                    .child(
-                        Icon::new(IconName::Moon)
-                            .size(px(moon_size))
-                            .text_color(moon_color)
-                            .transform(Transformation::rotate(percentage(moon_turns))),
-                    ),
-            )
-        })
-        .into_any_element()
+    )
 }
 
 /// 现代带弹簧滑动圆点的开关胶囊按钮（保留清晰中文状态文案 + 弹性滑块动效）。

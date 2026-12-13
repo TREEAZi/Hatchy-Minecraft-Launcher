@@ -22,16 +22,12 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tracing::{info, warn};
 
 use crate::multiplayer::mc_guard::ExtraPortProtocol;
 use crate::multiplayer::signaling::PublicNodeEntry;
 use crate::{CoreError, Result};
-
-/// Windows 子进程隐藏控制台窗口标志位。
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 当前平台对应的 `easytier-core` 可执行文件名。
 pub const fn easytier_binary_name() -> &'static str {
@@ -97,6 +93,15 @@ fn extract_embedded_easytier(runtime_dir: &Path, bin_name: &str) -> Result<PathB
     let target_exe = target_dir.join(bin_name);
     let stamp_path = target_dir.join("embedded.sha256");
 
+    fs::create_dir_all(&target_dir)?;
+    // 普通联机与多个服务端可能同时首次开房。只允许一个进程发布运行时文件。
+    let extraction_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(target_dir.join("extract.lock"))?;
+    extraction_lock.lock()?;
     let expected_hash = hex_sha256(EMBEDDED_EASYTIER_ZIP);
     if target_exe.is_file()
         && let Ok(existing) = fs::read_to_string(&stamp_path)
@@ -105,7 +110,6 @@ fn extract_embedded_easytier(runtime_dir: &Path, bin_name: &str) -> Result<PathB
         return Ok(target_exe);
     }
 
-    fs::create_dir_all(&target_dir)?;
     let cursor = io::Cursor::new(EMBEDDED_EASYTIER_ZIP);
     let mut archive = zip::ZipArchive::new(cursor)?;
     let mut extracted_core = false;
@@ -373,20 +377,14 @@ pub struct EasyTierProcess {
 
 impl EasyTierProcess {
     pub fn spawn(binary_path: &Path, args: &[String]) -> Result<Self> {
-        let mut cmd = Command::new(binary_path);
+        let mut cmd = crate::supervised::command(binary_path)?;
         if let Some(dir) = binary_path.parent() {
             cmd.current_dir(dir);
         }
         cmd.args(args)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        #[cfg(windows)]
-        {
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+            .stderr(Stdio::piped());
 
         let mut child = cmd
             .spawn()
@@ -463,7 +461,7 @@ impl EasyTierProcess {
 
     /// 立即终止 EasyTier 子进程。
     pub async fn stop(&mut self) {
-        let _ = self.child.kill().await;
+        drop(self.child.stdin.take());
         let _ = self.child.wait().await;
     }
 }
@@ -487,6 +485,35 @@ pub fn reserve_ephemeral_port(protocol: ExtraPortProtocol) -> Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, feature = "embed-easytier"))]
+    #[test]
+    fn concurrent_hosts_extract_one_complete_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            let hosts: Vec<_> = (0..3)
+                .map(|_| {
+                    scope.spawn(|| {
+                        extract_embedded_easytier(dir.path(), easytier_binary_name()).unwrap()
+                    })
+                })
+                .collect();
+            for host in hosts {
+                let path = host.join().unwrap();
+                assert!(path.metadata().unwrap().len() > 0);
+            }
+        });
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(EMBEDDED_EASYTIER_ZIP)).unwrap();
+        let entry = archive
+            .file_names()
+            .find(|name| name.ends_with(easytier_binary_name()))
+            .unwrap()
+            .to_string();
+        let unpacked = fs::read(dir.path().join("easytier").join(easytier_binary_name())).unwrap();
+        let mut expected = Vec::new();
+        io::copy(&mut archive.by_name(&entry).unwrap(), &mut expected).unwrap();
+        assert_eq!(hex_sha256(&unpacked), hex_sha256(&expected));
+    }
 
     const FORBIDDEN_FLAGS: &[&str] = &[
         "--socks5",

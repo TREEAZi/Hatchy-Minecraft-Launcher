@@ -6,5 +6,6 @@ pub mod instances;
 pub mod logs;
 pub mod multiplayer;
 pub mod playtime;
+pub mod servers;
 pub mod settings;
 pub mod wardrobe;

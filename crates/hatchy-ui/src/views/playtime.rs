@@ -3,31 +3,167 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
-    AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    AnyElement, Context, Entity, EventEmitter, FocusHandle, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use hatchy_storage::{HeatmapDayCell, PlaytimeRange, ThemeMode};
+use hatchy_storage::{HeatmapDayCell, PlaytimeDashboardSnapshot, PlaytimeRange, ThemeMode};
 
-use crate::app::HatchyApp;
 use crate::components::motion::{
     SegmentedItem, SegmentedStyle, animated_ratio, pulsing_status_dot, sliding_segmented_bar,
 };
-use crate::components::scroll_box::isolated_scroll_y_box;
-use crate::state::HatchLaunchState;
+use crate::components::scroll_box::smooth_scroll_y_box;
+use crate::managers::{AppStore, NavAction, next_page_instance_id};
+use crate::state::{AppRoute, HatchLaunchState, VersionManageTab};
 use crate::theme::{HatchyColors, hex};
 
+/// 「游戏时间」独立统计页面视图（每次切入自动重建并从 SQLite 刷新统计快照）。
+pub struct PlaytimePage {
+    page_id: u64,
+    store: Entity<AppStore>,
+    focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
+    range: PlaytimeRange,
+    dashboard: PlaytimeDashboardSnapshot,
+    selected_date: Option<String>,
+    confirming_clear: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<NavAction> for PlaytimePage {}
+
+impl PlaytimePage {
+    pub fn new(store: Entity<AppStore>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let range = PlaytimeRange::Last30Days;
+        let dashboard = store
+            .read(cx)
+            .state
+            .playtime_repo()
+            .query_dashboard(range)
+            .unwrap_or_default();
+        let sub = cx.observe(&store, |this, store, cx| {
+            // 游戏运行心跳或退出封口时自动刷新当前窗口统计
+            if let Ok(snap) = store.read(cx).state.playtime_repo().query_dashboard(this.range) {
+                this.dashboard = snap;
+            }
+            cx.notify();
+        });
+        Self {
+            page_id: next_page_instance_id(),
+            store,
+            focus_handle: cx.focus_handle(),
+            scroll_handle: ScrollHandle::new(),
+            range,
+            dashboard,
+            selected_date: None,
+            confirming_clear: false,
+            _subscriptions: vec![sub],
+        }
+    }
+
+    fn reload_dashboard(&mut self, cx: &mut Context<Self>) {
+        match self
+            .store
+            .read(cx)
+            .state
+            .playtime_repo()
+            .query_dashboard(self.range)
+        {
+            Ok(snap) => {
+                self.dashboard = snap;
+                cx.notify();
+            }
+            Err(err) => {
+                self.store.update(cx, |s, _| {
+                    s.state.push_log(
+                        true,
+                        format!("[Playtime/WARN] 查询 SQLite 游戏时间快照失败：{err}"),
+                    );
+                });
+            }
+        }
+    }
+
+    fn set_playtime_range(&mut self, range: PlaytimeRange, cx: &mut Context<Self>) {
+        if self.range == range {
+            return;
+        }
+        self.range = range;
+        self.reload_dashboard(cx);
+    }
+
+    fn delete_playtime_session(&mut self, session_id: i64, cx: &mut Context<Self>) {
+        let ok = self
+            .store
+            .update(cx, |s, cx| s.delete_playtime_session(session_id, cx));
+        if ok {
+            self.reload_dashboard(cx);
+        }
+    }
+
+    fn clear_all_playtime(&mut self, cx: &mut Context<Self>) {
+        self.confirming_clear = false;
+        let ok = self.store.update(cx, |s, cx| s.clear_all_playtime(cx));
+        if ok {
+            self.selected_date = None;
+            self.reload_dashboard(cx);
+        }
+    }
+
+    fn open_version_in_instances(
+        &mut self,
+        game_dir: std::path::PathBuf,
+        ver_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.read(cx).state.version_exists(&game_dir, &ver_name) {
+            cx.emit(NavAction::EnterVersionManage {
+                game_dir,
+                ver_name,
+                tab: VersionManageTab::Overview,
+                return_route: AppRoute::Playtime,
+            });
+        } else {
+            self.store.update(cx, |s, cx| {
+                s.show_toast("该实例当前未在已添加的游戏目录中找到", cx);
+            });
+        }
+    }
+}
+
+impl Render for PlaytimePage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        render_playtime_view(self, window, cx)
+    }
+}
+
 /// 渲染「游戏时间」独立主页面。
-pub fn render_playtime_view(
-    app: &HatchyApp,
+fn render_playtime_view(
+    page: &PlaytimePage,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<PlaytimePage>,
 ) -> AnyElement {
-    let colors = app.state.colors();
-    let theme_mode = app.state.effective_theme_mode();
-    let reduce_motion = app.state.config.reduce_motion;
-    let dash = &app.state.playtime_dashboard;
-    let range = app.state.playtime_range;
+    let (colors, theme_mode, reduce_motion, live_running_info) = {
+        let store = page.store.read(cx);
+        let live_running_info = match &store.state.launch_state {
+            HatchLaunchState::Running { pid, version_name }
+            | HatchLaunchState::Stopping { pid, version_name } => Some((
+                *pid,
+                version_name.clone(),
+                store.state.active_playtime_live_secs(),
+            )),
+            _ => None,
+        };
+        (
+            store.state.colors(),
+            store.state.effective_theme_mode(),
+            store.state.config.reduce_motion,
+            live_running_info,
+        )
+    };
+    let dash = &page.dashboard;
+    let range = page.range;
 
     let range_idx = match range {
         PlaytimeRange::Last7Days => 0,
@@ -72,65 +208,58 @@ pub fn render_playtime_view(
         cx,
     );
 
-    let live_running_banner = match &app.state.launch_state {
-        HatchLaunchState::Running { pid, version_name }
-        | HatchLaunchState::Stopping { pid, version_name } => {
-            let live_secs = app.state.active_playtime_live_secs();
-            Some(
+    let live_running_banner = live_running_info.map(|(pid, version_name, live_secs)| {
+        div()
+            .w_full()
+            .px(px(14.))
+            .py(px(10.))
+            .rounded(px(12.))
+            .bg(colors.mint_soft)
+            .border_1()
+            .border_color(colors.mint.opacity(0.45))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(
                 div()
-                    .w_full()
-                    .px(px(14.))
-                    .py(px(10.))
-                    .rounded(px(12.))
-                    .bg(colors.mint_soft)
-                    .border_1()
-                    .border_color(colors.mint.opacity(0.45))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .gap(px(10.))
+                    .gap(px(9.))
+                    .child(pulsing_status_dot(
+                        SharedString::from("playtime-live-dot"),
+                        8.0,
+                        colors.mint,
+                        true,
+                        reduce_motion,
+                    ))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(9.))
-                            .child(pulsing_status_dot(
-                                SharedString::from("playtime-live-dot"),
-                                8.0,
-                                colors.mint,
-                                true,
-                                reduce_motion,
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(colors.text)
-                                    .child(format!("正在游玩：{version_name}（PID {pid}）")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(colors.mint)
-                            .child(format!(
-                                "本次已计 {} · 每 60 秒自动写入 SQLite",
-                                format_duration_zh(live_secs)
-                            )),
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.text)
+                            .child(format!("正在游玩：{version_name}（PID {pid}）")),
                     ),
             )
-        }
-        _ => None,
-    };
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(colors.mint)
+                    .child(format!(
+                        "本次已计 {} · 每 60 秒自动写入 SQLite",
+                        format_duration_zh(live_secs)
+                    )),
+            )
+    });
 
-    let heatmap_card = render_heatmap_card(app, theme_mode, &colors, cx);
-    let ranking_card = render_version_ranking_card(app, &colors, window, cx);
-    let recent_card = render_recent_sessions_card(app, &colors, cx);
+    let heatmap_card = render_heatmap_card(page, theme_mode, &colors, cx);
+    let ranking_card = render_version_ranking_card(page, &colors, window, cx);
+    let recent_card = render_recent_sessions_card(page, &colors, cx);
 
-    let confirming_clear = app.state.confirming_clear_playtime;
+    let confirming_clear = page.confirming_clear;
     let has_any_records = !dash.recent_sessions.is_empty() || dash.total_secs > 0;
 
     let body = div()
@@ -198,6 +327,8 @@ pub fn render_playtime_view(
         .child(recent_card);
 
     div()
+        .id(("page-playtime", page.page_id))
+        .track_focus(&page.focus_handle)
         .w_full()
         .h_full()
         .flex()
@@ -255,8 +386,9 @@ pub fn render_playtime_view(
                                 .cursor_pointer()
                                 .hover(|s| s.bg(colors.card_hover))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.refresh_playtime_dashboard(cx);
-                                    this.show_toast("已刷新游戏时间统计", cx);
+                                    this.reload_dashboard(cx);
+                                    this.store
+                                        .update(cx, |s, cx| s.show_toast("已刷新游戏时间统计", cx));
                                 }))
                                 .child(
                                     Icon::new(IconName::RefreshCw)
@@ -286,7 +418,7 @@ pub fn render_playtime_view(
                                         s.bg(colors.card_hover).text_color(colors.wattle)
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.confirming_clear_playtime = true;
+                                        this.confirming_clear = true;
                                         cx.notify();
                                     }))
                                     .child(Icon::new(IconName::Trash).xsmall())
@@ -337,7 +469,7 @@ pub fn render_playtime_view(
                                             .cursor_pointer()
                                             .hover(|s| s.bg(colors.card_hover))
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.state.confirming_clear_playtime = false;
+                                                this.confirming_clear = false;
                                                 cx.notify();
                                             }))
                                             .child("取消"),
@@ -352,8 +484,9 @@ pub fn render_playtime_view(
                 .flex_1()
                 .min_h(px(0.))
                 .w_full()
-                .child(isolated_scroll_y_box(
-                    "playtime-main-scroll",
+                .child(smooth_scroll_y_box(
+                    ("playtime-main-scroll", page.page_id),
+                    &page.scroll_handle,
                     |b| b.size_full().pr(px(6.)),
                     body,
                 )),
@@ -414,18 +547,17 @@ fn kpi_card(
 
 /// 渲染 26 周日历热力图卡片（横向 26 列 × 纵向周一至周日 7 行 + 月份标签 + 点击日详情 + 5 级图例）。
 fn render_heatmap_card(
-    app: &HatchyApp,
+    page: &PlaytimePage,
     theme_mode: ThemeMode,
     colors: &HatchyColors,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<PlaytimePage>,
 ) -> AnyElement {
-    let dash = &app.state.playtime_dashboard;
+    let dash = &page.dashboard;
     let weeks = &dash.heatmap_weeks;
 
     // 确定当前高亮详情展示的日期格子（优先用户点击日期，否则展示今日，最后回退最后一个非未来日期）
-    let selected_cell: Option<&HeatmapDayCell> = app
-        .state
-        .playtime_selected_date
+    let selected_cell: Option<&HeatmapDayCell> = page
+        .selected_date
         .as_deref()
         .and_then(|target| {
             weeks
@@ -509,7 +641,8 @@ fn render_heatmap_card(
                         el.cursor_pointer()
                             .hover(|s| s.border_color(colors.text.opacity(0.8)))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_playtime_heatmap_date(date_for_click.clone(), cx);
+                                this.selected_date = Some(date_for_click.clone());
+                                cx.notify();
                             }))
                     }),
             );
@@ -690,13 +823,20 @@ fn render_heatmap_card(
 
 /// 渲染按实例游玩时长排行卡片。
 fn render_version_ranking_card(
-    app: &HatchyApp,
+    page: &PlaytimePage,
     colors: &HatchyColors,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<PlaytimePage>,
 ) -> AnyElement {
-    let rankings = &app.state.playtime_dashboard.version_rankings;
+    let rankings = &page.dashboard.version_rankings;
     let max_secs = rankings.first().map(|r| r.total_secs).unwrap_or(1).max(1);
+    let exists_flags: Vec<bool> = {
+        let store = page.store.read(cx);
+        rankings
+            .iter()
+            .map(|item| store.state.version_exists(&item.game_dir, &item.version_name))
+            .collect()
+    };
 
     let content = if rankings.is_empty() {
         div()
@@ -718,7 +858,7 @@ fn render_version_ranking_card(
                 window,
                 cx,
             );
-            let exists_locally = app.state.version_exists(&item.game_dir, &item.version_name);
+            let exists_locally = exists_flags[idx];
             let game_dir_jump = item.game_dir.clone();
             let ver_name_jump = item.version_name.clone();
 
@@ -837,7 +977,7 @@ fn render_version_ranking_card(
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(colors.card_hover))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_playtime_version_in_instances(
+                                                    this.open_version_in_instances(
                                                         game_dir_jump.clone(),
                                                         ver_name_jump.clone(),
                                                         cx,
@@ -915,11 +1055,11 @@ fn render_version_ranking_card(
 
 /// 渲染近期游玩会话明细列表卡片。
 fn render_recent_sessions_card(
-    app: &HatchyApp,
+    page: &PlaytimePage,
     colors: &HatchyColors,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<PlaytimePage>,
 ) -> AnyElement {
-    let sessions = &app.state.playtime_dashboard.recent_sessions;
+    let sessions = &page.dashboard.recent_sessions;
 
     let content = if sessions.is_empty() {
         div()

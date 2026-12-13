@@ -62,14 +62,44 @@ pub struct HatchyColors {
     pub accent_fg: Hsla,
     pub accent_soft: Hsla,
     pub beak: Hsla,
+    pub beak_soft: Hsla,
     pub wattle: Hsla,
+    pub wattle_soft: Hsla,
+    pub wattle_fg: Hsla,
     pub mint: Hsla,
     pub mint_soft: Hsla,
     pub mint_fg: Hsla,
+    pub muted_soft: Hsla,
     pub hero_from: Hsla,
     pub hero_to: Hsla,
     pub pill_active: Hsla,
     pub terminal_bg: Hsla,
+    pub terminal_text: Hsla,
+    pub terminal_muted: Hsla,
+    pub terminal_info: Hsla,
+    pub terminal_warn: Hsla,
+    pub terminal_error: Hsla,
+    /// 服务端核心徽章语义色（Vanilla/Paper/Purpur/Folia/Leaves/Fabric/NeoForge/Forge/Quilt）
+    pub core_vanilla: Hsla,
+    pub core_vanilla_soft: Hsla,
+    pub core_paper: Hsla,
+    pub core_paper_soft: Hsla,
+    pub core_purpur: Hsla,
+    pub core_purpur_soft: Hsla,
+    pub core_folia: Hsla,
+    pub core_folia_soft: Hsla,
+    pub core_leaves: Hsla,
+    pub core_leaves_soft: Hsla,
+    pub core_fabric: Hsla,
+    pub core_fabric_soft: Hsla,
+    pub core_neoforge: Hsla,
+    pub core_neoforge_soft: Hsla,
+    pub core_forge: Hsla,
+    pub core_forge_soft: Hsla,
+    pub core_quilt: Hsla,
+    pub core_quilt_soft: Hsla,
+    /// 通用开关滑块等纯白高亮表面（随主题统一管理）
+    pub surface_white: Hsla,
 }
 
 impl HatchyPalette {
@@ -141,14 +171,42 @@ impl HatchyColors {
                 accent_fg: hex(0x292524),
                 accent_soft: hex(0xFACC15).opacity(0.25),
                 beak: hex(0xFB923C),
+                beak_soft: hex(0xFB923C).opacity(0.16),
                 wattle: hex(0xF43F5E),
+                wattle_soft: hex(0xF43F5E).opacity(0.12),
+                wattle_fg: hex(0xFFFFFF),
                 mint: hex(0x10B981),
                 mint_soft: hex(0x10B981).opacity(0.16),
                 mint_fg: hex(0x064E3B),
+                muted_soft: hex(0x78716C).opacity(0.14),
                 hero_from: hex(0xFEF9C3),
                 hero_to: hex(0xFFEDD5),
                 pill_active: hex(0xFFFFFF),
                 terminal_bg: hex(0x1E1D1B),
+                terminal_text: hex(0xE7E5E4),
+                terminal_muted: hex(0xA8A29E),
+                terminal_info: hex(0x34D399),
+                terminal_warn: hex(0xFDE047),
+                terminal_error: hex(0xFDA4AF),
+                core_vanilla: hex(0x10B981),
+                core_vanilla_soft: hex(0x10B981).opacity(0.14),
+                core_paper: hex(0x0EA5E9),
+                core_paper_soft: hex(0x0EA5E9).opacity(0.14),
+                core_purpur: hex(0x9333EA),
+                core_purpur_soft: hex(0x9333EA).opacity(0.14),
+                core_folia: hex(0x0D9488),
+                core_folia_soft: hex(0x0D9488).opacity(0.14),
+                core_leaves: hex(0x16A34A),
+                core_leaves_soft: hex(0x16A34A).opacity(0.14),
+                core_fabric: hex(0xD97706),
+                core_fabric_soft: hex(0xD97706).opacity(0.15),
+                core_neoforge: hex(0xE11D48),
+                core_neoforge_soft: hex(0xE11D48).opacity(0.14),
+                core_forge: hex(0xEA580C),
+                core_forge_soft: hex(0xEA580C).opacity(0.14),
+                core_quilt: hex(0x7C3AED),
+                core_quilt_soft: hex(0x7C3AED).opacity(0.14),
+                surface_white: hex(0xFFFFFF),
             },
             ThemeMode::Dark => Self {
                 bg: hex(0x181715),
@@ -163,14 +221,42 @@ impl HatchyColors {
                 accent_fg: hex(0x1C1917),
                 accent_soft: hex(0xFACC15).opacity(0.24),
                 beak: hex(0xFB923C),
+                beak_soft: hex(0xFB923C).opacity(0.20),
                 wattle: hex(0xFB7185),
+                wattle_soft: hex(0xFB7185).opacity(0.16),
+                wattle_fg: hex(0x1C1917),
                 mint: hex(0x34D399),
                 mint_soft: hex(0x34D399).opacity(0.20),
                 mint_fg: hex(0x064E3B),
+                muted_soft: hex(0xA8A29E).opacity(0.16),
                 hero_from: hex(0x2C271B),
                 hero_to: hex(0x2B2118),
                 pill_active: hex(0x2E2B26),
                 terminal_bg: hex(0x121110),
+                terminal_text: hex(0xE7E5E4),
+                terminal_muted: hex(0xA8A29E),
+                terminal_info: hex(0x34D399),
+                terminal_warn: hex(0xFDE047),
+                terminal_error: hex(0xFDA4AF),
+                core_vanilla: hex(0x34D399),
+                core_vanilla_soft: hex(0x34D399).opacity(0.18),
+                core_paper: hex(0x38BDF8),
+                core_paper_soft: hex(0x38BDF8).opacity(0.18),
+                core_purpur: hex(0xC084FC),
+                core_purpur_soft: hex(0xC084FC).opacity(0.18),
+                core_folia: hex(0x2DD4BF),
+                core_folia_soft: hex(0x2DD4BF).opacity(0.18),
+                core_leaves: hex(0x4ADE80),
+                core_leaves_soft: hex(0x4ADE80).opacity(0.18),
+                core_fabric: hex(0xFBBF24),
+                core_fabric_soft: hex(0xFBBF24).opacity(0.18),
+                core_neoforge: hex(0xFB7185),
+                core_neoforge_soft: hex(0xFB7185).opacity(0.18),
+                core_forge: hex(0xFB923C),
+                core_forge_soft: hex(0xFB923C).opacity(0.18),
+                core_quilt: hex(0xA78BFA),
+                core_quilt_soft: hex(0xA78BFA).opacity(0.18),
+                surface_white: hex(0xFFFFFF),
             },
         }
     }
@@ -201,6 +287,7 @@ impl HatchyColors {
         }
         if let Some(v) = c.muted {
             colors.muted = hex(v);
+            colors.muted_soft = colors.muted.opacity(if is_dark { 0.16 } else { 0.14 });
         }
         if let Some(v) = c.accent {
             colors.accent = hex(v);
@@ -217,9 +304,14 @@ impl HatchyColors {
         }
         if let Some(v) = c.beak {
             colors.beak = hex(v);
+            colors.beak_soft = colors.beak.opacity(if is_dark { 0.20 } else { 0.16 });
         }
         if let Some(v) = c.wattle {
             colors.wattle = hex(v);
+            colors.wattle_soft = colors.wattle.opacity(if is_dark { 0.16 } else { 0.12 });
+        }
+        if let Some(v) = c.wattle_fg {
+            colors.wattle_fg = hex(v);
         }
         if let Some(v) = c.mint {
             colors.mint = hex(v);
@@ -240,8 +332,52 @@ impl HatchyColors {
         if let Some(v) = c.terminal_bg {
             colors.terminal_bg = hex(v);
         }
+        if let Some(v) = c.terminal_text {
+            colors.terminal_text = hex(v);
+        }
+        if let Some(v) = c.terminal_muted {
+            colors.terminal_muted = hex(v);
+        }
+        if let Some(v) = c.terminal_info {
+            colors.terminal_info = hex(v);
+        }
+        if let Some(v) = c.terminal_warn {
+            colors.terminal_warn = hex(v);
+        }
+        if let Some(v) = c.terminal_error {
+            colors.terminal_error = hex(v);
+        }
+        if let Some(v) = c.surface_white {
+            colors.surface_white = hex(v);
+        }
 
         colors
+    }
+
+    /// 启用自定义壁纸时，将全界面表面背景令牌统一切换为半透明通透层级，
+    /// 保留主文字、图标与强调色的 100% 不透明度以确保清晰可读。
+    pub fn with_wallpaper_translucency(mut self) -> Self {
+        self.sidebar = self.sidebar.opacity(0.66);
+        self.card = self.card.opacity(0.74);
+        self.card_hover = self.card_hover.opacity(0.84);
+        self.pill_active = self.pill_active.opacity(0.82);
+        self.hero_from = self.hero_from.opacity(0.74);
+        self.hero_to = self.hero_to.opacity(0.74);
+        self.terminal_bg = self.terminal_bg.opacity(0.78);
+        self.border = self.border.opacity(0.72);
+        self
+    }
+
+    /// 模态弹窗与浮动菜单主表面色（壁纸激活时保持较高不透明度，避免与底层页面文字重叠）。
+    #[inline]
+    pub fn modal_surface(&self) -> Hsla {
+        if self.card.a < 0.99 {
+            let mut c = self.card;
+            c.a = 0.94;
+            c
+        } else {
+            self.card
+        }
     }
 }
 
@@ -249,6 +385,24 @@ impl HatchyColors {
 #[inline]
 pub fn hex(value: u32) -> Hsla {
     rgb(value).into()
+}
+
+/// 仅同步表面颜色到 `gpui-component` 全局主题（供壁纸开关热切换时更新输入框与内置控件）。
+pub fn sync_hatchy_theme_surface_colors(colors: HatchyColors, cx: &mut App) {
+    let theme = Theme::global_mut(cx);
+    theme.background = colors.modal_surface();
+    theme.foreground = colors.text;
+    theme.muted_foreground = colors.muted;
+    theme.border = colors.border;
+    theme.title_bar = colors.sidebar;
+    theme.title_bar_border = colors.border;
+    theme.primary = colors.accent;
+    theme.primary_hover = colors.accent_hover;
+    theme.primary_foreground = colors.accent_fg;
+    theme.secondary = colors.card;
+    theme.secondary_hover = colors.card_hover;
+    theme.secondary_foreground = colors.text;
+    theme.danger = colors.wattle;
 }
 
 /// 实时同步 Hatchy 主题（含自定义主题色板）到 `gpui-component` 全局主题。
@@ -265,20 +419,8 @@ pub fn apply_hatchy_theme_colors(
     };
     Theme::change(comp_mode, window, cx);
 
+    sync_hatchy_theme_surface_colors(colors, cx);
     let theme = Theme::global_mut(cx);
-    theme.background = colors.bg;
-    theme.foreground = colors.text;
-    theme.muted_foreground = colors.muted;
-    theme.border = colors.border;
-    theme.title_bar = colors.sidebar;
-    theme.title_bar_border = colors.border;
-    theme.primary = colors.accent;
-    theme.primary_hover = colors.accent_hover;
-    theme.primary_foreground = colors.accent_fg;
-    theme.secondary = colors.card;
-    theme.secondary_hover = colors.card_hover;
-    theme.secondary_foreground = colors.text;
-    theme.danger = colors.wattle;
     theme.font_size = px(13.5);
 
     if let Some(family) = font_family {

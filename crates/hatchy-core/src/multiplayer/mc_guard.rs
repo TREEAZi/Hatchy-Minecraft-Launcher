@@ -103,6 +103,8 @@ pub fn validate_extra_ports(ports: &[ExtraPortSpec]) -> Result<()> {
 /// 本地 Minecraft 服务器 SLP 探活结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McServerProbeInfo {
+    pub online: Option<u64>,
+    pub capacity: Option<u64>,
     pub version_name: String,
     pub protocol: i32,
     pub motd: String,
@@ -503,6 +505,8 @@ pub async fn probe_minecraft_slp(port: u16) -> Result<McServerProbeInfo> {
     };
 
     Ok(McServerProbeInfo {
+        online: val["players"]["online"].as_u64(),
+        capacity: val["players"]["max"].as_u64(),
         version_name,
         protocol,
         motd,

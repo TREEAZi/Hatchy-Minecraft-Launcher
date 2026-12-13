@@ -73,6 +73,22 @@ impl DownloadControl {
         self.paused.load(Ordering::SeqCst)
     }
 
+    /// 异步等待直到收到取消信号（供 `tokio::select!` 毫秒级中断网络请求或子进程）。
+    pub async fn wait_cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let mut rx = self.tx.subscribe();
+        loop {
+            if *rx.borrow_and_update() == ControlState::Cancelled || self.is_cancelled() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// 在下载检查点调用：若已取消立即报错，若已暂停则异步挂起直到恢复或取消。
     pub async fn checkpoint(&self) -> Result<()> {
         if self.is_cancelled() {

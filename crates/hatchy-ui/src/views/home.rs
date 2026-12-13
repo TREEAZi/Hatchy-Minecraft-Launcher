@@ -9,34 +9,113 @@ use gpui_kit::base::animation::ease_out_cubic;
 use gpui_kit::base::motion::{Presence, Transition};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, Context, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, StatefulInteractiveElement as _, Styled, Window, deferred, div,
+    Animation, AnimationExt as _, AnyElement, Context, Entity, EventEmitter, FocusHandle,
+    FontWeight, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
+    StatefulInteractiveElement as _, Styled, Subscription, Window, deferred, div,
     linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative,
 };
 use hatchy_storage::ThemeMode;
 
-use crate::app::HatchyApp;
 use crate::components::hatch_button::render_hatch_button;
 use crate::components::motion::{
     DUR_FAST, DUR_NORMAL, animated_chevron, animated_ratio, pulsing_status_dot, reveal_panel,
 };
 use crate::components::pixel_art::{loader_icon_badge, pixel_clouds};
-use crate::components::scroll_box::isolated_scroll_y_box_with_focus_anchor;
-use crate::state::{AppRoute, HatchLaunchState};
+use crate::components::scroll_box::{SmoothFocusAnchor, smooth_scroll_y_box_with_focus_anchor};
+use crate::managers::{AppStore, NavAction, next_page_instance_id};
+use crate::state::{AppRoute, HatchLaunchState, PendingGameDirAction, VersionManageTab};
 use crate::theme::hex;
 
+/// 主页独立页面视图（每次切入主页自动重建，版本选择弹窗与悬停态归零）。
+pub struct HomePage {
+    page_id: u64,
+    pub store: Entity<AppStore>,
+    focus_handle: FocusHandle,
+    picker_scroll_handle: ScrollHandle,
+    pub picker_focus_anchor: SmoothFocusAnchor,
+    pub instance_picker_open: bool,
+    pub picker_dismissed_at: Option<std::time::Instant>,
+    pub hatch_hovered: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<NavAction> for HomePage {}
+
+impl HomePage {
+    pub fn new(store: Entity<AppStore>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let sub = cx.observe(&store, |_, _, cx| cx.notify());
+        Self {
+            page_id: next_page_instance_id(),
+            store,
+            focus_handle: cx.focus_handle(),
+            picker_scroll_handle: ScrollHandle::new(),
+            picker_focus_anchor: SmoothFocusAnchor::default(),
+            instance_picker_open: false,
+            picker_dismissed_at: None,
+            hatch_hovered: false,
+            _subscriptions: vec![sub],
+        }
+    }
+
+    pub fn on_hatch_click(&mut self, cx: &mut Context<Self>) {
+        self.instance_picker_open = false;
+        self.store.update(cx, |s, cx| s.on_hatch_button_click(cx));
+    }
+
+    fn open_current_version_directory(&mut self, cx: &mut Context<Self>) {
+        let target_dir = {
+            let s = &self.store.read(cx).state;
+            s.current_version()
+                .map(|v| v.version_dir.clone())
+                .or_else(|| s.config.active_game_dir.clone())
+        };
+        if let Some(dir) = target_dir {
+            self.store
+                .update(cx, |s, cx| s.open_path_in_explorer(&dir, cx));
+        } else {
+            cx.emit(NavAction::PromptEmptyGameDir(PendingGameDirAction::SetupOnly));
+        }
+    }
+
+    fn open_current_version_manage(&mut self, cx: &mut Context<Self>) {
+        let cur = self
+            .store
+            .read(cx)
+            .state
+            .current_version_with_dir()
+            .map(|(dir, ver)| (dir, ver.name.clone()));
+        if let Some((game_dir, ver_name)) = cur {
+            cx.emit(NavAction::EnterVersionManage {
+                game_dir,
+                ver_name,
+                tab: VersionManageTab::Overview,
+                return_route: AppRoute::Home,
+            });
+        } else {
+            cx.emit(NavAction::SwitchRoute(AppRoute::Instances));
+        }
+    }
+}
+
+impl Render for HomePage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        render_home_view(self, window, cx)
+    }
+}
+
 /// 渲染主页视图。
-pub fn render_home_view(
-    app: &HatchyApp,
+fn render_home_view(
+    page: &HomePage,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<HomePage>,
 ) -> impl IntoElement {
-    let colors = app.state.colors();
-    let reduce_motion = app.state.config.reduce_motion;
-    let current_with_dir = app.state.current_version_with_dir();
-    let is_dark = app.state.effective_theme_mode() == ThemeMode::Dark;
-    let has_any_game_dir = !app.state.config.game_dirs.is_empty();
-    let is_game_active = !matches!(app.state.launch_state, HatchLaunchState::Idle);
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
+    let reduce_motion = store.state.config.reduce_motion;
+    let current_with_dir = store.state.current_version_with_dir();
+    let is_dark = store.state.effective_theme_mode() == ThemeMode::Dark;
+    let has_any_game_dir = !store.state.config.game_dirs.is_empty();
+    let is_game_active = !matches!(store.state.launch_state, HatchLaunchState::Idle);
 
     let hero_loader_kind = current_with_dir.as_ref().map(|(_, v)| v.loader_kind);
 
@@ -70,7 +149,7 @@ pub fn render_home_view(
                 "实时扫描 versions/ 目录".to_string(),
                 format!(
                     "已添加的 {} 个游戏目录中暂未找到版本，前往「下载中心」安装或添加其他游戏目录",
-                    app.state.config.game_dirs.len()
+                    store.state.config.game_dirs.len()
                 ),
             )
         } else {
@@ -83,15 +162,15 @@ pub fn render_home_view(
             )
         };
 
-    let is_manual_java = app.state.effective_manual_java_path().is_some();
-    let (java_badge, java_title, java_sub, java_ok) = if app.state.java_installations.is_empty() {
+    let is_manual_java = store.state.effective_manual_java_path().is_some();
+    let (java_badge, java_title, java_sub, java_ok) = if store.state.java_installations.is_empty() {
         (
             "扫描中",
             "正在探测本机 Java...".to_string(),
             "自动扫描注册表与 PATH".to_string(),
             false,
         )
-    } else if let Some(matched) = app.state.resolved_java() {
+    } else if let Some(matched) = store.state.resolved_java() {
         (
             if is_manual_java {
                 "已指定"
@@ -115,11 +194,11 @@ pub fn render_home_view(
         )
     };
 
-    let sys_mem = app.state.system_memory;
+    let sys_mem = store.state.system_memory;
     let total_mem_mb = sys_mem.total_mb.max(1024);
     let used_mem_mb = sys_mem.used_mb.min(total_mem_mb);
     let alloc_max_mb = sys_mem.allocatable_max_mb();
-    let mem_mb = app.state.effective_current_memory_mb().min(alloc_max_mb);
+    let mem_mb = store.state.effective_current_memory_mb().min(alloc_max_mb);
     let mem_gb = (mem_mb as f32) / 1024.0;
     let used_mem_gb = (used_mem_mb as f32) / 1024.0;
     let total_mem_gb = (total_mem_mb as f32) / 1024.0;
@@ -162,7 +241,7 @@ pub fn render_home_view(
         };
         (badge, title, sub, true)
     } else {
-        let total_versions = app.state.all_versions().len();
+        let total_versions = store.state.all_versions().len();
         (
             format!("{total_versions} 实例"),
             if total_versions > 0 {
@@ -175,7 +254,7 @@ pub fn render_home_view(
         )
     };
 
-    let launch_progress = match &app.state.launch_state {
+    let launch_progress = match &store.state.launch_state {
         HatchLaunchState::Launching { stage, progress } => Some((stage.clone(), *progress)),
         HatchLaunchState::Running { version_name, .. } => {
             Some((format!("破壳成功！{version_name} 正在运行中"), 1.0))
@@ -257,12 +336,14 @@ pub fn render_home_view(
                 )
         },
     );
-    let quick_picker_el = render_version_quick_picker(app, window, cx);
-    let hatch_btn_el = render_hatch_button(app, window, cx);
+    let quick_picker_el = render_version_quick_picker(page, window, cx);
+    let hatch_btn_el = render_hatch_button(page, window, cx);
 
     let cloud_opacity = if is_dark { 0.14 } else { 0.72 };
 
     div()
+        .id(("page-home", page.page_id))
+        .track_focus(&page.focus_handle)
         .w_full()
         .h_full()
         .flex()
@@ -437,7 +518,9 @@ pub fn render_home_view(
                                                     if has_version {
                                                         this.open_current_version_manage(cx);
                                                     } else {
-                                                        this.switch_route(AppRoute::Download, cx);
+                                                        cx.emit(NavAction::SwitchRoute(
+                                                            AppRoute::Download,
+                                                        ));
                                                     }
                                                 }))
                                                 .child(
@@ -675,7 +758,7 @@ pub fn render_home_view(
                                     if has_version {
                                         this.open_current_version_manage(cx);
                                     } else {
-                                        this.switch_route(AppRoute::Instances, cx);
+                                        cx.emit(NavAction::SwitchRoute(AppRoute::Instances));
                                     }
                                 }))
                                 .child(
@@ -745,23 +828,40 @@ pub fn render_home_view(
 }
 
 fn render_version_quick_picker(
-    app: &HatchyApp,
+    page: &HomePage,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<HomePage>,
 ) -> AnyElement {
-    let colors = app.state.colors();
-    let current_with_dir = app.state.current_version_with_dir();
-    let current_name = current_with_dir
-        .as_ref()
-        .map(|(_, v)| v.name.clone())
-        .unwrap_or_else(|| "暂无可用版本".to_string());
-    let current_loader_kind = current_with_dir.as_ref().map(|(_, v)| v.loader_kind);
-    let active_dir = current_with_dir.as_ref().map(|(d, _)| d.clone());
-    let active_name = current_with_dir.as_ref().map(|(_, v)| v.name.clone());
-    let all_versions = app.state.all_versions();
+    let (colors, current_name, current_loader_kind, active_dir, active_name, all_versions, multi_dir) = {
+        let store = page.store.read(cx);
+        let colors = store.state.colors();
+        let current_with_dir = store.state.current_version_with_dir();
+        let current_name = current_with_dir
+            .as_ref()
+            .map(|(_, v)| v.name.clone())
+            .unwrap_or_else(|| "暂无可用版本".to_string());
+        let current_loader_kind = current_with_dir.as_ref().map(|(_, v)| v.loader_kind);
+        let active_dir = current_with_dir.as_ref().map(|(d, _)| d.clone());
+        let active_name = current_with_dir.as_ref().map(|(_, v)| v.name.clone());
+        let all_versions: Vec<_> = store
+            .state
+            .all_versions()
+            .into_iter()
+            .map(|(d, v)| (d.clone(), v.clone()))
+            .collect();
+        let multi_dir = store.state.config.game_dirs.len() > 1;
+        (
+            colors,
+            current_name,
+            current_loader_kind,
+            active_dir,
+            active_name,
+            all_versions,
+            multi_dir,
+        )
+    };
     let has_versions = !all_versions.is_empty();
-    let multi_dir = app.state.config.game_dirs.len() > 1;
-    let picker_open = app.state.instance_picker_open;
+    let picker_open = page.instance_picker_open;
     let picker_visible = picker_open && has_versions;
     let picker_presence = Presence::new("home-version-picker-presence", picker_visible)
         .transition(
@@ -813,20 +913,19 @@ fn render_version_quick_picker(
                 .cursor_pointer()
                 .hover(|s| s.bg(colors.card_hover))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    if this.state.all_versions().is_empty() {
-                        this.switch_route(AppRoute::Instances, cx);
-                    } else if let Some(at) = this.state.picker_dismissed_at
+                    if this.store.read(cx).state.all_versions().is_empty() {
+                        cx.emit(NavAction::SwitchRoute(AppRoute::Instances));
+                    } else if let Some(at) = this.picker_dismissed_at
                         && at.elapsed() < Duration::from_millis(180)
                     {
-                        // 刚刚通过点击外部（或点击自身触发器）关闭了上拉框，消费本次 click 不再闪开
-                        this.state.picker_dismissed_at = None;
+                        this.picker_dismissed_at = None;
                     } else {
-                        let will_open = !this.state.instance_picker_open;
-                        this.state.instance_picker_open = will_open;
+                        let will_open = !this.instance_picker_open;
+                        this.instance_picker_open = will_open;
                         if will_open {
-                            this.home_picker_focus_anchor.request_focus_center();
+                            this.picker_focus_anchor.request_focus_center();
                         } else {
-                            this.home_picker_focus_anchor.cancel_focus();
+                            this.picker_focus_anchor.cancel_focus();
                         }
                         cx.notify();
                     }
@@ -889,7 +988,10 @@ fn render_version_quick_picker(
                         .cursor_pointer()
                         .hover(|s| s.bg(colors.card_hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_version(dir_click.clone(), &name_click, cx);
+                            this.instance_picker_open = false;
+                            this.store
+                                .update(cx, |s, cx| s.select_version(dir_click.clone(), &name_click, cx));
+                            cx.notify();
                         }))
                         .flex()
                         .flex_row()
@@ -924,7 +1026,7 @@ fn render_version_quick_picker(
                         });
 
                     if selected {
-                        app.home_picker_focus_anchor.track(item).into_any_element()
+                        page.picker_focus_anchor.track(item).into_any_element()
                     } else {
                         item.into_any_element()
                     }
@@ -946,22 +1048,23 @@ fn render_version_quick_picker(
                         .w(px(310.))
                         .p(px(8.))
                         .rounded(px(12.))
-                        .bg(colors.card)
+                        .bg(colors.modal_surface())
                         .border_1()
                         .border_color(colors.border)
                         .shadow_lg()
                         .occlude()
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            if this.state.instance_picker_open {
-                                this.state.instance_picker_open = false;
-                                this.state.picker_dismissed_at = Some(std::time::Instant::now());
+                            if this.instance_picker_open {
+                                this.instance_picker_open = false;
+                                this.picker_dismissed_at = Some(std::time::Instant::now());
                                 cx.notify();
                             }
                         }))
-                        .child(isolated_scroll_y_box_with_focus_anchor(
-                            "home-version-picker-scroll",
+                        .child(smooth_scroll_y_box_with_focus_anchor(
+                            ("home-version-picker-scroll", page.page_id),
+                            &page.picker_scroll_handle,
                             move |b| b.w_full().h(px(list_h)),
-                            app.home_picker_focus_anchor.clone(),
+                            page.picker_focus_anchor.clone(),
                             div().w_full().flex().flex_col().gap(px(4.)).children(items),
                         )),
                 )

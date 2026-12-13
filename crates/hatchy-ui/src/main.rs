@@ -11,11 +11,14 @@
 pub mod app;
 pub mod assets;
 pub mod components;
+pub mod managers;
 pub mod runtime;
+mod server_runtime;
 pub mod state;
 pub mod theme;
 pub mod tray;
 pub mod views;
+pub mod wallpaper;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -61,20 +64,51 @@ fn attach_window_close_hook(
 ) {
     let active_window_clone = Arc::clone(active_window);
     let app_for_close = app_entity.clone();
+    let quitting = std::cell::Cell::new(false);
     window.on_window_should_close(cx, move |_window, cx| {
         if has_tray {
             if let Ok(mut slot) = active_window_clone.lock() {
                 *slot = None;
             }
-            app_for_close.update(cx, |app, _| app.note_hidden_to_tray());
+            app_for_close.update(cx, |app, cx| app.note_hidden_to_tray(cx));
             // 返回 true 让 GPUI 直接移除窗口（任务栏图标消失、显存释放），
             // App 级托盘循环仍持有 `Entity<HatchyApp>` 强引用，游戏与联机继续后台运行。
             true
+        } else if app_for_close.read(cx).is_servers_busy(cx) {
+            if !quitting.replace(true) {
+                let app = app_for_close.clone();
+                cx.spawn(async move |cx| quit_after_shutdown(&app, cx).await)
+                    .detach();
+            }
+            false
         } else {
             cx.quit();
             true
         }
     });
+}
+
+async fn quit_after_shutdown(app: &Entity<HatchyApp>, cx: &mut gpui_kit::AsyncApp) {
+    let timeout = cx.update(|cx| {
+        let servers_running = app.read(cx).is_servers_busy(cx);
+        let (game, room) = app.update(cx, |app, cx| app.prepare_quit(cx));
+        Duration::from_secs(if servers_running {
+            35
+        } else if game {
+            10
+        } else if room {
+            1
+        } else {
+            0
+        })
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline && !cx.update(|cx| app.read(cx).is_quit_ready(cx)) {
+        cx.background_executor()
+            .timer(Duration::from_millis(100))
+            .await;
+    }
+    let _ = cx.update(|cx| cx.quit());
 }
 
 /// 显示已有主窗口，若主窗口此前已隐藏到系统托盘则重新创建并挂载同一 `HatchyApp` 实体。
@@ -151,6 +185,7 @@ fn normalize_working_dir_for_file_launch(has_open_paths: bool) {
 }
 
 fn main() -> Result<()> {
+    hatchy_core::supervised::handle_worker_mode()?;
     // 优先拦截阶段 2 无头自举更新模式（跳过 GPUI 窗口初始化）
     let startup_notice = match parse_current_startup_action() {
         StartupAction::ApplyUpdate(args) => {
@@ -215,42 +250,7 @@ fn main() -> Result<()> {
                                 );
                             }
                             TrayAction::QuitApp => {
-                                let mut need_wait_game = false;
-                                let mut need_wait_mp = false;
-                                let _ = cx.update(|cx| {
-                                    let (wg, wm) =
-                                        app_holder.update(cx, |app, cx| app.prepare_quit(cx));
-                                    need_wait_game = wg;
-                                    need_wait_mp = wm;
-                                });
-
-                                // 等待游戏与联机会话结束再退出进程（游戏最多等 10 秒覆盖 8 秒超时兜底强杀，仅联机最多等 1 秒）
-                                let max_wait = if need_wait_game {
-                                    Duration::from_secs(10)
-                                } else if need_wait_mp {
-                                    Duration::from_secs(1)
-                                } else {
-                                    Duration::ZERO
-                                };
-                                if !max_wait.is_zero() {
-                                    let deadline = std::time::Instant::now() + max_wait;
-                                    while std::time::Instant::now() < deadline {
-                                        let mut all_done = true;
-                                        let _ = cx.update(|cx| {
-                                            all_done = app_holder.read(cx).is_quit_ready();
-                                        });
-                                        if all_done {
-                                            break;
-                                        }
-                                        cx.background_executor()
-                                            .timer(Duration::from_millis(100))
-                                            .await;
-                                    }
-                                }
-
-                                let _ = cx.update(|cx| {
-                                    cx.quit();
-                                });
+                                quit_after_shutdown(&app_holder, cx).await;
                                 break;
                             }
                         }

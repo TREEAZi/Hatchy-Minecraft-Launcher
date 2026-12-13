@@ -10,12 +10,15 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
+use std::process::Stdio;
 
 use serde::Deserialize;
 use tokio::process::Command;
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::download::control::DownloadControl;
+use crate::download::event::DownloadEvent;
 use crate::download::scheduler::{DownloadScheduler, DownloadTask};
 use crate::download::source::DownloadSource;
 use crate::error::{CoreError, Result};
@@ -146,6 +149,7 @@ pub async fn install_neoforge_or_forge(
     instance_name: &str,
     concurrency: usize,
     control: Option<DownloadControl>,
+    event_tx: Option<mpsc::UnboundedSender<DownloadEvent>>,
 ) -> Result<()> {
     if let Some(ctrl) = &control {
         ctrl.checkpoint().await?;
@@ -337,11 +341,13 @@ pub async fn install_neoforge_or_forge(
         run_client_processors(
             mc_dir,
             mc_version,
+            loader_kind.display_name(),
             &installer_path,
             &extracted_data_dir,
             &client_jar_path,
             &profile,
             control.as_ref(),
+            event_tx.as_ref(),
         )
         .await?;
     }
@@ -355,15 +361,25 @@ pub async fn install_neoforge_or_forge(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_client_processors(
     mc_dir: &Path,
     mc_version: &str,
+    loader_name: &str,
     installer_path: &Path,
     extracted_data_dir: &Path,
     client_jar_path: &Path,
     profile: &InstallProfile,
     control: Option<&DownloadControl>,
+    event_tx: Option<&mpsc::UnboundedSender<DownloadEvent>>,
 ) -> Result<()> {
+    if let Some(tx) = event_tx {
+        let _ = tx.send(DownloadEvent::StageChanged {
+            stage: format!("正在准备执行 {loader_name} 安装器处理器..."),
+            can_pause: false,
+        });
+    }
+
     let java_list = discover_java_installations(None).await;
     let req_major = required_java_major(mc_version, None);
     let java = select_best_java(&java_list, req_major)
@@ -399,14 +415,28 @@ async fn run_client_processors(
     }
 
     let sep = if cfg!(windows) { ";" } else { ":" };
+    let client_processors: Vec<&ProfileProcessor> = profile
+        .processors
+        .iter()
+        .filter(|p| p.sides.is_empty() || p.sides.iter().any(|s| s == "client"))
+        .collect();
+    let total_procs = client_processors.len();
 
-    for (idx, proc_item) in profile.processors.iter().enumerate() {
-        if let Some(ctrl) = control {
-            ctrl.checkpoint().await?;
+    for (idx, proc_item) in client_processors.into_iter().enumerate() {
+        if let Some(ctrl) = control
+            && ctrl.is_cancelled()
+        {
+            return Err(CoreError::Cancelled);
         }
-        // 仅执行包含 client 或未声明 sides 的处理器
-        if !proc_item.sides.is_empty() && !proc_item.sides.iter().any(|s| s == "client") {
-            continue;
+        if let Some(tx) = event_tx {
+            let _ = tx.send(DownloadEvent::StageChanged {
+                stage: format!(
+                    "正在运行 {loader_name} 安装器处理器 ({}/{})...",
+                    idx + 1,
+                    total_procs
+                ),
+                can_pause: false,
+            });
         }
 
         let jar_rel = maven_coordinate_to_path(&proc_item.jar).ok_or_else(|| {
@@ -435,7 +465,11 @@ async fn run_client_processors(
 
         debug!(step = idx + 1, jar = %proc_item.jar, "正在执行 Forge/NeoForge Processor");
         let mut cmd = Command::new(&java.path);
-        cmd.args(&args).current_dir(mc_dir);
+        cmd.args(&args)
+            .current_dir(mc_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         #[cfg(windows)]
         {
@@ -443,18 +477,59 @@ async fn run_client_processors(
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let output = cmd
-            .output()
-            .await
-            .map_err(|e| CoreError::Loader(format!("执行处理器 {} 失败: {e}", proc_item.jar)))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| CoreError::Loader(format!("启动处理器 {} 失败: {e}", proc_item.jar)))?;
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        // 异步排空 stdout/stderr 避免子进程管道满阻塞，同时保留 child 可变引用供取消分支立即 kill
+        let stdout_task = child.stdout.take().map(|mut out| {
+            tokio::spawn(async move {
+                let mut sink = tokio::io::sink();
+                let _ = tokio::io::copy(&mut out, &mut sink).await;
+            })
+        });
+        let stderr_task = child.stderr.take().map(|mut err| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut err, &mut buf).await;
+                buf
+            })
+        });
+
+        let status = if let Some(ctrl) = control {
+            tokio::select! {
+                biased;
+                _ = ctrl.wait_cancelled() => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(CoreError::Cancelled);
+                }
+                res = child.wait() => {
+                    res.map_err(|e| CoreError::Loader(format!("执行处理器 {} 失败: {e}", proc_item.jar)))?
+                }
+            }
+        } else {
+            child
+                .wait()
+                .await
+                .map_err(|e| CoreError::Loader(format!("执行处理器 {} 失败: {e}", proc_item.jar)))?
+        };
+
+        if let Some(t) = stdout_task {
+            let _ = t.await;
+        }
+        let stderr_bytes = match stderr_task {
+            Some(t) => t.await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
             warn!(jar = %proc_item.jar, stderr = %stderr, "Processor 返回非零状态");
             return Err(CoreError::Loader(format!(
                 "处理器 {} 执行失败 (code {:?}): {}",
                 proc_item.jar,
-                output.status.code(),
+                status.code(),
                 stderr.lines().take(6).collect::<Vec<_>>().join(" | ")
             )));
         }

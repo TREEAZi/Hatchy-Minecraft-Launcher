@@ -226,6 +226,7 @@ pub async fn install_instance_with_loader(
                     &safe_name,
                     concurrency,
                     control.clone(),
+                    event_tx.clone(),
                 )
                 .await?;
                 if let Some(ctrl) = &control {

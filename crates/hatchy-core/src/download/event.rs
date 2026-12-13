@@ -53,4 +53,11 @@ pub enum DownloadEvent {
         /// 涉及的总字节数
         total_bytes: u64,
     },
+    /// 安装子阶段状态变更（如进入无法暂停的外部安装器/处理器执行环节）
+    StageChanged {
+        /// 阶段中文说明
+        stage: String,
+        /// 当前阶段是否支持暂停（外部 Java 处理器/安装器执行期间为 `false`）
+        can_pause: bool,
+    },
 }

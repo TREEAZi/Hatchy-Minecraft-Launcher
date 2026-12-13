@@ -32,6 +32,8 @@ struct SmoothScrollState {
     last_triggered_max_scroll: Option<f32>,
     /// 最近一次已处理的外部回顶复位序号（变化时立即刹停惯性并重置至 `y = 0`）
     last_reset_epoch: u64,
+    /// 最近一次已处理的平滑滚底请求序号（变化时以 120fps 指数阻尼平滑过渡到底部）
+    last_bottom_epoch: u64,
 }
 
 impl Default for SmoothScrollState {
@@ -45,6 +47,7 @@ impl Default for SmoothScrollState {
             animating: false,
             last_triggered_max_scroll: None,
             last_reset_epoch: 0,
+            last_bottom_epoch: 0,
         }
     }
 }
@@ -189,6 +192,7 @@ struct SmoothWheelDriver<H: ScrollbarHandle + Clone> {
     on_reach_bottom: Option<ReachBottomCallback>,
     focus_anchor: Option<SmoothFocusAnchor>,
     reset_epoch: u64,
+    scroll_bottom_epoch: u64,
     child: AnyElement,
 }
 
@@ -200,6 +204,7 @@ impl<H: ScrollbarHandle + Clone> SmoothWheelDriver<H> {
             on_reach_bottom: None,
             focus_anchor: None,
             reset_epoch: 0,
+            scroll_bottom_epoch: 0,
             child: child.into_any_element(),
         }
     }
@@ -216,6 +221,11 @@ impl<H: ScrollbarHandle + Clone> SmoothWheelDriver<H> {
 
     fn with_reset_epoch(mut self, reset_epoch: u64) -> Self {
         self.reset_epoch = reset_epoch;
+        self
+    }
+
+    fn with_scroll_bottom_epoch(mut self, scroll_bottom_epoch: u64) -> Self {
+        self.scroll_bottom_epoch = scroll_bottom_epoch;
         self
     }
 }
@@ -334,6 +344,37 @@ impl<H: ScrollbarHandle + Clone> Element for SmoothWheelDriver<H> {
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         self.child.prepaint(window, cx);
+
+        // 检测外部平滑滚底请求（如点击「回到底部」或控制台发送指令），在子元素完成最新布局后
+        // 以 120fps 指数阻尼曲线平滑过渡到最新底部位置
+        {
+            let mut st = state.borrow_mut();
+            if st.last_bottom_epoch != self.scroll_bottom_epoch {
+                st.last_bottom_epoch = self.scroll_bottom_epoch;
+                let max_scroll = max_scroll_px(&self.handle);
+                let target_y = -max_scroll;
+                let offset = self.handle.offset();
+                let actual_y: f32 = offset.y.into();
+                if cx.reduce_motion() || (target_y - actual_y).abs() <= 0.5 {
+                    self.handle.set_offset(point(offset.x, px(target_y)));
+                    st.current_y = target_y;
+                    st.target_y = target_y;
+                    st.last_written_y = target_y;
+                    st.animating = false;
+                    st.last_frame = None;
+                } else {
+                    if !st.animating {
+                        st.current_y = actual_y;
+                        st.last_written_y = actual_y;
+                        st.last_frame = Some(Instant::now());
+                    }
+                    st.target_y = target_y;
+                    st.damping = 11.5;
+                    st.animating = true;
+                    window.request_animation_frame();
+                }
+            }
+        }
 
         // 若有活跃的平滑聚焦锚点，在子元素完成最新布局测量后精准计算目标偏移并启动/更新定位
         if let Some(anchor) = &self.focus_anchor
@@ -659,6 +700,174 @@ pub fn isolated_scroll_y_box_with_focus_anchor(
     }
 }
 
+/// 使用调用方页面自有 `ScrollHandle` 的平滑滚动容器包装器。
+///
+/// 与 `PersistentSmoothScroll` 不同，本组件不向 `Window` 缓存 `ScrollHandle`，
+/// 滚动句柄生命周期严格绑定到所属页面视图实体：页面销毁即释放，页面重建即归零。
+#[derive(gpui_kit::IntoElement)]
+struct OwnedSmoothScroll {
+    id: ElementId,
+    handle: ScrollHandle,
+    box_style: Option<Box<dyn FnOnce(Div) -> Div>>,
+    on_reach_bottom: Option<ReachBottomCallback>,
+    focus_anchor: Option<SmoothFocusAnchor>,
+    reset_epoch: u64,
+    content: AnyElement,
+}
+
+impl gpui_kit::RenderOnce for OwnedSmoothScroll {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let handle = self.handle;
+        let area_id = (self.id.clone(), "owned-smooth-area");
+        let driver_id = (self.id.clone(), "owned-smooth-driver");
+        let wrap_id = (self.id, "owned-smooth-wrap");
+
+        let scroll_area = div()
+            .id(area_id)
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&handle)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .pr(px(10.))
+                    .child(self.content),
+            );
+
+        let inner = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .size_full()
+            .overflow_hidden()
+            .child(scroll_area)
+            .vertical_scrollbar(&handle);
+
+        let driven = SmoothWheelDriver::new(driver_id, handle, inner)
+            .with_reach_bottom(self.on_reach_bottom)
+            .with_focus_anchor(self.focus_anchor)
+            .with_reset_epoch(self.reset_epoch);
+
+        let outer = match self.box_style {
+            Some(f) => f(div()),
+            None => div().flex_1().min_h(px(0.)).w_full().h_full(),
+        };
+
+        outer
+            .id(wrap_id)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(driven)
+    }
+}
+
+/// 使用页面自有 `ScrollHandle` 的平滑滚动容器（占满剩余高度，页面重建即归零）。
+pub fn smooth_scroll_y(
+    id: impl Into<ElementId>,
+    handle: &ScrollHandle,
+    content: impl IntoElement,
+) -> impl IntoElement {
+    smooth_scroll_y_with_reset(id, handle, 0, content)
+}
+
+/// 使用页面自有 `ScrollHandle` 且支持外部回顶复位序号的平滑滚动容器。
+pub fn smooth_scroll_y_with_reset(
+    id: impl Into<ElementId>,
+    handle: &ScrollHandle,
+    reset_epoch: u64,
+    content: impl IntoElement,
+) -> impl IntoElement {
+    OwnedSmoothScroll {
+        id: id.into(),
+        handle: handle.clone(),
+        box_style: None,
+        on_reach_bottom: None,
+        focus_anchor: None,
+        reset_epoch,
+        content: content.into_any_element(),
+    }
+}
+
+/// 使用页面自有 `ScrollHandle` 且带可控平滑聚焦锚点的滚动容器。
+pub fn smooth_scroll_y_with_focus_anchor(
+    id: impl Into<ElementId>,
+    handle: &ScrollHandle,
+    focus_anchor: SmoothFocusAnchor,
+    content: impl IntoElement,
+) -> impl IntoElement {
+    OwnedSmoothScroll {
+        id: id.into(),
+        handle: handle.clone(),
+        box_style: None,
+        on_reach_bottom: None,
+        focus_anchor: Some(focus_anchor),
+        reset_epoch: 0,
+        content: content.into_any_element(),
+    }
+}
+
+/// 使用页面自有 `ScrollHandle`、支持触底回调与回顶复位的滚动容器。
+pub fn smooth_scroll_y_with_reach_bottom_and_reset(
+    id: impl Into<ElementId>,
+    handle: &ScrollHandle,
+    reset_epoch: u64,
+    on_reach_bottom: impl Fn(&mut App) + 'static,
+    content: impl IntoElement,
+) -> impl IntoElement {
+    OwnedSmoothScroll {
+        id: id.into(),
+        handle: handle.clone(),
+        box_style: None,
+        on_reach_bottom: Some(Box::new(on_reach_bottom)),
+        focus_anchor: None,
+        reset_epoch,
+        content: content.into_any_element(),
+    }
+}
+
+/// 使用页面自有 `ScrollHandle` 的定高 / 限高平滑滚动容器。
+pub fn smooth_scroll_y_box(
+    id: impl Into<ElementId>,
+    handle: &ScrollHandle,
+    configure_box: impl FnOnce(Div) -> Div + 'static,
+    content: impl IntoElement,
+) -> impl IntoElement {
+    OwnedSmoothScroll {
+        id: id.into(),
+        handle: handle.clone(),
+        box_style: Some(Box::new(configure_box)),
+        on_reach_bottom: None,
+        focus_anchor: None,
+        reset_epoch: 0,
+        content: content.into_any_element(),
+    }
+}
+
+/// 使用页面自有 `ScrollHandle` 且带聚焦锚点的定高 / 限高平滑滚动容器。
+pub fn smooth_scroll_y_box_with_focus_anchor(
+    id: impl Into<ElementId>,
+    handle: &ScrollHandle,
+    configure_box: impl FnOnce(Div) -> Div + 'static,
+    focus_anchor: SmoothFocusAnchor,
+    content: impl IntoElement,
+) -> impl IntoElement {
+    OwnedSmoothScroll {
+        id: id.into(),
+        handle: handle.clone(),
+        box_style: Some(Box::new(configure_box)),
+        on_reach_bottom: None,
+        focus_anchor: Some(focus_anchor),
+        reset_epoch: 0,
+        content: content.into_any_element(),
+    }
+}
+
 /// 为 `uniform_list` 虚拟列表包裹 120fps 平滑阻尼滚轮动画 + 原生垂直滚动条 + 防嵌套滚动穿透。
 pub fn smooth_uniform_list_wrap<H: ScrollbarHandle + Clone>(
     id: impl Into<ElementId>,
@@ -685,4 +894,23 @@ pub fn smooth_uniform_list_wrap_with_reset<H: ScrollbarHandle + Clone>(
 
     SmoothWheelDriver::new((base_id, "ul-smooth-driver"), handle.clone(), inner)
         .with_reset_epoch(reset_epoch)
+}
+
+/// 为 `uniform_list` 虚拟列表包裹平滑滚动与平滑滚底过渡能力（`scroll_bottom_epoch` 递增时以指数阻尼平滑滑到底部）。
+pub fn smooth_uniform_list_wrap_with_bottom<H: ScrollbarHandle + Clone>(
+    id: impl Into<ElementId>,
+    handle: &H,
+    scroll_bottom_epoch: u64,
+    list: impl IntoElement,
+) -> impl IntoElement {
+    let base_id: ElementId = id.into();
+    let inner = div()
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .child(list)
+        .vertical_scrollbar(handle);
+
+    SmoothWheelDriver::new((base_id, "ul-smooth-driver"), handle.clone(), inner)
+        .with_scroll_bottom_epoch(scroll_bottom_epoch)
 }

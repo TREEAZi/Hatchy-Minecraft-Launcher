@@ -1,47 +1,276 @@
-//! 启动器设置视图（Phase 3 完整实现）。
+//! 启动器设置独立页面视图 `SettingsPage`。
 //!
-//! 功能（所有改动自动持久化至 `.hatchy/config.toml`）：
-//! - 外观与主题热切换（蛋壳奶白 / 暖巢炭黑）
-//! - 内存分配滑块（`Slider`：`1024 MB ~ 16384 MB`，步进 `512 MB`）+ 常用档位按钮
-//! - Java 运行时选择（自动匹配 / 本机扫描列表点选 / 手动浏览系统文件选择 `java.exe`）
-//! - 下载镜像源（BMCLAPI / Mojang 官方）与并发数调节（`8 / 16 / 32 / 64 / 128`）
+//! 每次切换进入设置页均重新实例化：
+//! - 未保存的代理输入框草稿自动回退至磁盘已持久化配置；
+//! - 自有 `ScrollHandle` / `FocusHandle` 随页面重建，滚动位置自动归零；
+//! - 通过 `cx.observe(&store)` 感知 2 秒后台内存刷新与 Java 下载 / 自动更新状态，非拖动期间平滑同步滑块上限。
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::Input;
-use gpui_kit::component::slider::Slider;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _, px,
-    relative,
+    AnyElement, AppContext as _, Context, Entity, EventEmitter, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
+    StatefulInteractiveElement as _, Styled, Subscription, Window, div,
+    prelude::FluentBuilder as _, px, relative,
 };
 use hatchy_core::instance::SharedResourceKind;
 use hatchy_storage::{DownloadMirror, IconPack, ThemeMode};
 
-use crate::app::HatchyApp;
 use crate::components::motion::{
     SegmentedItem, SegmentedStyle, animated_ratio, animated_switch_pill, loading_spinner,
     sliding_segmented_bar,
 };
 use crate::components::pixel_art::pixel_chick_logo;
-use crate::components::scroll_box::isolated_scroll_y;
+use crate::components::scroll_box::smooth_scroll_y;
+use crate::managers::{AppStore, NavAction, next_page_instance_id};
 use crate::state::AppUpdateState;
 use crate::theme::{HatchyColors, hex};
 
-/// 渲染启动器设置页。
-pub fn render_settings_view(
-    app: &HatchyApp,
-    window: &mut Window,
-    cx: &mut Context<HatchyApp>,
-) -> impl IntoElement {
-    let colors = app.state.colors();
-    let current_theme = app.state.config.theme;
-    let active_custom_theme = app.state.active_custom_theme().map(|t| t.name.clone());
-    let custom_themes = &app.state.custom_themes;
-    let current_icon_pack = app.state.config.icon_pack;
-    let current_mem = app.state.config.max_memory_mb;
+/// 启动器设置独立页面视图实体。
+pub struct SettingsPage {
+    page_id: u64,
+    store: Entity<AppStore>,
+    focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
+    proxy_url_input: Entity<InputState>,
+    memory_slider: Entity<SliderState>,
+    _memory_slider_sub: Subscription,
+    wallpaper_blur_slider: Entity<SliderState>,
+    wallpaper_overlay_slider: Entity<SliderState>,
+    dragging_memory_slider: bool,
+    last_slider_max_mb: u32,
+    last_mem_epoch: u64,
+    _subscriptions: Vec<Subscription>,
+}
 
-    let sys_mem = app.state.system_memory;
+impl EventEmitter<NavAction> for SettingsPage {}
+
+impl SettingsPage {
+    pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // 进入设置页时刷新自定义主题列表与实时物理内存
+        store.update(cx, |s, cx| {
+            s.refresh_custom_themes_on_settings_enter(window, cx);
+            s.refresh_system_memory_now(false, cx);
+        });
+
+        let (
+            init_proxy,
+            alloc_max_mb,
+            init_mem_mb,
+            init_mem_epoch,
+            init_wp_blur,
+            init_wp_overlay,
+        ) = {
+            let s = store.read(cx);
+            let max_mb = s.state.system_memory.allocatable_max_mb();
+            (
+                s.state.config.proxy_url.clone().unwrap_or_default(),
+                max_mb,
+                s.state.config.max_memory_mb.clamp(1024, max_mb),
+                s.memory_refresh_epoch,
+                s.state.config.wallpaper.blur_intensity.clamp(0.0, 1.0),
+                s.state.config.wallpaper.overlay_opacity.clamp(0.0, 0.85),
+            )
+        };
+
+        let proxy_url_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx)
+                .placeholder("例如 http://127.0.0.1:7890（留空则直连）");
+            if !init_proxy.is_empty() {
+                input.set_value(&init_proxy, window, cx);
+            }
+            input
+        });
+
+        let memory_slider = cx.new(|_| {
+            SliderState::new()
+                .min(1024.0)
+                .max(alloc_max_mb as f32)
+                .step(256.0)
+                .default_value(init_mem_mb as f32)
+        });
+        let memory_slider_sub = Self::bind_memory_slider(&memory_slider, cx);
+
+        let wallpaper_blur_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1.0)
+                .step(0.01)
+                .default_value(init_wp_blur)
+        });
+        let sub_wp_blur = cx.subscribe(&wallpaper_blur_slider, |this, _, event: &SliderEvent, cx| {
+            match event {
+                SliderEvent::Change(val) => {
+                    let v = val.end().clamp(0.0, 1.0);
+                    this.store.update(cx, |s, cx| s.preview_wallpaper_blur(v, cx));
+                }
+                SliderEvent::Release(val) => {
+                    let v = val.end().clamp(0.0, 1.0);
+                    this.store.update(cx, |s, cx| {
+                        s.preview_wallpaper_blur(v, cx);
+                        s.commit_wallpaper_sliders_debounced(cx);
+                    });
+                }
+            }
+        });
+
+        let wallpaper_overlay_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(0.85)
+                .step(0.01)
+                .default_value(init_wp_overlay)
+        });
+        let sub_wp_overlay =
+            cx.subscribe(&wallpaper_overlay_slider, |this, _, event: &SliderEvent, cx| {
+                match event {
+                    SliderEvent::Change(val) => {
+                        let v = val.end().clamp(0.0, 0.85);
+                        this.store
+                            .update(cx, |s, cx| s.preview_wallpaper_overlay(v, cx));
+                    }
+                    SliderEvent::Release(val) => {
+                        let v = val.end().clamp(0.0, 0.85);
+                        this.store.update(cx, |s, cx| {
+                            s.preview_wallpaper_overlay(v, cx);
+                            s.commit_wallpaper_sliders_debounced(cx);
+                        });
+                    }
+                }
+            });
+
+        let sub_store = cx.observe(&store, |this, store, cx| {
+            let (epoch, new_max) = {
+                let s = store.read(cx);
+                (
+                    s.memory_refresh_epoch,
+                    s.state.system_memory.allocatable_max_mb(),
+                )
+            };
+            if epoch != this.last_mem_epoch {
+                this.last_mem_epoch = epoch;
+                if !this.dragging_memory_slider && new_max != this.last_slider_max_mb {
+                    this.rebuild_memory_slider(cx);
+                }
+            }
+            cx.notify();
+        });
+
+        Self {
+            page_id: next_page_instance_id(),
+            store,
+            focus_handle: cx.focus_handle(),
+            scroll_handle: ScrollHandle::new(),
+            proxy_url_input,
+            memory_slider,
+            _memory_slider_sub: memory_slider_sub,
+            wallpaper_blur_slider,
+            wallpaper_overlay_slider,
+            dragging_memory_slider: false,
+            last_slider_max_mb: alloc_max_mb,
+            last_mem_epoch: init_mem_epoch,
+            _subscriptions: vec![sub_store, sub_wp_blur, sub_wp_overlay],
+        }
+    }
+
+    fn bind_memory_slider(slider: &Entity<SliderState>, cx: &mut Context<Self>) -> Subscription {
+        cx.subscribe(slider, |this, _, event: &SliderEvent, cx| {
+            let max_mb = this.store.read(cx).state.system_memory.allocatable_max_mb();
+            match event {
+                SliderEvent::Change(val) => {
+                    this.dragging_memory_slider = true;
+                    let mb = (val.end().round() as u32).clamp(1024, max_mb);
+                    if this.store.read(cx).state.config.max_memory_mb != mb {
+                        this.store.update(cx, |s, cx| {
+                            s.set_memory_mb(mb, true, cx);
+                        });
+                    }
+                }
+                SliderEvent::Release(val) => {
+                    this.dragging_memory_slider = false;
+                    let mb = (val.end().round() as u32).clamp(1024, max_mb);
+                    this.store.update(cx, |s, cx| {
+                        s.set_memory_mb(mb, false, cx);
+                    });
+                    if max_mb != this.last_slider_max_mb {
+                        this.rebuild_memory_slider(cx);
+                    }
+                }
+            }
+        })
+    }
+
+    fn rebuild_memory_slider(&mut self, cx: &mut Context<Self>) {
+        let (max_mb, current_mb) = {
+            let s = self.store.read(cx);
+            let max = s.state.system_memory.allocatable_max_mb();
+            (max, s.state.config.max_memory_mb.clamp(1024, max))
+        };
+        let slider = cx.new(|_| {
+            SliderState::new()
+                .min(1024.0)
+                .max(max_mb as f32)
+                .step(256.0)
+                .default_value(current_mb as f32)
+        });
+        self._memory_slider_sub = Self::bind_memory_slider(&slider, cx);
+        self.memory_slider = slider;
+        self.last_slider_max_mb = max_mb;
+    }
+
+    fn set_memory_preset(&mut self, mb: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let clamped = self.store.update(cx, |s, cx| s.set_memory_mb(mb, false, cx));
+        self.memory_slider.update(cx, |slider, cx| {
+            slider.set_value(clamped as f32, window, cx);
+        });
+    }
+
+    fn save_proxy_url(&mut self, cx: &mut Context<Self>) {
+        let raw = self.proxy_url_input.read(cx).value().to_string();
+        self.store
+            .update(cx, |s, cx| s.save_proxy_url(raw, cx));
+    }
+
+    fn clear_proxy_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.proxy_url_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.store.update(cx, |s, cx| s.clear_proxy_url(cx));
+    }
+
+    fn test_proxy_connectivity(&mut self, cx: &mut Context<Self>) {
+        let raw = self.proxy_url_input.read(cx).value().to_string();
+        self.store
+            .update(cx, |s, cx| s.test_proxy_connectivity(raw, cx));
+    }
+}
+
+impl Render for SettingsPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        render_settings_view(self, window, cx)
+    }
+}
+
+/// 渲染启动器设置页。
+fn render_settings_view(
+    page: &SettingsPage,
+    window: &mut Window,
+    cx: &mut Context<SettingsPage>,
+) -> impl IntoElement {
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
+    let current_theme = store.state.config.theme;
+    let active_custom_theme = store.state.active_custom_theme().map(|t| t.name.clone());
+    let custom_themes = store.state.custom_themes.clone();
+    let current_icon_pack = store.state.config.icon_pack;
+    let current_mem = store.state.config.max_memory_mb;
+    let reduce_motion = store.state.config.reduce_motion;
+    let proxy_url_opt = store.state.config.proxy_url.clone();
+    let testing_proxy = store.state.testing_proxy;
+
+    let sys_mem = store.state.system_memory;
     let total_mem_mb = sys_mem.total_mb.max(1024);
     let used_mem_mb = sys_mem.used_mb.min(total_mem_mb);
     let alloc_max_mb = sys_mem.allocatable_max_mb();
@@ -53,11 +282,11 @@ pub fn render_settings_view(
     let smooth_alloc_ratio = animated_ratio("settings-mem-alloc-ratio", alloc_ratio, window, cx);
 
     let on_toggle_motion = cx.listener(|this, _, _, cx| {
-        this.toggle_reduce_motion(cx);
+        this.store.update(cx, |s, cx| s.toggle_reduce_motion(cx));
     });
     let reduce_motion_switch = animated_switch_pill(
         "settings-toggle-reduce-motion",
-        !app.state.config.reduce_motion,
+        !reduce_motion,
         "已开启",
         "减弱动效",
         &colors,
@@ -67,174 +296,271 @@ pub fn render_settings_view(
     );
 
     // 独立子函数构建重型卡片（各自独立栈帧、用完即释放，彻底避免 Debug 下单函数巨栈）
-    let java_card = render_java_settings_card(app, window, cx);
-    let download_card = render_download_settings_card(app, window, cx);
-    let shared_resources_card = render_shared_resources_card(app, window, cx);
-    let launcher_logs_card = render_launcher_logs_card(app, cx);
-    let about_update_card = render_about_update_card(app, window, cx);
+    let wallpaper_card = render_wallpaper_settings_card(page, window, cx);
+    let java_card = render_java_settings_card(page, window, cx);
+    let download_card = render_download_settings_card(page, window, cx);
+    let shared_resources_card = render_shared_resources_card(page, window, cx);
+    let launcher_logs_card = render_launcher_logs_card(page, cx);
+    let about_update_card = render_about_update_card(page, window, cx);
 
     let mem_presets: Vec<u32> = [2048u32, 4096, 6144, 8192, 12288, 16384]
         .into_iter()
         .filter(|&mb| mb <= alloc_max_mb)
         .collect();
 
-    isolated_scroll_y(
-        "settings-scroll-container",
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-        .child(
+    div()
+        .id(("settings-page-root", page.page_id))
+        .track_focus(&page.focus_handle)
+        .size_full()
+        .child(smooth_scroll_y(
+            ("settings-scroll-container", page.page_id),
+            &page.scroll_handle,
             div()
-                .flex()
-                .flex_row()
-                .items_baseline()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(18.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(colors.text)
-                        .child("启动器设置"),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(colors.muted)
-                        .child("配置自动保存至 .hatchy/config.toml"),
-                ),
-        )
-        // === 1. 外观与主题 ===
-        .child(
-            div()
-                .p(px(15.))
-                .rounded(px(14.))
-                .bg(colors.card)
-                .border_1()
-                .border_color(colors.border)
+                .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(colors.text)
-                        .child("外观与主题"),
-                )
+                .gap(px(12.))
                 .child(
                     div()
                         .flex()
                         .flex_row()
-                        .items_center()
+                        .items_baseline()
                         .justify_between()
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(colors.text)
+                                .child("启动器设置"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
                                 .text_color(colors.muted)
-                                .child("配色风格"),
+                                .child("配置自动保存至 .hatchy/config.toml"),
+                        ),
+                )
+                // === 1. 外观与主题 ===
+                .child(
+                    div()
+                        .p(px(15.))
+                        .rounded(px(14.))
+                        .bg(colors.card)
+                        .border_1()
+                        .border_color(colors.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(colors.text)
+                                .child("外观与主题"),
                         )
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
-                                .gap(px(8.))
+                                .items_center()
+                                .justify_between()
                                 .child(
                                     div()
-                                        .id("settings-theme-light")
-                                        .px(px(12.))
-                                        .py(px(6.))
-                                        .rounded(px(9.))
-                                        .bg(hex(0xFCFBF7))
-                                        .text_color(hex(0x292524))
-                                        .border_1()
-                                        .border_color(
-                                            if active_custom_theme.is_none()
-                                                && current_theme == ThemeMode::Light
-                                            {
-                                                colors.accent
-                                            } else {
-                                                hex(0xE7E1D3)
-                                            },
-                                        )
                                         .text_size(px(12.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.set_theme(ThemeMode::Light, window, cx);
-                                        }))
-                                        .child("蛋壳奶白"),
+                                        .text_color(colors.muted)
+                                        .child("配色风格"),
                                 )
                                 .child(
                                     div()
-                                        .id("settings-theme-dark")
-                                        .px(px(12.))
-                                        .py(px(6.))
-                                        .rounded(px(9.))
-                                        .bg(hex(0x181715))
-                                        .text_color(hex(0xF5F2EB))
-                                        .border_1()
-                                        .border_color(
-                                            if active_custom_theme.is_none()
-                                                && current_theme == ThemeMode::Dark
-                                            {
-                                                colors.accent
-                                            } else {
-                                                hex(0x36322C)
-                                            },
-                                        )
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.set_theme(ThemeMode::Dark, window, cx);
-                                        }))
-                                        .child("暖巢炭黑"),
-                                ),
-                        ),
-                )
-                .when(!custom_themes.is_empty(), |card| {
-                    card.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(12.))
-                                    .text_color(colors.muted)
-                                    .child("自定义主题"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .justify_end()
-                                    .gap(px(8.))
-                                    .children(custom_themes.iter().enumerate().map(
-                                        |(idx, spec)| {
-                                            let preview = HatchyColors::from_custom_theme(spec);
-                                            let is_selected = active_custom_theme.as_deref()
-                                                == Some(spec.name.as_str());
-                                            let theme_name = spec.name.clone();
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(8.))
+                                        .child(
                                             div()
-                                                .id(("settings-custom-theme", idx))
+                                                .id("settings-theme-light")
                                                 .px(px(12.))
                                                 .py(px(6.))
                                                 .rounded(px(9.))
-                                                .bg(preview.bg)
-                                                .text_color(preview.text)
+                                                .bg(hex(0xFCFBF7))
+                                                .text_color(hex(0x292524))
                                                 .border_1()
-                                                .border_color(if is_selected {
-                                                    colors.accent
+                                                .border_color(
+                                                    if active_custom_theme.is_none()
+                                                        && current_theme == ThemeMode::Light
+                                                    {
+                                                        colors.accent
+                                                    } else {
+                                                        hex(0xE7E1D3)
+                                                    },
+                                                )
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.store.update(cx, |s, cx| {
+                                                        s.set_theme(ThemeMode::Light, window, cx);
+                                                    });
+                                                }))
+                                                .child("蛋壳奶白"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("settings-theme-dark")
+                                                .px(px(12.))
+                                                .py(px(6.))
+                                                .rounded(px(9.))
+                                                .bg(hex(0x181715))
+                                                .text_color(hex(0xF5F2EB))
+                                                .border_1()
+                                                .border_color(
+                                                    if active_custom_theme.is_none()
+                                                        && current_theme == ThemeMode::Dark
+                                                    {
+                                                        colors.accent
+                                                    } else {
+                                                        hex(0x36322C)
+                                                    },
+                                                )
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.store.update(cx, |s, cx| {
+                                                        s.set_theme(ThemeMode::Dark, window, cx);
+                                                    });
+                                                }))
+                                                .child("暖巢炭黑"),
+                                        ),
+                                ),
+                        )
+                        .when(!custom_themes.is_empty(), |card| {
+                            card.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(12.))
+                                            .text_color(colors.muted)
+                                            .child("自定义主题"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .justify_end()
+                                            .gap(px(8.))
+                                            .children(custom_themes.into_iter().enumerate().map(
+                                                |(idx, spec)| {
+                                                    let preview =
+                                                        HatchyColors::from_custom_theme(&spec);
+                                                    let is_selected =
+                                                        active_custom_theme.as_deref()
+                                                            == Some(spec.name.as_str());
+                                                    let theme_name = spec.name.clone();
+                                                    div()
+                                                        .id(("settings-custom-theme", idx))
+                                                        .px(px(12.))
+                                                        .py(px(6.))
+                                                        .rounded(px(9.))
+                                                        .bg(preview.bg)
+                                                        .text_color(preview.text)
+                                                        .border_1()
+                                                        .border_color(if is_selected {
+                                                            colors.accent
+                                                        } else {
+                                                            preview.border
+                                                        })
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .text_size(px(12.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.store.update(cx, |s, cx| {
+                                                                    s.set_custom_theme(
+                                                                        theme_name.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .w(px(8.))
+                                                                .h(px(8.))
+                                                                .rounded_full()
+                                                                .bg(preview.accent),
+                                                        )
+                                                        .child(spec.name)
+                                                },
+                                            )),
+                                    ),
+                            )
+                        })
+                        .child(div().w_full().h(px(1.)).bg(colors.border))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(colors.text)
+                                                .child("图标组"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(colors.muted)
+                                                .child("切换标题栏、左下角小鸡、启动按钮与后台托盘的像素图标组，方便实时对比"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .id("settings-icon-pack-new")
+                                                .px(px(10.))
+                                                .py(px(5.))
+                                                .rounded(px(9.))
+                                                .bg(if current_icon_pack == IconPack::New {
+                                                    colors.accent_soft
                                                 } else {
-                                                    preview.border
+                                                    colors.sidebar
                                                 })
+                                                .text_color(colors.text)
+                                                .border_1()
+                                                .border_color(
+                                                    if current_icon_pack == IconPack::New {
+                                                        colors.accent
+                                                    } else {
+                                                        colors.border
+                                                    },
+                                                )
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
@@ -242,400 +568,259 @@ pub fn render_settings_view(
                                                 .text_size(px(12.))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .cursor_pointer()
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.set_custom_theme(
-                                                            theme_name.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
+                                                .hover(|s| s.bg(colors.card_hover))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.store.update(cx, |s, cx| {
+                                                        s.set_icon_pack(IconPack::New, cx);
+                                                    });
+                                                }))
+                                                .child(pixel_chick_logo(IconPack::New, 18.0))
+                                                .child("新版图标"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("settings-icon-pack-legacy")
+                                                .px(px(10.))
+                                                .py(px(5.))
+                                                .rounded(px(9.))
+                                                .bg(if current_icon_pack == IconPack::Legacy {
+                                                    colors.accent_soft
+                                                } else {
+                                                    colors.sidebar
+                                                })
+                                                .text_color(colors.text)
+                                                .border_1()
+                                                .border_color(
+                                                    if current_icon_pack == IconPack::Legacy {
+                                                        colors.accent
+                                                    } else {
+                                                        colors.border
                                                     },
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .w(px(8.))
-                                                        .h(px(8.))
-                                                        .rounded_full()
-                                                        .bg(preview.accent),
                                                 )
-                                                .child(spec.name.clone())
-                                        },
-                                    )),
-                            ),
-                    )
-                })
-                .child(div().w_full().h(px(1.)).bg(colors.border))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.text)
-                                        .child("图标组"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(colors.muted)
-                                        .child("切换标题栏、左下角小鸡、启动按钮与后台托盘的像素图标组，方便实时对比"),
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(colors.card_hover))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.store.update(cx, |s, cx| {
+                                                        s.set_icon_pack(IconPack::Legacy, cx);
+                                                    });
+                                                }))
+                                                .child(pixel_chick_logo(IconPack::Legacy, 18.0))
+                                                .child("旧版图标"),
+                                        ),
                                 ),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .id("settings-icon-pack-new")
-                                        .px(px(10.))
-                                        .py(px(5.))
-                                        .rounded(px(9.))
-                                        .bg(if current_icon_pack == IconPack::New {
-                                            colors.accent_soft
-                                        } else {
-                                            colors.sidebar
-                                        })
-                                        .text_color(colors.text)
-                                        .border_1()
-                                        .border_color(if current_icon_pack == IconPack::New {
-                                            colors.accent
-                                        } else {
-                                            colors.border
-                                        })
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(colors.card_hover))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_icon_pack(IconPack::New, cx);
-                                        }))
-                                        .child(pixel_chick_logo(IconPack::New, 18.0))
-                                        .child("新版图标"),
-                                )
-                                .child(
-                                    div()
-                                        .id("settings-icon-pack-legacy")
-                                        .px(px(10.))
-                                        .py(px(5.))
-                                        .rounded(px(9.))
-                                        .bg(if current_icon_pack == IconPack::Legacy {
-                                            colors.accent_soft
-                                        } else {
-                                            colors.sidebar
-                                        })
-                                        .text_color(colors.text)
-                                        .border_1()
-                                        .border_color(if current_icon_pack == IconPack::Legacy {
-                                            colors.accent
-                                        } else {
-                                            colors.border
-                                        })
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(colors.card_hover))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_icon_pack(IconPack::Legacy, cx);
-                                        }))
-                                        .child(pixel_chick_logo(IconPack::Legacy, 18.0))
-                                        .child("旧版图标"),
-                                ),
-                        ),
-                )
-                .child(div().w_full().h(px(1.)).bg(colors.border))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.text)
-                                        .child("界面过渡动画"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(colors.muted)
-                                        .child("关闭后切换页面与展开面板将零帧直出，同时停止微呼吸装饰动画"),
-                                ),
-                        )
-                        .child(reduce_motion_switch),
-                ),
-        )
-        // === 2. 内存分配滑块（-Xmx） ===
-        .child(
-            div()
-                .p(px(15.))
-                .rounded(px(14.))
-                .bg(colors.card)
-                .border_1()
-                .border_color(colors.border)
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(colors.text)
-                                .child("内存分配（-Xmx）"),
-                        )
+                        .child(div().w_full().h(px(1.)).bg(colors.border))
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(8.))
+                                .justify_between()
+                                .gap(px(12.))
                                 .child(
                                     div()
-                                        .text_size(px(13.))
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(colors.text)
+                                                .child("界面过渡动画"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(colors.muted)
+                                                .child("关闭后切换页面与展开面板将零帧直出，同时停止微呼吸装饰动画"),
+                                        ),
+                                )
+                                .child(reduce_motion_switch),
+                        ),
+                )
+                // === 1.5 自定义壁纸 ===
+                .child(wallpaper_card)
+                // === 2. 内存分配滑块（-Xmx） ===
+                .child(
+                    div()
+                        .p(px(15.))
+                        .rounded(px(14.))
+                        .bg(colors.card)
+                        .border_1()
+                        .border_color(colors.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(colors.text)
-                                        .child(format!(
-                                            "{display_alloc_mb} MB ({:.1} GB)",
-                                            display_alloc_mb as f32 / 1024.0
-                                        )),
+                                        .child("内存分配（-Xmx）"),
                                 )
                                 .child(
                                     div()
-                                        .id("settings-mem-refresh")
-                                        .px(px(7.))
-                                        .py(px(3.))
-                                        .rounded(px(6.))
-                                        .bg(colors.sidebar)
-                                        .border_1()
-                                        .border_color(colors.border)
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(4.))
-                                        .text_size(px(10.5))
-                                        .text_color(colors.muted)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(colors.card_hover).text_color(colors.text))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.refresh_memory_sliders(cx);
-                                        }))
-                                        .child(Icon::new(IconName::RefreshCw).xsmall())
-                                        .child("刷新内存"),
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(colors.text)
+                                                .child(format!(
+                                                    "{display_alloc_mb} MB ({:.1} GB)",
+                                                    display_alloc_mb as f32 / 1024.0
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("settings-mem-refresh")
+                                                .px(px(7.))
+                                                .py(px(3.))
+                                                .rounded(px(6.))
+                                                .bg(colors.sidebar)
+                                                .border_1()
+                                                .border_color(colors.border)
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .text_size(px(10.5))
+                                                .text_color(colors.muted)
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(colors.card_hover).text_color(colors.text)
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.store.update(cx, |s, cx| {
+                                                        s.refresh_system_memory_now(true, cx);
+                                                    });
+                                                    this.rebuild_memory_slider(cx);
+                                                }))
+                                                .child(Icon::new(IconName::RefreshCw).xsmall())
+                                                .child("刷新内存"),
+                                        ),
                                 ),
-                        ),
-                )
-                // 设备已使用 + 将分配内存双段可视化指示条
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.))
+                        )
+                        // 设备已使用 + 将分配内存双段可视化指示条
                         .child(
                             div()
                                 .w_full()
-                                .h(px(10.))
-                                .rounded(px(999.))
-                                .bg(colors.sidebar)
-                                .border_1()
-                                .border_color(colors.border)
-                                .overflow_hidden()
                                 .flex()
-                                .flex_row()
-                                .child(div().h_full().w(relative(smooth_used_ratio)).bg(hex(0x94A3B8)))
-                                .child(div().h_full().w(relative(smooth_alloc_ratio)).bg(colors.accent)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.))
+                                .flex_col()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(10.))
+                                        .rounded(px(999.))
+                                        .bg(colors.sidebar)
+                                        .border_1()
+                                        .border_color(colors.border)
+                                        .overflow_hidden()
+                                        .flex()
+                                        .flex_row()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(smooth_used_ratio))
+                                                .bg(hex(0x94A3B8)),
+                                        )
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(smooth_alloc_ratio))
+                                                .bg(colors.accent),
+                                        ),
+                                )
                                 .child(
                                     div()
                                         .flex()
                                         .flex_row()
                                         .flex_wrap()
                                         .items_center()
-                                        .gap(px(12.))
+                                        .justify_between()
+                                        .gap(px(8.))
                                         .child(
                                             div()
                                                 .flex()
                                                 .flex_row()
+                                                .flex_wrap()
                                                 .items_center()
-                                                .gap(px(5.))
-                                                .text_size(px(11.))
-                                                .text_color(colors.muted)
+                                                .gap(px(12.))
                                                 .child(
                                                     div()
-                                                        .w(px(8.))
-                                                        .h(px(8.))
-                                                        .rounded(px(999.))
-                                                        .bg(hex(0x94A3B8)),
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(5.))
+                                                        .text_size(px(11.))
+                                                        .text_color(colors.muted)
+                                                        .child(
+                                                            div()
+                                                                .w(px(8.))
+                                                                .h(px(8.))
+                                                                .rounded(px(999.))
+                                                                .bg(hex(0x94A3B8)),
+                                                        )
+                                                        .child(format!(
+                                                            "设备已使用 {:.1} GB",
+                                                            used_mem_mb as f32 / 1024.0
+                                                        )),
                                                 )
-                                                .child(format!(
-                                                    "设备已使用 {:.1} GB",
-                                                    used_mem_mb as f32 / 1024.0
-                                                )),
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(5.))
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(colors.text)
+                                                        .child(
+                                                            div()
+                                                                .w(px(8.))
+                                                                .h(px(8.))
+                                                                .rounded(px(999.))
+                                                                .bg(colors.accent),
+                                                        )
+                                                        .child(format!(
+                                                            "将分配 {:.1} GB",
+                                                            display_alloc_mb as f32 / 1024.0
+                                                        )),
+                                                ),
                                         )
                                         .child(
                                             div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(5.))
                                                 .text_size(px(11.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(colors.text)
-                                                .child(
-                                                    div()
-                                                        .w(px(8.))
-                                                        .h(px(8.))
-                                                        .rounded(px(999.))
-                                                        .bg(colors.accent),
-                                                )
+                                                .text_color(colors.muted)
                                                 .child(format!(
-                                                    "将分配 {:.1} GB",
-                                                    display_alloc_mb as f32 / 1024.0
+                                                    "分配后剩余 {:.1} GB / 总计 {:.1} GB",
+                                                    free_after_mb as f32 / 1024.0,
+                                                    total_mem_mb as f32 / 1024.0
                                                 )),
                                         ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(colors.muted)
-                                        .child(format!(
-                                            "分配后剩余 {:.1} GB / 总计 {:.1} GB",
-                                            free_after_mb as f32 / 1024.0,
-                                            total_mem_mb as f32 / 1024.0
-                                        )),
                                 ),
-                        ),
-                )
-                // 原生 gpui-component Slider 滑块（上限为 设备上限 - 设备已使用内存）
-                .child(div().w_full().py(px(4.)).child(Slider::new(&app.memory_slider)))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(colors.muted)
-                                .child(format!(
-                                    "可分配上限：{:.1} GB",
-                                    alloc_max_mb as f32 / 1024.0
-                                )),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap(px(6.))
-                                .children(mem_presets.into_iter().map(|mb| {
-                                    let active = display_alloc_mb == mb;
-                                    div()
-                                        .id(("mem-preset", mb as usize))
-                                        .px(px(9.))
-                                        .py(px(4.))
-                                        .rounded(px(7.))
-                                        .bg(if active {
-                                            colors.accent
-                                        } else {
-                                            colors.sidebar
-                                        })
-                                        .text_color(if active {
-                                            colors.accent_fg
-                                        } else {
-                                            colors.text
-                                        })
-                                        .border_1()
-                                        .border_color(colors.border)
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.set_memory_mb(mb, Some(window), cx);
-                                        }))
-                                        .child(format!("{}G", mb / 1024))
-                                })),
-                        ),
-                ),
-        )
-        // === 3. Java 运行时选择与手动浏览 ===
-        .child(java_card)
-        // === 4. 下载镜像源与并发数调节 ===
-        .child(download_card)
-        // === 5. 跨版本资源共享（Junction 目录联接） ===
-        .child(shared_resources_card)
-        // === 6. 全局网络代理 ===
-        .child(
-            div()
-                .p(px(15.))
-                .rounded(px(14.))
-                .bg(colors.card)
-                .border_1()
-                .border_color(colors.border)
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(colors.text)
-                        .child("全局网络代理"),
-                )
-                // 全局 HTTP/HTTPS 网络代理
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
+                        // 原生 gpui-component Slider 滑块（上限为 设备上限 - 设备已使用内存）
+                        .child(div().w_full().py(px(4.)).child(Slider::new(&page.memory_slider)))
                         .child(
                             div()
                                 .flex()
@@ -643,140 +828,519 @@ pub fn render_settings_view(
                                 .flex_wrap()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.text)
-                                        .child("全局网络代理（HTTP / HTTPS）"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(if app.state.config.proxy_url.is_some() {
-                                            colors.mint
-                                        } else {
-                                            colors.muted
-                                        })
-                                        .child(match &app.state.config.proxy_url {
-                                            Some(p) => format!("当前生效：{p}"),
-                                            None => "当前模式：直连网络".to_string(),
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
                                 .gap(px(8.))
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w(px(200.))
+                                        .text_size(px(11.))
+                                        .text_color(colors.muted)
+                                        .child(format!(
+                                            "可分配上限：{:.1} GB",
+                                            alloc_max_mb as f32 / 1024.0
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(6.))
+                                        .children(mem_presets.into_iter().map(|mb| {
+                                            let active = display_alloc_mb == mb;
+                                            div()
+                                                .id(("mem-preset", mb as usize))
+                                                .px(px(9.))
+                                                .py(px(4.))
+                                                .rounded(px(7.))
+                                                .bg(if active {
+                                                    colors.accent
+                                                } else {
+                                                    colors.sidebar
+                                                })
+                                                .text_color(if active {
+                                                    colors.accent_fg
+                                                } else {
+                                                    colors.text
+                                                })
+                                                .border_1()
+                                                .border_color(colors.border)
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.set_memory_preset(mb, window, cx);
+                                                }))
+                                                .child(format!("{}G", mb / 1024))
+                                        })),
+                                ),
+                        ),
+                )
+                // === 3. Java 运行时选择与手动浏览 ===
+                .child(java_card)
+                // === 4. 下载镜像源与并发数调节 ===
+                .child(download_card)
+                // === 5. 跨版本资源共享（Junction 目录联接） ===
+                .child(shared_resources_card)
+                // === 6. 全局网络代理 ===
+                .child(
+                    div()
+                        .p(px(15.))
+                        .rounded(px(14.))
+                        .bg(colors.card)
+                        .border_1()
+                        .border_color(colors.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(colors.text)
+                                .child("全局网络代理"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
                                         .child(
-                                            Input::new(&app.proxy_url_input)
-                                                .h(px(32.))
-                                                .text_size(px(12.)),
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(colors.text)
+                                                .child("全局网络代理（HTTP / HTTPS）"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(if proxy_url_opt.is_some() {
+                                                    colors.mint
+                                                } else {
+                                                    colors.muted
+                                                })
+                                                .child(match &proxy_url_opt {
+                                                    Some(p) => format!("当前生效：{p}"),
+                                                    None => "当前模式：直连网络".to_string(),
+                                                }),
                                         ),
                                 )
                                 .child(
                                     div()
-                                        .id("settings-proxy-save")
-                                        .flex_shrink_0()
-                                        .px(px(12.))
-                                        .py(px(6.))
-                                        .rounded(px(8.))
-                                        .bg(colors.accent)
-                                        .text_color(colors.accent_fg)
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(colors.accent_hover))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.save_proxy_url(cx);
-                                        }))
-                                        .child("保存代理"),
-                                )
-                                .child(
-                                    div()
-                                        .id("settings-proxy-test")
-                                        .flex_shrink_0()
-                                        .px(px(11.))
-                                        .py(px(6.))
-                                        .rounded(px(8.))
-                                        .bg(colors.sidebar)
-                                        .border_1()
-                                        .border_color(colors.border)
+                                        .w_full()
                                         .flex()
                                         .flex_row()
+                                        .flex_wrap()
                                         .items_center()
-                                        .gap(px(5.))
-                                        .text_size(px(12.))
-                                        .text_color(colors.text)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(colors.card_hover))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.test_proxy_connectivity(cx);
-                                        }))
-                                        .when(app.state.testing_proxy, |el| {
-                                            el.child(loading_spinner(colors.text))
-                                        })
-                                        .child(if app.state.testing_proxy {
-                                            "测试中..."
-                                        } else {
-                                            "测试连通性"
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(200.))
+                                                .child(
+                                                    Input::new(&page.proxy_url_input)
+                                                        .h(px(32.))
+                                                        .text_size(px(12.)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("settings-proxy-save")
+                                                .flex_shrink_0()
+                                                .px(px(12.))
+                                                .py(px(6.))
+                                                .rounded(px(8.))
+                                                .bg(colors.accent)
+                                                .text_color(colors.accent_fg)
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(colors.accent_hover))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.save_proxy_url(cx);
+                                                }))
+                                                .child("保存代理"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("settings-proxy-test")
+                                                .flex_shrink_0()
+                                                .px(px(11.))
+                                                .py(px(6.))
+                                                .rounded(px(8.))
+                                                .bg(colors.sidebar)
+                                                .border_1()
+                                                .border_color(colors.border)
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .text_size(px(12.))
+                                                .text_color(colors.text)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(colors.card_hover))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.test_proxy_connectivity(cx);
+                                                }))
+                                                .when(testing_proxy, |el| {
+                                                    el.child(loading_spinner(colors.text))
+                                                })
+                                                .child(if testing_proxy {
+                                                    "测试中..."
+                                                } else {
+                                                    "测试连通性"
+                                                }),
+                                        )
+                                        .when(proxy_url_opt.is_some(), |row| {
+                                            row.child(
+                                                div()
+                                                    .id("settings-proxy-clear")
+                                                    .flex_shrink_0()
+                                                    .px(px(10.))
+                                                    .py(px(6.))
+                                                    .rounded(px(8.))
+                                                    .bg(colors.sidebar)
+                                                    .border_1()
+                                                    .border_color(colors.border)
+                                                    .text_size(px(12.))
+                                                    .text_color(colors.muted)
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(colors.card_hover)
+                                                            .text_color(colors.text)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.clear_proxy_url(window, cx);
+                                                    }))
+                                                    .child("直连"),
+                                            )
                                         }),
-                                )
-                                .when(app.state.config.proxy_url.is_some(), |row| {
-                                    row.child(
-                                        div()
-                                            .id("settings-proxy-clear")
-                                            .flex_shrink_0()
-                                            .px(px(10.))
-                                            .py(px(6.))
-                                            .rounded(px(8.))
-                                            .bg(colors.sidebar)
-                                            .border_1()
-                                            .border_color(colors.border)
-                                            .text_size(px(12.))
-                                            .text_color(colors.muted)
-                                            .cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(colors.card_hover).text_color(colors.text)
-                                            })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.clear_proxy_url(window, cx);
-                                            }))
-                                            .child("直连"),
-                                    )
-                                }),
+                                ),
+                        ),
+                )
+                // === 7. 启动器日志保存与定期清理 ===
+                .child(launcher_logs_card)
+                // === 8. 关于 Hatchy 与自动更新 ===
+                .child(about_update_card),
+        ))
+}
+
+/// 独立栈帧渲染「自定义壁纸」设置卡片。
+#[inline(never)]
+fn render_wallpaper_settings_card(
+    page: &SettingsPage,
+    window: &mut Window,
+    cx: &mut Context<SettingsPage>,
+) -> AnyElement {
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
+    let wp = store.state.config.wallpaper.clone();
+    let processing = store.state.wallpaper_processing;
+    let has_cached = store.state.has_cached_wallpaper();
+    let can_clear = !processing && (has_cached || wp.raw_path.is_some() || wp.enabled);
+    let blur_pct = (wp.blur_intensity.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let overlay_pct = (wp.overlay_opacity.clamp(0.0, 0.85) * 100.0).round() as u32;
+
+    let status_text = if processing {
+        "正在后台降采样并生成离线模糊层...".to_string()
+    } else if has_cached {
+        let rel = wp.raw_path.as_deref().unwrap_or("./hatchy/wallpaper_raw.png");
+        if wp.enabled {
+            format!("当前已启用 · 缓存文件：{rel}")
+        } else {
+            format!("已暂存壁纸（未开启）· {rel}")
+        }
+    } else {
+        "尚未设置壁纸 · 支持 PNG / JPG / JPEG / WebP，自动限制 1080p 并缓存在 ./hatchy".to_string()
+    };
+
+    let on_toggle_wallpaper = cx.listener(|this, _, _, cx| {
+        this.store.update(cx, |s, cx| s.toggle_wallpaper_enabled(cx));
+    });
+    let wallpaper_switch = animated_switch_pill(
+        "settings-toggle-wallpaper",
+        wp.enabled && has_cached,
+        "已开启",
+        "已关闭",
+        &colors,
+        window,
+        cx,
+        on_toggle_wallpaper,
+    );
+
+    div()
+        .p(px(15.))
+        .rounded(px(14.))
+        .bg(colors.card)
+        .border_1()
+        .border_color(colors.border)
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(colors.text)
+                                .child("自定义壁纸"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(colors.muted)
+                                .child("等比居中铺满整个启动器窗口，自动生成清晰图与模糊图双缓存，不占用外部原图"),
+                        ),
+                )
+                .child(wallpaper_switch),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .px(px(11.))
+                .py(px(9.))
+                .rounded(px(10.))
+                .bg(colors.sidebar)
+                .border_1()
+                .border_color(colors.border)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .when(processing, |row| {
+                            row.child(loading_spinner(colors.accent))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(11.5))
+                                .text_color(if processing {
+                                    colors.text
+                                } else {
+                                    colors.muted
+                                })
+                                .truncate()
+                                .child(status_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("settings-wallpaper-choose")
+                                .px(px(11.))
+                                .py(px(6.))
+                                .rounded(px(9.))
+                                .bg(colors.accent)
+                                .text_color(colors.accent_fg)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .when(!processing, |btn| {
+                                    btn.cursor_pointer()
+                                        .hover(|s| s.bg(colors.accent_hover))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.store.update(cx, |s, cx| {
+                                                s.choose_wallpaper_image(cx);
+                                            });
+                                        }))
+                                })
+                                .when(processing, |btn| btn.opacity(0.6))
+                                .child(Icon::new(IconName::FolderOpen).xsmall())
+                                .child(if processing { "处理中..." } else { "选择图片" }),
+                        )
+                        .child(
+                            div()
+                                .id("settings-wallpaper-clear")
+                                .px(px(11.))
+                                .py(px(6.))
+                                .rounded(px(9.))
+                                .bg(if can_clear {
+                                    colors.wattle_soft
+                                } else {
+                                    colors.card
+                                })
+                                .border_1()
+                                .border_color(if can_clear {
+                                    colors.wattle.opacity(0.45)
+                                } else {
+                                    colors.border
+                                })
+                                .text_color(if can_clear {
+                                    colors.wattle
+                                } else {
+                                    colors.muted
+                                })
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .when(can_clear, |btn| {
+                                    btn.cursor_pointer()
+                                        .hover(|s| s.bg(colors.wattle.opacity(0.22)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.store.update(cx, |s, cx| s.clear_wallpaper(cx));
+                                        }))
+                                })
+                                .when(!can_clear, |btn| btn.opacity(0.5))
+                                .child(Icon::new(IconName::Trash).xsmall())
+                                .child("清除壁纸"),
                         ),
                 ),
         )
-        // === 5.5 启动器日志保存与定期清理 ===
-        .child(launcher_logs_card)
-        // === 6. 关于 Hatchy 与自动更新 ===
-        .child(about_update_card),
-    )
+        .child(div().w_full().h(px(1.)).bg(colors.border))
+        // 背景模糊度实时预览滑块（0.0 ~ 1.0）
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_baseline()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors.text)
+                                        .child("背景模糊度"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(colors.muted)
+                                        .child("通过模糊混合层透明度实时调节，零重算开销"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(colors.text)
+                                .child(format!("{blur_pct}%")),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .py(px(2.))
+                        .child(Slider::new(&page.wallpaper_blur_slider)),
+                ),
+        )
+        // 遮罩浓度实时预览滑块（0.0 ~ 0.85）
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_baseline()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors.text)
+                                        .child("遮罩浓度"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(colors.muted)
+                                        .child("叠加全屏半透明保护层（0% ~ 85%），保障文字清晰可读"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(colors.text)
+                                .child(format!("{overlay_pct}%")),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .py(px(2.))
+                        .child(Slider::new(&page.wallpaper_overlay_slider)),
+                ),
+        )
+        .into_any_element()
 }
 
 /// 独立栈帧渲染「Java 运行时」设置卡片。
 #[inline(never)]
 fn render_java_settings_card(
-    app: &HatchyApp,
+    page: &SettingsPage,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<SettingsPage>,
 ) -> AnyElement {
-    let colors = app.state.colors();
-    let manual_java = app.state.config.default_java_path.clone();
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
+    let manual_java = store.state.config.default_java_path.clone();
+    let java_download = store.state.java_download.clone();
+    let java_installations = store.state.java_installations.clone();
     let smooth_java_dl_ratio = animated_ratio(
         "settings-java-dl-ratio",
-        app.state
-            .java_download
+        java_download
             .as_ref()
             .map_or(0.0, |p| (p.percent as f32 / 100.0).clamp(0.04, 1.0)),
         window,
@@ -828,7 +1392,7 @@ fn render_java_settings_card(
                                 .cursor_pointer()
                                 .hover(|s| s.bg(colors.card_hover))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.rescan_java(cx);
+                                    this.store.update(cx, |s, cx| s.rescan_java(cx));
                                 }))
                                 .child(Icon::new(IconName::RefreshCw).xsmall())
                                 .child("重新扫描"),
@@ -849,7 +1413,8 @@ fn render_java_settings_card(
                                 .font_weight(FontWeight::BOLD)
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.browse_java_executable(cx);
+                                    this.store
+                                        .update(cx, |s, cx| s.browse_java_executable(cx));
                                 }))
                                 .child(Icon::new(IconName::FolderOpen).xsmall())
                                 .child("手动浏览"),
@@ -889,7 +1454,7 @@ fn render_java_settings_card(
                                 .flex_row()
                                 .gap(px(6.))
                                 .children([21u32, 17u32, 8u32].into_iter().map(|major| {
-                                    let busy = app.state.java_download.is_some();
+                                    let busy = java_download.is_some();
                                     div()
                                         .id(("settings-dl-jre", major as usize))
                                         .px(px(10.))
@@ -911,14 +1476,16 @@ fn render_java_settings_card(
                                                     s.bg(colors.accent).text_color(colors.accent_fg)
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.download_auto_java(major, cx);
+                                                    this.store.update(cx, |s, cx| {
+                                                        s.download_auto_java(major, cx);
+                                                    });
                                                 }))
                                         })
                                         .child(format!("下载 Java {major}"))
                                 })),
                         ),
                 )
-                .when_some(app.state.java_download.clone(), |this, prog| {
+                .when_some(java_download, |this, prog| {
                     this.child(
                         div()
                             .flex()
@@ -982,7 +1549,8 @@ fn render_java_settings_card(
                 })
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_default_java(None, cx);
+                    this.store
+                        .update(cx, |s, cx| s.set_default_java(None, cx));
                 }))
                 .flex()
                 .flex_row()
@@ -1007,96 +1575,113 @@ fn render_java_settings_card(
                 ),
         )
         // 扫描到的本机 Java 列表
-        .children(
-            app.state
-                .java_installations
-                .iter()
-                .enumerate()
-                .map(|(i, java)| {
-                    let is_selected = manual_java.as_deref() == Some(java.path.as_path());
-                    let path_for_click = java.path.clone();
+        .children(java_installations.into_iter().enumerate().map(|(i, java)| {
+            let is_selected = manual_java.as_deref() == Some(java.path.as_path());
+            let path_for_click = java.path.clone();
+            div()
+                .id(("settings-java-item", i))
+                .w_full()
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(9.))
+                .bg(if is_selected {
+                    colors.accent_soft
+                } else {
+                    colors.sidebar
+                })
+                .border_1()
+                .border_color(if is_selected {
+                    colors.accent
+                } else {
+                    colors.border
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.store.update(cx, |s, cx| {
+                        s.set_default_java(Some(path_for_click.clone()), cx);
+                    });
+                }))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
                     div()
-                        .id(("settings-java-item", i))
-                        .w_full()
-                        .px(px(10.))
-                        .py(px(7.))
-                        .rounded(px(9.))
-                        .bg(if is_selected {
-                            colors.accent_soft
-                        } else {
-                            colors.sidebar
-                        })
-                        .border_1()
-                        .border_color(if is_selected {
-                            colors.accent
-                        } else {
-                            colors.border
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_default_java(Some(path_for_click.clone()), cx);
-                        }))
+                        .flex_1()
+                        .min_w(px(0.))
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
+                        .flex_col()
+                        .gap(px(1.))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.text)
-                                        .child(format!(
-                                            "Java {} · {}",
-                                            java.major_version,
-                                            java.display_label()
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(colors.muted)
-                                        .truncate()
-                                        .child(java.path.display().to_string()),
-                                ),
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.text)
+                                .child(format!(
+                                    "Java {} · {}",
+                                    java.major_version,
+                                    java.display_label()
+                                )),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
-                                .text_color(if is_selected {
-                                    colors.text
-                                } else {
-                                    colors.muted
-                                })
-                                .child(if is_selected { "已指定" } else { "选用" }),
-                        )
-                }),
-        )
+                                .text_size(px(10.5))
+                                .text_color(colors.muted)
+                                .truncate()
+                                .child(java.path.display().to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(if is_selected {
+                            colors.text
+                        } else {
+                            colors.muted
+                        })
+                        .child(if is_selected { "已指定" } else { "选用" }),
+                )
+        }))
         .into_any_element()
 }
 
 /// 独立栈帧渲染「下载引擎配置」设置卡片。
 #[inline(never)]
 fn render_download_settings_card(
-    app: &HatchyApp,
+    page: &SettingsPage,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<SettingsPage>,
 ) -> AnyElement {
-    let colors = app.state.colors();
-    let current_mirror = app.state.config.download_mirror;
-    let current_concurrency = app.state.config.download_concurrency;
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
+    let current_mirror = store.state.config.download_mirror;
+    let current_concurrency = store.state.config.download_concurrency;
     let concurrency_presets: &[usize] = &[8, 16, 32, 64, 128];
+    let rename_enabled = store.state.config.rename_mod_with_zh_name;
+    #[cfg(debug_assertions)]
+    let (mcmod_syncing, mcmod_db_ready, mcmod_status) = {
+        let syncing = store.state.mcmod_syncing;
+        let ready = store.state.mcmod_db.is_some();
+        let status = if syncing {
+            "正在后台同步 MC 百科词库...".to_string()
+        } else if let Some(db) = &store.state.mcmod_db {
+            format!(
+                "MC 百科词库已就绪 · {} 个模组 / {} 个整合包",
+                db.mod_count(),
+                db.modpack_count()
+            )
+        } else if let Some(err) = &store.state.mcmod_error {
+            format!("词库暂未就绪（{err}）")
+        } else {
+            "MC 百科词库待同步".to_string()
+        };
+        (syncing, ready, status)
+    };
 
-    let rename_enabled = app.state.config.rename_mod_with_zh_name;
     let on_toggle_mod_zh = cx.listener(|this, _, _, cx| {
-        this.toggle_rename_mod_with_zh_name(cx);
+        this.store
+            .update(cx, |s, cx| s.toggle_rename_mod_with_zh_name(cx));
     });
     let mod_zh_rename_switch = animated_switch_pill(
         "settings-toggle-mod-zh-rename",
@@ -1133,12 +1718,13 @@ fn render_download_settings_card(
         label,
         width_px,
         on_click: Box::new(cx.listener(move |this, _, _, cx| {
-            this.set_download_mirror(mirror, cx);
+            this.store
+                .update(cx, |s, cx| s.set_download_mirror(mirror, cx));
         })),
     })
     .collect();
     let mirror_switcher = sliding_segmented_bar(
-        "settings-mirror-seg",
+        ("settings-mirror-seg", page.page_id),
         mirror_idx,
         mirror_items,
         SegmentedStyle {
@@ -1229,7 +1815,9 @@ fn render_download_settings_card(
                                 .font_weight(FontWeight::MEDIUM)
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_download_concurrency(n, cx);
+                                    this.store.update(cx, |s, cx| {
+                                        s.set_download_concurrency(n, cx);
+                                    });
                                 }))
                                 .child(n.to_string())
                         })),
@@ -1273,71 +1861,60 @@ fn render_download_settings_card(
                 );
 
             #[cfg(debug_assertions)]
-            let block = {
-                let syncing = app.state.mcmod_syncing;
-                let db_status = if syncing {
-                    "正在后台同步 MC 百科词库...".to_string()
-                } else if let Some(db) = &app.state.mcmod_db {
-                    format!(
-                        "MC 百科词库已就绪 · {} 个模组 / {} 个整合包",
-                        db.mod_count(),
-                        db.modpack_count()
+            let block = block.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(if mcmod_db_ready {
+                                colors.mint
+                            } else {
+                                colors.muted
+                            })
+                            .child(mcmod_status),
                     )
-                } else if let Some(err) = &app.state.mcmod_error {
-                    format!("词库暂未就绪（{err}）")
-                } else {
-                    "MC 百科词库待同步".to_string()
-                };
-
-                block.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(if app.state.mcmod_db.is_some() {
-                                    colors.mint
-                                } else {
-                                    colors.muted
-                                })
-                                .child(db_status),
-                        )
-                        .child(
-                            div()
-                                .id("settings-refresh-mcmod-db")
-                                .flex_shrink_0()
-                                .px(px(10.))
-                                .py(px(4.))
-                                .rounded(px(7.))
-                                .bg(colors.sidebar)
-                                .border_1()
-                                .border_color(colors.border)
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.))
-                                .text_size(px(11.5))
-                                .text_color(if syncing { colors.muted } else { colors.text })
-                                .when(!syncing, |el| {
-                                    el.cursor_pointer()
-                                        .hover(|s| s.bg(colors.card_hover))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.refresh_mcmod_database_manual(cx);
-                                        }))
-                                })
-                                .when(syncing, |el| el.child(loading_spinner(colors.muted)))
-                                .child(if syncing {
-                                    "同步中..."
-                                } else {
-                                    "更新中文词库"
-                                }),
-                        ),
-                )
-            };
+                    .child(
+                        div()
+                            .id("settings-refresh-mcmod-db")
+                            .flex_shrink_0()
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded(px(7.))
+                            .bg(colors.sidebar)
+                            .border_1()
+                            .border_color(colors.border)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(px(11.5))
+                            .text_color(if mcmod_syncing {
+                                colors.muted
+                            } else {
+                                colors.text
+                            })
+                            .when(!mcmod_syncing, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.bg(colors.card_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.store.update(cx, |s, cx| {
+                                            s.refresh_mcmod_database_manual(cx);
+                                        });
+                                    }))
+                            })
+                            .when(mcmod_syncing, |el| el.child(loading_spinner(colors.muted)))
+                            .child(if mcmod_syncing {
+                                "同步中..."
+                            } else {
+                                "更新中文词库"
+                            }),
+                    ),
+            );
 
             block
         })
@@ -1347,14 +1924,25 @@ fn render_download_settings_card(
 /// 独立栈帧渲染「跨版本资源共享（Junction 目录联接）」设置卡片。
 #[inline(never)]
 fn render_shared_resources_card(
-    app: &HatchyApp,
+    page: &SettingsPage,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<SettingsPage>,
 ) -> AnyElement {
-    let colors = app.state.colors();
-    let auto_link_enabled = app.state.config.auto_link_shared_resources;
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
+    let auto_link_enabled = store.state.config.auto_link_shared_resources;
+    let shared_dirs = store.state.config.shared_resource_dirs.clone();
+    let base_game_dir = store
+        .state
+        .config
+        .active_game_dir
+        .clone()
+        .or_else(|| store.state.config.game_dirs.first().cloned());
+    let has_game_dir = base_game_dir.is_some();
+
     let on_toggle_auto_link = cx.listener(|this, _, _, cx| {
-        this.toggle_auto_link_shared_resources(cx);
+        this.store
+            .update(cx, |s, cx| s.toggle_auto_link_shared_resources(cx));
     });
     let auto_link_switch = animated_switch_pill(
         "settings-toggle-auto-link-shared",
@@ -1366,15 +1954,6 @@ fn render_shared_resources_card(
         cx,
         on_toggle_auto_link,
     );
-
-    let shared_dirs = app.state.config.shared_resource_dirs.clone();
-    let base_game_dir = app
-        .state
-        .config
-        .active_game_dir
-        .clone()
-        .or_else(|| app.state.config.game_dirs.first().cloned());
-    let has_game_dir = base_game_dir.is_some();
 
     div()
         .p(px(15.))
@@ -1523,7 +2102,9 @@ fn render_shared_resources_card(
                                         .cursor_pointer()
                                         .hover(|s| s.bg(colors.card_hover))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.browse_shared_resource_dir(kind, cx);
+                                            this.store.update(cx, |s, cx| {
+                                                s.browse_shared_resource_dir(kind, cx);
+                                            });
                                         }))
                                         .child(Icon::new(IconName::FolderOpen).xsmall())
                                         .child("选择目录"),
@@ -1543,7 +2124,9 @@ fn render_shared_resources_card(
                                             .cursor_pointer()
                                             .hover(|s| s.bg(colors.card_hover))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.use_game_dir_as_shared_resource(kind, cx);
+                                                this.store.update(cx, |s, cx| {
+                                                    s.use_game_dir_as_shared_resource(kind, cx);
+                                                });
                                             }))
                                             .child("使用游戏根目录"),
                                     )
@@ -1563,7 +2146,9 @@ fn render_shared_resources_card(
                                             .cursor_pointer()
                                             .hover(|s| s.bg(colors.card_hover))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.open_path_in_explorer(&open_dir, cx);
+                                                this.store.update(cx, |s, cx| {
+                                                    s.open_path_in_explorer(&open_dir, cx);
+                                                });
                                             }))
                                             .child("打开"),
                                     )
@@ -1585,7 +2170,9 @@ fn render_shared_resources_card(
                                                 s.bg(colors.card_hover).text_color(colors.text)
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.clear_shared_resource_dir(kind, cx);
+                                                this.store.update(cx, |s, cx| {
+                                                    s.clear_shared_resource_dir(kind, cx);
+                                                });
                                             }))
                                             .child("清空"),
                                     )
@@ -1598,9 +2185,13 @@ fn render_shared_resources_card(
 
 /// 渲染启动器日志持久化与自动清理卡片（独立栈帧）。
 #[inline(never)]
-fn render_launcher_logs_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> AnyElement {
-    let colors = app.state.colors();
-    let logs_dir = app.state.launcher_logs_dir();
+fn render_launcher_logs_card(
+    page: &SettingsPage,
+    cx: &mut Context<SettingsPage>,
+) -> AnyElement {
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
+    let logs_dir = store.state.launcher_logs_dir();
 
     div()
         .p(px(15.))
@@ -1657,7 +2248,8 @@ fn render_launcher_logs_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> An
                         .cursor_pointer()
                         .hover(|s| s.bg(colors.card_hover))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_launcher_logs_dir(cx);
+                            this.store
+                                .update(cx, |s, cx| s.open_launcher_logs_dir(cx));
                         }))
                         .child("打开日志目录"),
                 )
@@ -1675,7 +2267,8 @@ fn render_launcher_logs_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> An
                         .cursor_pointer()
                         .hover(|s| s.bg(colors.card_hover).text_color(colors.text))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.cleanup_launcher_logs_now(cx);
+                            this.store
+                                .update(cx, |s, cx| s.cleanup_launcher_logs_now(cx));
                         }))
                         .child("立即清理过期日志"),
                 ),
@@ -1686,23 +2279,25 @@ fn render_launcher_logs_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> An
 /// 渲染「关于 Hatchy 与自动更新」设置卡片（独立栈帧）。
 #[inline(never)]
 fn render_about_update_card(
-    app: &HatchyApp,
+    page: &SettingsPage,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<SettingsPage>,
 ) -> AnyElement {
-    let colors = app.state.colors();
-    let checking = matches!(app.state.app_update_state, AppUpdateState::Checking { .. });
-    let has_modal_update = app.state.app_update_state.available_update().is_some();
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
+    let checking = matches!(store.state.app_update_state, AppUpdateState::Checking { .. });
+    let has_modal_update = store.state.app_update_state.available_update().is_some();
     let is_ready = matches!(
-        app.state.app_update_state,
+        store.state.app_update_state,
         AppUpdateState::ReadyToInstall { .. }
     );
     let is_downloading = matches!(
-        app.state.app_update_state,
+        store.state.app_update_state,
         AppUpdateState::Downloading { .. }
     );
+    let auto_check_update = store.state.config.auto_check_update;
 
-    let (status_text, status_color) = match &app.state.app_update_state {
+    let (status_text, status_color) = match &store.state.app_update_state {
         AppUpdateState::Idle => (
             "支持双源静态清单自动检测与无感自举更新".to_string(),
             colors.muted,
@@ -1739,11 +2334,12 @@ fn render_about_update_card(
     };
 
     let on_toggle_auto_update = cx.listener(|this, _, _, cx| {
-        this.toggle_auto_check_update(cx);
+        this.store
+            .update(cx, |s, cx| s.toggle_auto_check_update(cx));
     });
     let auto_check_switch = animated_switch_pill(
         "settings-toggle-auto-update",
-        app.state.config.auto_check_update,
+        auto_check_update,
         "已开启",
         "已关闭",
         &colors,
@@ -1814,8 +2410,8 @@ fn render_about_update_card(
                                     .text_color(colors.accent_fg)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(colors.accent_hover))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_update_modal(cx);
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(NavAction::OpenUpdateModal);
                                     }))
                                     .child(btn_label),
                             )
@@ -1839,7 +2435,9 @@ fn render_about_update_card(
                                     el.cursor_pointer()
                                         .hover(|s| s.bg(colors.card_hover))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.check_for_app_update(true, cx);
+                                            this.store.update(cx, |s, cx| {
+                                                s.check_for_app_update(true, cx);
+                                            });
                                         }))
                                 })
                                 .when(checking, |el| el.child(loading_spinner(colors.text)))

@@ -1,65 +1,97 @@
-//! 实例管理与版本独立管理视图（Phase 6 重构版）。
+//! 实例管理与版本独立管理独立页面视图（`InstancesPage` + `VersionManagePage`）。
 //!
-//! 交互架构：
-//! 1. 「实例列表视图」：管理多个游戏目录、实时扫描 `versions/`；每个版本卡片仅提供单一「管理」入口，
-//!    不再平铺「管理 Mod」「目录」按钮。
-//! 2. 「版本独立管理视图」：点击「管理」后左侧边栏自动切换为该版本专属菜单（版本概览 / 模组管理 /
-//!    存档与资源 / 版本设置）；顶栏与行尾按钮区全面适配窄窗口防溢出，列表全部采用带原生滚动条的防穿透滚动容器。
+//! 交互架构与状态分离：
+//! 1. `InstancesPage`：每次切入实例管理页自动重建，持有独立 `ScrollHandle`、`FocusHandle` 与自动居中锚点。
+//! 2. `VersionManagePage`：进入版本管理或切换版本管理子标签（版本概览 / 模组管理 / 存档与资源 / 版本设置）时
+//!    按需重建，独立持有自身 `ScrollHandle`、删除确认展开态、资源链接选择器展开态、输入框与内存滑块；
+//!    全局版本扫描结果、Mod 更新检测与完整性校验等业务状态及异步任务托管在 `AppStore`。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::Input;
-use gpui_kit::component::slider::Slider;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _, px,
-    relative,
+    AppContext as _, Context, Entity, EventEmitter, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Render, ScrollHandle, StatefulInteractiveElement as _, Styled,
+    Subscription, Window, div, prelude::FluentBuilder as _, px, relative,
 };
 use hatchy_core::instance::{
-    ResourceLinkStatus, ScannedVersion, SharedResourceKind, VersionJavaMode,
-    paths_point_to_same_dir,
+    ModFileEntry, ResourceLinkStatus, ScannedVersion, SharedResourceKind, VersionJavaMode,
+    VersionSettings, list_mods, paths_point_to_same_dir,
 };
 use hatchy_core::java::required_java_major;
 use hatchy_core::loader::LoaderKind;
+use hatchy_core::platform::ModrinthVersion;
 
-use crate::app::HatchyApp;
 use crate::components::motion::{animated_ratio, loading_spinner, reveal_panel};
 use crate::components::pixel_art::loader_icon_badge;
-use crate::components::scroll_box::{isolated_scroll_y, isolated_scroll_y_with_focus_anchor};
-use crate::state::{AppRoute, DownloadTab, VersionManageTab};
+use crate::components::scroll_box::{
+    SmoothFocusAnchor, smooth_scroll_y, smooth_scroll_y_with_focus_anchor,
+};
+use crate::managers::{AppStore, NavAction, next_page_instance_id};
+use crate::state::{AppRoute, DownloadTab, VersionContentSnapshot, VersionManageTab};
 use crate::theme::hex;
 
-/// 渲染实例管理主视图，或在进入独立管理上下文时渲染对应子页。
-pub fn render_instances_view(
-    app: &HatchyApp,
-    window: &mut Window,
-    cx: &mut Context<HatchyApp>,
-) -> impl IntoElement {
-    if let Some(ver) = app.state.managing_version().cloned() {
-        return render_version_manage_workspace(app, ver, window, cx).into_any_element();
-    }
-    render_instances_overview_list(app, cx).into_any_element()
+// ============================================================================
+// 一、实例与游戏目录列表独立页面视图 `InstancesPage`
+// ============================================================================
+
+/// 实例与游戏目录管理独立页面视图（每次切入自动重建，滚动位置与焦点锚点重置）。
+pub struct InstancesPage {
+    page_id: u64,
+    store: Entity<AppStore>,
+    focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
+    list_focus_anchor: SmoothFocusAnchor,
+    _subscriptions: Vec<Subscription>,
 }
 
-// ============================================================================
-// 一、实例与游戏目录列表页（每张版本卡仅保留单一「管理」按钮）
-// ============================================================================
+impl EventEmitter<NavAction> for InstancesPage {}
+
+impl InstancesPage {
+    pub fn new(store: Entity<AppStore>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let list_focus_anchor = SmoothFocusAnchor::default();
+        list_focus_anchor.request_focus_center();
+        let sub = cx.observe(&store, |_, _, cx| cx.notify());
+        Self {
+            page_id: next_page_instance_id(),
+            store,
+            focus_handle: cx.focus_handle(),
+            scroll_handle: ScrollHandle::new(),
+            list_focus_anchor,
+            _subscriptions: vec![sub],
+        }
+    }
+}
+
+impl Render for InstancesPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        render_instances_overview_list(self, cx)
+    }
+}
 
 fn render_instances_overview_list(
-    app: &HatchyApp,
-    cx: &mut Context<HatchyApp>,
+    page: &InstancesPage,
+    cx: &mut Context<InstancesPage>,
 ) -> impl IntoElement {
-    let colors = app.state.colors();
-    let active_dir = app.state.config.active_game_dir.clone();
-    let active_ver_dir = app.state.config.active_version_game_dir.clone();
-    let active_ver_name = app.state.config.active_version_name.clone();
-    let game_dirs = app.state.config.game_dirs.clone();
-    let versions = app.state.active_dir_versions().to_vec();
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
+    let active_dir = store.state.config.active_game_dir.clone();
+    let active_ver_dir = store.state.config.active_version_game_dir.clone();
+    let active_ver_name = store.state.config.active_version_name.clone();
+    let game_dirs = store.state.config.game_dirs.clone();
+    let versions = store.state.active_dir_versions().to_vec();
+    let dir_counts: Vec<usize> = game_dirs
+        .iter()
+        .map(|d| store.state.versions_by_dir.get(d).map_or(0, Vec::len))
+        .collect();
 
     div()
+        .id(("instances-page-root", page.page_id))
+        .track_focus(&page.focus_handle)
         .w_full()
         .h_full()
         .flex()
@@ -121,7 +153,8 @@ fn render_instances_overview_list(
                                 .cursor_pointer()
                                 .hover(|s| s.bg(colors.card_hover))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.rescan_active_game_dir(cx);
+                                    this.store
+                                        .update(cx, |s, cx| s.rescan_active_game_dir(cx));
                                 }))
                                 .child(Icon::new(IconName::RefreshCw).xsmall())
                                 .child("重新扫描"),
@@ -143,7 +176,7 @@ fn render_instances_overview_list(
                                 .cursor_pointer()
                                 .hover(|s| s.bg(colors.accent_hover))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.browse_add_game_dir(cx);
+                                    this.store.update(cx, |s, cx| s.browse_add_game_dir(cx));
                                 }))
                                 .child(Icon::new(IconName::FolderOpen).xsmall())
                                 .child("添加游戏目录"),
@@ -190,7 +223,9 @@ fn render_instances_overview_list(
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(colors.text))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_path_in_explorer(&dir_open, cx);
+                                        this.store.update(cx, |s, cx| {
+                                            s.open_path_in_explorer(&dir_open, cx);
+                                        });
                                     }))
                                     .child(format!("打开当前目录：{}", dir.display())),
                             )
@@ -211,11 +246,7 @@ fn render_instances_overview_list(
                         .gap(px(8.))
                         .children(game_dirs.into_iter().enumerate().map(|(idx, dir)| {
                             let is_active = active_dir.as_ref() == Some(&dir);
-                            let dir_ver_count = app
-                                .state
-                                .versions_by_dir
-                                .get(&dir)
-                                .map_or(0, Vec::len);
+                            let dir_ver_count = dir_counts.get(idx).copied().unwrap_or(0);
                             let label = dir
                                 .file_name()
                                 .and_then(|n| n.to_str())
@@ -260,7 +291,9 @@ fn render_instances_overview_list(
                                         .truncate()
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.switch_active_game_dir(dir_select.clone(), cx);
+                                            this.store.update(cx, |s, cx| {
+                                                s.switch_active_game_dir(dir_select.clone(), cx);
+                                            });
                                         }))
                                         .child(label),
                                 )
@@ -277,7 +310,9 @@ fn render_instances_overview_list(
                                         .cursor_pointer()
                                         .hover(|s| s.bg(colors.card_hover))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.remove_game_dir(&dir_remove, cx);
+                                            this.store.update(cx, |s, cx| {
+                                                s.remove_game_dir(&dir_remove, cx);
+                                            });
                                         }))
                                         .child(
                                             Icon::new(IconName::X)
@@ -290,12 +325,13 @@ fn render_instances_overview_list(
                 }),
         )
         // 实时扫描版本列表（带原生滚动条 + 防滚动穿透 + 自动居中聚焦当前活动版本）
-        .child(isolated_scroll_y_with_focus_anchor(
-            "instances-list-scroll",
-            app.instances_list_focus_anchor.clone(),
+        .child(smooth_scroll_y_with_focus_anchor(
+            ("instances-list-scroll", page.page_id),
+            &page.scroll_handle,
+            page.list_focus_anchor.clone(),
             if let Some(dir) = active_dir {
                 if versions.is_empty() {
-                    render_empty_versions_guide(app, dir, cx).into_any_element()
+                    render_empty_versions_guide(&colors, dir, cx).into_any_element()
                 } else {
                     div()
                         .w_full()
@@ -343,11 +379,13 @@ fn render_instances_overview_list(
                                         .gap(px(12.))
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.select_version(
-                                                dir_select.clone(),
-                                                &name_select,
-                                                cx,
-                                            );
+                                            this.store.update(cx, |s, cx| {
+                                                s.select_version(
+                                                    dir_select.clone(),
+                                                    &name_select,
+                                                    cx,
+                                                );
+                                            });
                                         }))
                                         .child(loader_icon_badge(ver.loader_kind, 44.0, 0.0))
                                         .child(
@@ -446,23 +484,20 @@ fn render_instances_overview_list(
                                         .text_color(colors.text)
                                         .cursor_pointer()
                                         .hover(|s| s.bg(colors.card_hover))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.enter_version_manage(
-                                                dir_manage.clone(),
-                                                &name_manage,
-                                                VersionManageTab::Overview,
-                                                AppRoute::Instances,
-                                                cx,
-                                            );
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.emit(NavAction::EnterVersionManage {
+                                                game_dir: dir_manage.clone(),
+                                                ver_name: name_manage.clone(),
+                                                tab: VersionManageTab::Overview,
+                                                return_route: AppRoute::Instances,
+                                            });
                                         }))
                                         .child(Icon::new(IconName::Settings).xsmall())
                                         .child("管理"),
                                 );
 
                             if is_active {
-                                app.instances_list_focus_anchor
-                                    .track(card)
-                                    .into_any_element()
+                                page.list_focus_anchor.track(card).into_any_element()
                             } else {
                                 card.into_any_element()
                             }
@@ -470,13 +505,15 @@ fn render_instances_overview_list(
                         .into_any_element()
                 }
             } else {
-                render_empty_game_dir_guide(app, cx).into_any_element()
+                render_empty_game_dir_guide(&colors, cx).into_any_element()
             },
         ))
 }
 
-fn render_empty_game_dir_guide(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl IntoElement {
-    let colors = app.state.colors();
+fn render_empty_game_dir_guide(
+    colors: &crate::theme::HatchyColors,
+    cx: &mut Context<InstancesPage>,
+) -> impl IntoElement {
     div()
         .w_full()
         .p(px(28.))
@@ -514,18 +551,17 @@ fn render_empty_game_dir_guide(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> 
                 .font_weight(FontWeight::BOLD)
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.browse_add_game_dir(cx);
+                    this.store.update(cx, |s, cx| s.browse_add_game_dir(cx));
                 }))
                 .child("+ 添加游戏目录"),
         )
 }
 
 fn render_empty_versions_guide(
-    app: &HatchyApp,
+    colors: &crate::theme::HatchyColors,
     dir: PathBuf,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<InstancesPage>,
 ) -> impl IntoElement {
-    let colors = app.state.colors();
     div()
         .w_full()
         .p(px(28.))
@@ -568,8 +604,8 @@ fn render_empty_versions_guide(
                         .text_size(px(12.5))
                         .font_weight(FontWeight::BOLD)
                         .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.switch_route(AppRoute::Download, cx);
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(NavAction::SwitchRoute(AppRoute::Download));
                         }))
                         .child("去下载中心安装游戏版本"),
                 )
@@ -586,7 +622,8 @@ fn render_empty_versions_guide(
                         .text_color(colors.text)
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_path_in_explorer(&dir, cx);
+                            this.store
+                                .update(cx, |s, cx| s.open_path_in_explorer(&dir, cx));
                         }))
                         .child("打开游戏目录"),
                 ),
@@ -594,37 +631,731 @@ fn render_empty_versions_guide(
 }
 
 // ============================================================================
-// 二、版本独立管理工作区（由左侧版本管理菜单切换子页，全面防窄宽溢出）
+// 二、版本独立管理页面视图 `VersionManagePage`（子菜单切换即按需重建）
 // ============================================================================
 
-fn render_version_manage_workspace(
-    app: &HatchyApp,
-    ver: ScannedVersion,
-    window: &mut Window,
-    cx: &mut Context<HatchyApp>,
-) -> impl IntoElement {
-    match app.state.version_manage_tab {
-        VersionManageTab::Overview => render_ver_overview_tab(app, ver, cx).into_any_element(),
-        VersionManageTab::Mods if ver.has_mods_dir() => {
-            render_ver_mods_tab(app, ver, cx).into_any_element()
+/// 单版本独立管理页面视图实体。
+pub struct VersionManagePage {
+    page_id: u64,
+    store: Entity<AppStore>,
+    game_dir: PathBuf,
+    ver_name: String,
+    active_tab: VersionManageTab,
+    focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
+    delete_focus_anchor: SmoothFocusAnchor,
+    confirming_delete: bool,
+    active_resource_link_picker: Option<SharedResourceKind>,
+    settings: VersionSettings,
+    current_mod_files: Vec<ModFileEntry>,
+    content_snapshot: Option<VersionContentSnapshot>,
+    ver_jvm_args_input: Entity<InputState>,
+    ver_width_input: Entity<InputState>,
+    ver_height_input: Entity<InputState>,
+    ver_rename_input: Entity<InputState>,
+    ver_memory_slider: Entity<SliderState>,
+    _ver_memory_slider_sub: Subscription,
+    dragging_ver_memory_slider: bool,
+    last_slider_max_mb: u32,
+    last_versions_rev: u64,
+    last_mem_epoch: u64,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<NavAction> for VersionManagePage {}
+
+impl VersionManagePage {
+    pub fn new(
+        store: Entity<AppStore>,
+        game_dir: PathBuf,
+        ver_name: String,
+        active_tab: VersionManageTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        if active_tab == VersionManageTab::Settings {
+            store.update(cx, |s, cx| s.refresh_system_memory_now(false, cx));
         }
-        VersionManageTab::Mods => render_ver_overview_tab(app, ver, cx).into_any_element(),
-        VersionManageTab::Content => {
-            render_ver_content_tab(app, ver, window, cx).into_any_element()
+
+        let (
+            ver_opt,
+            alloc_max_mb,
+            global_mem_mb,
+            versions_rev,
+            mem_epoch,
+            content_snapshot,
+        ) = {
+            let s = store.read(cx);
+            let ver = s.state.find_version(&game_dir, &ver_name).cloned();
+            let snap = if active_tab == VersionManageTab::Content {
+                ver.as_ref()
+                    .map(|v| s.state.build_version_content_snapshot(v))
+            } else {
+                None
+            };
+            (
+                ver,
+                s.state.system_memory.allocatable_max_mb(),
+                s.state.config.max_memory_mb,
+                s.versions_revision,
+                s.memory_refresh_epoch,
+                snap,
+            )
+        };
+
+        let settings = ver_opt
+            .as_ref()
+            .map(|v| VersionSettings::load_or_default(&v.version_dir))
+            .unwrap_or_default();
+        let current_mod_files = if active_tab == VersionManageTab::Mods {
+            ver_opt
+                .as_ref()
+                .map(|v| list_mods(&v.version_dir))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let init_mem_mb = settings
+            .max_memory_mb
+            .unwrap_or(global_mem_mb)
+            .clamp(1024, alloc_max_mb);
+
+        let ver_jvm_args_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx)
+                .placeholder("例如：-XX:+UseG1GC -Dfml.ignoreInvalidMinecraftCertificates=true");
+            if !settings.extra_jvm_args.is_empty() {
+                input.set_value(&settings.extra_jvm_args, window, cx);
+            }
+            input
+        });
+        let ver_width_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("宽（如 1280）");
+            if let Some(w) = settings.window_width {
+                input.set_value(w.to_string(), window, cx);
+            }
+            input
+        });
+        let ver_height_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("高（如 720）");
+            if let Some(h) = settings.window_height {
+                input.set_value(h.to_string(), window, cx);
+            }
+            input
+        });
+        let ver_rename_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("输入新的版本目录名称");
+            input.set_value(&ver_name, window, cx);
+            input
+        });
+
+        let ver_memory_slider = cx.new(|_| {
+            SliderState::new()
+                .min(1024.0)
+                .max(alloc_max_mb as f32)
+                .step(256.0)
+                .default_value(init_mem_mb as f32)
+        });
+        let ver_memory_slider_sub = Self::bind_version_memory_slider(&ver_memory_slider, cx);
+
+        let sub_store = cx.observe(&store, |this, store, cx| {
+            let (rev, mem_ep, new_max) = {
+                let s = store.read(cx);
+                (
+                    s.versions_revision,
+                    s.memory_refresh_epoch,
+                    s.state.system_memory.allocatable_max_mb(),
+                )
+            };
+            if rev != this.last_versions_rev {
+                this.last_versions_rev = rev;
+                this.reload_local_disk_views(cx);
+            }
+            if mem_ep != this.last_mem_epoch {
+                this.last_mem_epoch = mem_ep;
+                if !this.dragging_ver_memory_slider && new_max != this.last_slider_max_mb {
+                    this.rebuild_version_memory_slider(cx);
+                }
+            }
+            cx.notify();
+        });
+
+        Self {
+            page_id: next_page_instance_id(),
+            store,
+            game_dir,
+            ver_name,
+            active_tab,
+            focus_handle: cx.focus_handle(),
+            scroll_handle: ScrollHandle::new(),
+            delete_focus_anchor: SmoothFocusAnchor::default(),
+            confirming_delete: false,
+            active_resource_link_picker: None,
+            settings,
+            current_mod_files,
+            content_snapshot,
+            ver_jvm_args_input,
+            ver_width_input,
+            ver_height_input,
+            ver_rename_input,
+            ver_memory_slider,
+            _ver_memory_slider_sub: ver_memory_slider_sub,
+            dragging_ver_memory_slider: false,
+            last_slider_max_mb: alloc_max_mb,
+            last_versions_rev: versions_rev,
+            last_mem_epoch: mem_epoch,
+            _subscriptions: vec![sub_store],
         }
-        VersionManageTab::Settings => {
-            render_ver_settings_tab(app, ver, window, cx).into_any_element()
+    }
+
+    fn current_version(&self, cx: &gpui_kit::App) -> Option<ScannedVersion> {
+        self.store
+            .read(cx)
+            .state
+            .find_version(&self.game_dir, &self.ver_name)
+            .cloned()
+    }
+
+    fn reload_local_disk_views(&mut self, cx: &mut Context<Self>) {
+        let Some(ver) = self.current_version(cx) else {
+            return;
+        };
+        match self.active_tab {
+            VersionManageTab::Mods => {
+                self.current_mod_files = list_mods(&ver.version_dir);
+            }
+            VersionManageTab::Content => {
+                self.content_snapshot = Some(
+                    self.store
+                        .read(cx)
+                        .state
+                        .build_version_content_snapshot(&ver),
+                );
+            }
+            VersionManageTab::Settings => {
+                self.settings = VersionSettings::load_or_default(&ver.version_dir);
+            }
+            VersionManageTab::Overview => {}
         }
+    }
+
+    fn persist_settings(&self, cx: &gpui_kit::App) -> anyhow::Result<()> {
+        let Some(ver) = self.current_version(cx) else {
+            anyhow::bail!("未找到当前管理的目标版本");
+        };
+        self.settings
+            .save(&ver.version_dir)
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    fn bind_version_memory_slider(
+        slider: &Entity<SliderState>,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe(slider, |this, _, event: &SliderEvent, cx| {
+            let max_mb = this.store.read(cx).state.system_memory.allocatable_max_mb();
+            match event {
+                SliderEvent::Change(val) => {
+                    this.dragging_ver_memory_slider = true;
+                    let mb = (val.end().round() as u32).clamp(1024, max_mb);
+                    if this.settings.max_memory_mb != Some(mb) {
+                        this.settings.max_memory_mb = Some(mb);
+                        cx.notify();
+                    }
+                }
+                SliderEvent::Release(val) => {
+                    this.dragging_ver_memory_slider = false;
+                    let mb = (val.end().round() as u32).clamp(1024, max_mb);
+                    this.settings.max_memory_mb = Some(mb);
+                    match this.persist_settings(cx) {
+                        Ok(()) => {
+                            this.store.update(cx, |s, cx| {
+                                s.show_toast(format!("当前版本独立最大内存已保存：{mb} MB"), cx);
+                            });
+                        }
+                        Err(err) => {
+                            this.store.update(cx, |s, cx| {
+                                s.show_error_toast("保存版本内存设置失败", err, cx);
+                            });
+                        }
+                    }
+                    if max_mb != this.last_slider_max_mb {
+                        this.rebuild_version_memory_slider(cx);
+                    }
+                }
+            }
+        })
+    }
+
+    fn rebuild_version_memory_slider(&mut self, cx: &mut Context<Self>) {
+        let (max_mb, global_mem) = {
+            let s = self.store.read(cx);
+            (
+                s.state.system_memory.allocatable_max_mb(),
+                s.state.config.max_memory_mb,
+            )
+        };
+        let current_mb = self
+            .settings
+            .max_memory_mb
+            .unwrap_or(global_mem)
+            .clamp(1024, max_mb);
+        let slider = cx.new(|_| {
+            SliderState::new()
+                .min(1024.0)
+                .max(max_mb as f32)
+                .step(256.0)
+                .default_value(current_mb as f32)
+        });
+        self._ver_memory_slider_sub = Self::bind_version_memory_slider(&slider, cx);
+        self.ver_memory_slider = slider;
+        self.last_slider_max_mb = max_mb;
+    }
+
+    /// 供根组件在收到 `AppStoreSignal::VersionJavaProbed` 时写回当前版本独立 Java 路径。
+    pub fn apply_probed_java(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.settings.java_mode = VersionJavaMode::Custom;
+        self.settings.java_path = Some(path);
+        if let Err(err) = self.persist_settings(cx) {
+            self.store.update(cx, |s, cx| {
+                s.show_error_toast("保存独立 Java 配置失败", err, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn set_version_memory_override(
+        &mut self,
+        mb_opt: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (max_mb, global_mem) = {
+            let s = self.store.read(cx);
+            (
+                s.state.system_memory.allocatable_max_mb(),
+                s.state.config.max_memory_mb,
+            )
+        };
+        let clamped_opt = mb_opt.map(|m| m.clamp(1024, max_mb));
+        self.settings.max_memory_mb = clamped_opt;
+        let display_val = clamped_opt.unwrap_or(global_mem).clamp(1024, max_mb);
+        self.ver_memory_slider.update(cx, |slider, cx| {
+            slider.set_value(display_val as f32, window, cx);
+        });
+        match self.persist_settings(cx) {
+            Ok(()) => {
+                let msg = match clamped_opt {
+                    Some(v) => format!("当前版本独立最大内存已设为：{v} MB"),
+                    None => "当前版本内存已恢复为继承全局设置".to_string(),
+                };
+                self.store.update(cx, |s, cx| s.show_toast(msg, cx));
+            }
+            Err(err) => {
+                self.store
+                    .update(cx, |s, cx| s.show_error_toast("保存版本内存设置失败", err, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_version_java_mode(
+        &mut self,
+        mode: VersionJavaMode,
+        path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.java_mode = mode;
+        self.settings.java_path = match mode {
+            VersionJavaMode::Custom => path,
+            VersionJavaMode::InheritGlobal | VersionJavaMode::Auto => None,
+        };
+        match self.persist_settings(cx) {
+            Ok(()) => {
+                let msg = match mode {
+                    VersionJavaMode::InheritGlobal => "已恢复继承全局 Java 设置",
+                    VersionJavaMode::Auto => "已设为独立自动匹配最佳 Java",
+                    VersionJavaMode::Custom => "已为当前版本独立指定 Java 运行时",
+                };
+                self.store.update(cx, |s, cx| s.show_toast(msg, cx));
+            }
+            Err(err) => {
+                self.store
+                    .update(cx, |s, cx| s.show_error_toast("保存独立 Java 配置失败", err, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_version_fullscreen(&mut self, cx: &mut Context<Self>) {
+        self.settings.fullscreen = !self.settings.fullscreen;
+        let on = self.settings.fullscreen;
+        match self.persist_settings(cx) {
+            Ok(()) => {
+                self.store.update(cx, |s, cx| {
+                    s.show_toast(
+                        if on {
+                            "已开启此版本全屏启动"
+                        } else {
+                            "已关闭此版本全屏启动"
+                        },
+                        cx,
+                    );
+                });
+            }
+            Err(err) => {
+                self.store
+                    .update(cx, |s, cx| s.show_error_toast("保存全屏设置失败", err, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_version_resolution_preset(
+        &mut self,
+        preset: Option<(u32, u32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.fullscreen = false;
+        self.settings.window_width = preset.map(|(w, _)| w);
+        self.settings.window_height = preset.map(|(_, h)| h);
+        let w_str = self
+            .settings
+            .window_width
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let h_str = self
+            .settings
+            .window_height
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        self.ver_width_input.update(cx, |i, cx| {
+            i.set_value(&w_str, window, cx);
+        });
+        self.ver_height_input.update(cx, |i, cx| {
+            i.set_value(&h_str, window, cx);
+        });
+        match self.persist_settings(cx) {
+            Ok(()) => {
+                let msg = match preset {
+                    Some((w, h)) => format!("启动窗口分辨率已设为 {w} × {h}"),
+                    None => "启动窗口分辨率已恢复默认".to_string(),
+                };
+                self.store.update(cx, |s, cx| s.show_toast(msg, cx));
+            }
+            Err(err) => {
+                self.store
+                    .update(cx, |s, cx| s.show_error_toast("保存分辨率设置失败", err, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_version_text_settings(&mut self, cx: &mut Context<Self>) {
+        let w_raw = self.ver_width_input.read(cx).value().trim().to_string();
+        let h_raw = self.ver_height_input.read(cx).value().trim().to_string();
+        let jvm_raw = self.ver_jvm_args_input.read(cx).value().trim().to_string();
+
+        let parsed_res = if w_raw.is_empty() && h_raw.is_empty() {
+            (None, None)
+        } else {
+            let (Ok(w), Ok(h)) = (w_raw.parse::<u32>(), h_raw.parse::<u32>()) else {
+                self.store.update(cx, |s, cx| {
+                    s.show_toast("窗口宽高必须同时填写有效整数，或同时留空恢复默认", cx);
+                });
+                return;
+            };
+            if w < 320 || h < 240 {
+                self.store.update(cx, |s, cx| {
+                    s.show_toast("窗口分辨率过小（需不小于 320 × 240）", cx);
+                });
+                return;
+            }
+            (Some(w), Some(h))
+        };
+
+        self.settings.window_width = parsed_res.0;
+        self.settings.window_height = parsed_res.1;
+        self.settings.extra_jvm_args = jvm_raw;
+        match self.persist_settings(cx) {
+            Ok(()) => {
+                self.store.update(cx, |s, cx| {
+                    s.show_toast("版本独立 JVM 参数与分辨率已保存", cx);
+                });
+            }
+            Err(err) => {
+                self.store
+                    .update(cx, |s, cx| s.show_error_toast("保存版本设置失败", err, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn reset_version_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings = VersionSettings::default();
+        self.ver_jvm_args_input.update(cx, |i, cx| {
+            i.set_value("", window, cx);
+        });
+        self.ver_width_input.update(cx, |i, cx| {
+            i.set_value("", window, cx);
+        });
+        self.ver_height_input.update(cx, |i, cx| {
+            i.set_value("", window, cx);
+        });
+        self.rebuild_version_memory_slider(cx);
+        match self.persist_settings(cx) {
+            Ok(()) => {
+                self.store.update(cx, |s, cx| {
+                    s.show_toast("已将此版本全部覆写项恢复为继承全局设置", cx);
+                });
+            }
+            Err(err) => {
+                self.store
+                    .update(cx, |s, cx| s.show_error_toast("重置版本设置失败", err, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn rename_managing_version(&mut self, cx: &mut Context<Self>) {
+        let new_raw = self.ver_rename_input.read(cx).value().trim().to_string();
+        if new_raw.is_empty() || new_raw == self.ver_name {
+            return;
+        }
+        let game_dir = self.game_dir.clone();
+        let old_name = self.ver_name.clone();
+        if let Some(new_name) = self
+            .store
+            .update(cx, |s, cx| s.rename_version(&game_dir, &old_name, &new_raw, cx))
+        {
+            self.ver_name = new_name.clone();
+            cx.emit(NavAction::RenameManagingVersion(new_name));
+            cx.notify();
+        }
+    }
+
+    fn verify_managing_version_integrity(&mut self, cx: &mut Context<Self>) {
+        let game_dir = self.game_dir.clone();
+        let ver_name = self.ver_name.clone();
+        self.store.update(cx, |s, cx| {
+            s.verify_version_integrity(game_dir, ver_name, cx);
+        });
+    }
+
+    fn delete_managing_version(&mut self, cx: &mut Context<Self>) {
+        let game_dir = self.game_dir.clone();
+        let ver_name = self.ver_name.clone();
+        let ok = self
+            .store
+            .update(cx, |s, cx| s.delete_version(&game_dir, &ver_name, cx));
+        if ok {
+            cx.emit(NavAction::ExitVersionManage);
+        }
+    }
+
+    fn check_managing_mods_updates(&mut self, cx: &mut Context<Self>) {
+        let Some(ver) = self.current_version(cx) else {
+            return;
+        };
+        let mods = self.current_mod_files.clone();
+        self.store.update(cx, |s, cx| {
+            s.check_local_mods_updates(ver.version_dir, mods, ver.mc_version, ver.loader_kind, cx);
+        });
+    }
+
+    fn update_single_local_mod(
+        &mut self,
+        mod_path: PathBuf,
+        latest: ModrinthVersion,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ver) = self.current_version(cx) else {
+            return;
+        };
+        let game_dir = self.game_dir.clone();
+        let toast = format!("正在更新 Mod 至 v{}...", latest.version_number);
+        self.store.update(cx, |s, cx| {
+            s.update_local_mods(game_dir, ver.version_dir, vec![(mod_path, latest)], toast, cx);
+        });
+    }
+
+    fn update_all_local_mods(&mut self, cx: &mut Context<Self>) {
+        let Some(ver) = self.current_version(cx) else {
+            return;
+        };
+        let items: Vec<(PathBuf, ModrinthVersion)> = self
+            .store
+            .read(cx)
+            .state
+            .local_mod_updates
+            .iter()
+            .filter_map(|(path, info)| info.latest_version.clone().map(|lv| (path.clone(), lv)))
+            .collect();
+        let count = items.len();
+        let game_dir = self.game_dir.clone();
+        self.store.update(cx, |s, cx| {
+            s.update_local_mods(
+                game_dir,
+                ver.version_dir,
+                items,
+                format!("开始批量更新 {count} 个本地 Mod..."),
+                cx,
+            );
+        });
+    }
+
+    fn toggle_local_mod(&mut self, mod_path: &Path, cx: &mut Context<Self>) {
+        let game_dir = self.game_dir.clone();
+        let ok = self
+            .store
+            .update(cx, |s, cx| s.toggle_local_mod(&game_dir, mod_path, cx));
+        if ok {
+            self.reload_local_disk_views(cx);
+            cx.notify();
+        }
+    }
+
+    fn delete_local_mod(&mut self, mod_path: &Path, cx: &mut Context<Self>) {
+        let game_dir = self.game_dir.clone();
+        let ok = self
+            .store
+            .update(cx, |s, cx| s.delete_local_mod(&game_dir, mod_path, cx));
+        if ok {
+            self.reload_local_disk_views(cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_resource_link_picker(&mut self, kind: SharedResourceKind, cx: &mut Context<Self>) {
+        if self.active_resource_link_picker == Some(kind) {
+            self.active_resource_link_picker = None;
+        } else {
+            self.active_resource_link_picker = Some(kind);
+        }
+        cx.notify();
+    }
+
+    fn link_current_version_resource_to(
+        &mut self,
+        kind: SharedResourceKind,
+        target_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ver) = self.current_version(cx) else {
+            return;
+        };
+        let game_dir = self.game_dir.clone();
+        let ok = self.store.update(cx, |s, cx| {
+            s.link_version_resource_to(&game_dir, &ver.version_dir, kind, target_dir, cx)
+        });
+        if ok {
+            self.active_resource_link_picker = None;
+            self.reload_local_disk_views(cx);
+            cx.notify();
+        }
+    }
+
+    fn browse_and_link_current_version_resource(
+        &mut self,
+        kind: SharedResourceKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ver) = self.current_version(cx) else {
+            return;
+        };
+        self.active_resource_link_picker = None;
+        let game_dir = self.game_dir.clone();
+        self.store.update(cx, |s, cx| {
+            s.browse_and_link_version_resource(game_dir, ver.version_dir, kind, cx);
+        });
+    }
+
+    fn sync_current_version_resource_to_global(
+        &mut self,
+        kind: SharedResourceKind,
+        cx: &mut Context<Self>,
+    ) {
+        let target_opt = self
+            .store
+            .read(cx)
+            .state
+            .config
+            .shared_resource_dirs
+            .get(kind.dir_name())
+            .cloned();
+        if let Some(target_dir) = target_opt {
+            self.link_current_version_resource_to(kind, target_dir, cx);
+        } else {
+            self.store.update(cx, |s, cx| {
+                s.show_toast("请先在「设置 → 跨版本资源共享」配置对应共享源目录", cx);
+            });
+        }
+    }
+
+    fn unlink_current_version_resource(&mut self, kind: SharedResourceKind, cx: &mut Context<Self>) {
+        let Some(ver) = self.current_version(cx) else {
+            return;
+        };
+        let game_dir = self.game_dir.clone();
+        let ok = self.store.update(cx, |s, cx| {
+            s.unlink_version_resource(&game_dir, &ver.version_dir, kind, cx)
+        });
+        if ok {
+            self.active_resource_link_picker = None;
+            self.reload_local_disk_views(cx);
+            cx.notify();
+        }
+    }
+}
+
+impl Render for VersionManagePage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(ver) = self.current_version(cx) else {
+            let colors = self.store.read(cx).state.colors();
+            return div()
+                .id(("ver-manage-missing", self.page_id))
+                .track_focus(&self.focus_handle)
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .text_color(colors.muted)
+                .child("目标版本不存在或已被移除")
+                .into_any_element();
+        };
+
+        let body = match self.active_tab {
+            VersionManageTab::Overview => render_ver_overview_tab(self, ver, cx).into_any_element(),
+            VersionManageTab::Mods if ver.has_mods_dir() => {
+                render_ver_mods_tab(self, ver, cx).into_any_element()
+            }
+            VersionManageTab::Mods => render_ver_overview_tab(self, ver, cx).into_any_element(),
+            VersionManageTab::Content => {
+                render_ver_content_tab(self, ver, window, cx).into_any_element()
+            }
+            VersionManageTab::Settings => {
+                render_ver_settings_tab(self, ver, window, cx).into_any_element()
+            }
+        };
+
+        div()
+            .id(("ver-manage-page-root", self.page_id))
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .child(body)
+            .into_any_element()
     }
 }
 
 /// 2.1 版本概览与快捷目录入口页（严格依据版本文件夹下实际存在的子目录动态展示）
 fn render_ver_overview_tab(
-    app: &HatchyApp,
+    page: &VersionManagePage,
     ver: ScannedVersion,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<VersionManagePage>,
 ) -> impl IntoElement {
-    let colors = app.state.colors();
+    let colors = page.store.read(cx).state.colors();
     let has_mods = ver.has_mods_dir();
     let has_config = ver.has_config_dir();
     let has_saves = ver.has_saves_dir();
@@ -687,14 +1418,16 @@ fn render_ver_overview_tab(
             .cursor_pointer()
             .hover(|s| s.bg(colors.card_hover))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_path_in_explorer(&target, cx);
+                this.store
+                    .update(cx, |s, cx| s.open_path_in_explorer(&target, cx));
             }))
             .child(Icon::new(IconName::FolderOpen).xsmall())
             .child(label)
     };
 
-    isolated_scroll_y(
-        "ver-overview-scroll",
+    smooth_scroll_y(
+        ("ver-overview-scroll", page.page_id),
+        &page.scroll_handle,
         div()
             .w_full()
             .flex()
@@ -851,18 +1584,23 @@ fn render_ver_overview_tab(
 
 /// 2.2 版本独立模组管理页（全面防窄宽挤压：标题与工具栏分两行可换行，列表行左右严格分配宽度）
 fn render_ver_mods_tab(
-    app: &HatchyApp,
+    page: &VersionManagePage,
     ver: ScannedVersion,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<VersionManagePage>,
 ) -> impl IntoElement {
-    let colors = app.state.colors();
-    let mods = app.state.current_mod_files.clone();
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
+    let mods = page.current_mod_files.clone();
     let mods_dir = ver.version_dir.join("mods");
     let enabled_count = mods.iter().filter(|m| m.enabled).count();
     let disabled_count = mods.len().saturating_sub(enabled_count);
-    let checking_updates = app.state.checking_mod_updates;
-    let updating_mods = app.state.updating_local_mods;
-    let mod_updates = app.state.local_mod_updates.clone();
+    let checking_updates = store.state.checking_mod_updates;
+    let updating_mods = store.state.updating_local_mods;
+    let mod_updates = if store.local_mod_updates_version_dir.as_deref() == Some(&ver.version_dir) {
+        store.state.local_mod_updates.clone()
+    } else {
+        std::collections::HashMap::new()
+    };
     let updatable_count = mod_updates.values().filter(|u| u.has_update()).count();
 
     div()
@@ -935,7 +1673,9 @@ fn render_ver_mods_tab(
                                 .hover(|s| s.bg(colors.card_hover))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let _ = std::fs::create_dir_all(&mods_dir);
-                                    this.open_path_in_explorer(&mods_dir, cx);
+                                    this.store.update(cx, |s, cx| {
+                                        s.open_path_in_explorer(&mods_dir, cx);
+                                    });
                                 }))
                                 .child(Icon::new(IconName::FolderOpen).xsmall())
                                 .child("打开 mods 目录"),
@@ -958,7 +1698,7 @@ fn render_ver_mods_tab(
                                 .cursor_pointer()
                                 .hover(|s| s.bg(colors.card_hover))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.reload_managed_mods();
+                                    this.reload_local_disk_views(cx);
                                     cx.notify();
                                 }))
                                 .child(Icon::new(IconName::RefreshCw).xsmall())
@@ -1038,10 +1778,10 @@ fn render_ver_mods_tab(
                                 .font_weight(FontWeight::BOLD)
                                 .cursor_pointer()
                                 .hover(|s| s.bg(colors.accent_hover))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.exit_version_manage(cx);
-                                    this.switch_route(AppRoute::Download, cx);
-                                    this.switch_download_tab(DownloadTab::ModrinthMod, cx);
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(NavAction::SwitchToDownloadTab(
+                                        DownloadTab::ModrinthMod,
+                                    ));
                                 }))
                                 .child("去 Modrinth 找模组"),
                         ),
@@ -1060,8 +1800,9 @@ fn render_ver_mods_tab(
                 .border_color(colors.border)
                 .flex()
                 .flex_col()
-                .child(isolated_scroll_y(
-                    "mods-mgr-list-scroll",
+                .child(smooth_scroll_y(
+                    ("mods-mgr-list-scroll", page.page_id),
+                    &page.scroll_handle,
                     if mods.is_empty() {
                         div()
                             .w_full()
@@ -1322,22 +2063,21 @@ fn render_ver_mods_tab(
 
 /// 2.3 存档、资源包、光影包与 Mod 组合管理页（支持 Windows NTFS Junction 跨版本共享与 Mod 组合热切）
 fn render_ver_content_tab(
-    app: &HatchyApp,
+    page: &VersionManagePage,
     ver: ScannedVersion,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<VersionManagePage>,
 ) -> impl IntoElement {
-    let colors = app.state.colors();
-    let active_picker = app.state.active_resource_link_picker;
-    let shared_dirs = app.state.config.shared_resource_dirs.clone();
-    let snapshot = app
-        .state
-        .version_content_snapshot
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
+    let active_picker = page.active_resource_link_picker;
+    let shared_dirs = store.state.config.shared_resource_dirs.clone();
+    let snapshot = page
+        .content_snapshot
         .as_ref()
         .filter(|s| s.version_dir == ver.version_dir);
 
-    // 收集本机所有其他版本实例，供「链接到其他版本」目标列表展示
-    let other_versions: Vec<ScannedVersion> = app
+    let other_versions: Vec<ScannedVersion> = store
         .state
         .all_versions()
         .into_iter()
@@ -1347,7 +2087,6 @@ fn render_ver_content_tab(
 
     let saves_list = snapshot.map(|s| s.saves_list.clone()).unwrap_or_default();
 
-    // 逐类构建 5 张可管理目录卡片（渲染全程读取内存快照，零磁盘 I/O，确保 120fps 丝滑展开/收起）
     let mut resource_cards = Vec::with_capacity(SharedResourceKind::ALL.len());
     for (kind_idx, kind) in SharedResourceKind::ALL.into_iter().enumerate() {
         let dir = ver.version_dir.join(kind.dir_name());
@@ -1458,12 +2197,11 @@ fn render_ver_content_tab(
 
         let global_for_panel = global_shared_target.clone();
         let picker_reveal = reveal_panel(
-            ("ver-res-picker-reveal", kind_idx),
+            ("ver-res-picker-reveal", page.page_id.wrapping_mul(17).wrapping_add(kind_idx as u64)),
             is_picker_open,
             window,
             cx,
             |cx| {
-                // 将顶部 10px 间距内置于 `MotionReveal` 裁剪区域内，避免外层 `card.gap` 在展开首帧/收起末帧突然跳变
                 div().w_full().pt(px(10.)).child(
                     div()
                         .w_full()
@@ -1475,7 +2213,6 @@ fn render_ver_content_tab(
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        // 1. Mods 置顶「选择 Mod 组合文件夹」主按钮；其他资源展示全局共享源入口
                         .when(is_mods, |panel| {
                             panel.child(
                                 div()
@@ -1586,11 +2323,11 @@ fn render_ver_content_tab(
                                     )
                                     .child(
                                         div()
-                                            .id(("ver-res-goto-settings", kind_idx))
+                                            .id(("ver-res-go-settings", kind_idx))
                                             .flex_shrink_0()
-                                            .px(px(8.))
+                                            .px(px(9.))
                                             .py(px(4.))
-                                            .rounded(px(6.))
+                                            .rounded(px(7.))
                                             .bg(colors.card)
                                             .border_1()
                                             .border_color(colors.border)
@@ -1598,16 +2335,14 @@ fn render_ver_content_tab(
                                             .text_color(colors.text)
                                             .cursor_pointer()
                                             .hover(|s| s.bg(colors.card_hover))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.exit_version_manage(cx);
-                                                this.switch_route(AppRoute::Settings, cx);
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.emit(NavAction::SwitchRoute(AppRoute::Settings));
                                             }))
                                             .child("前往设置"),
                                     )
                                     .into_any_element(),
                             })
                         })
-                        // 2. 链接到本机其他已安装版本的同名目录
                         .child(
                             div()
                                 .text_size(px(11.5))
@@ -1709,7 +2444,6 @@ fn render_ver_content_tab(
                                 }))
                                 .into_any_element()
                         })
-                        // 3. 浏览选择电脑任意文件夹（非 Mods 在底部补充）
                         .when(!is_mods, |panel| {
                             panel.child(
                                 div()
@@ -1756,7 +2490,6 @@ fn render_ver_content_tab(
             })
             .flex()
             .flex_col()
-            // 卡片顶栏：左侧名称/徽章/路径 + 右侧操作按钮
             .child(
                 div()
                     .w_full()
@@ -1867,13 +2600,14 @@ fn render_ver_content_tab(
                                         .cursor_pointer()
                                         .hover(|s| s.bg(colors.card_hover))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_path_in_explorer(&dir_for_open, cx);
+                                            this.store.update(cx, |s, cx| {
+                                                s.open_path_in_explorer(&dir_for_open, cx);
+                                            });
                                         }))
                                         .child(Icon::new(IconName::FolderOpen).xsmall())
                                         .child("打开目录"),
                                 )
                             })
-                            // 支持全局共享的资源卡：若全局已配置且当前非空拦截未触发、且尚未与全局一致，提供一键「同步全局设置」按钮
                             .when(
                                 supports_global
                                     && global_shared_target.is_some()
@@ -1976,14 +2710,14 @@ fn render_ver_content_tab(
                             }),
                     ),
             )
-            // 展开的链接目标选择面板（`MotionReveal` 真实高度平滑伸缩）
             .when_some(picker_reveal, |card, panel| card.child(panel));
 
         resource_cards.push(card);
     }
 
-    isolated_scroll_y(
-        "ver-content-scroll",
+    smooth_scroll_y(
+        ("ver-content-scroll", page.page_id),
+        &page.scroll_handle,
         div()
             .w_full()
             .flex()
@@ -2040,16 +2774,14 @@ fn render_ver_content_tab(
                             .cursor_pointer()
                             .hover(|s| s.bg(colors.card_hover))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.reload_managed_version_content();
+                                this.reload_local_disk_views(cx);
                                 cx.notify();
                             }))
                             .child(Icon::new(IconName::RefreshCw).xsmall())
                             .child("刷新状态"),
                     ),
             )
-            // 5 类常驻可管理目录卡片：资源包 / 光影包 / 模组组合(mods) / 世界存档 / 游戏截图
             .children(resource_cards)
-            // 若当前版本可见存档非空，保留存档列表预览（本地独立目录与 Junction 共享目录均支持）
             .when(!saves_list.is_empty(), |this| {
                 this.child(
                     div()
@@ -2084,21 +2816,24 @@ fn render_ver_content_tab(
     )
 }
 
-/// 2.4 版本独立设置与实例运维页（Phase 7.1：独立内存/Java/JVM参数/分辨率覆写 + 重命名/校验/安全删除）
+/// 2.4 版本独立设置与实例运维页（独立内存/Java/JVM参数/分辨率覆写 + 重命名/校验/安全删除）
 fn render_ver_settings_tab(
-    app: &HatchyApp,
+    page: &VersionManagePage,
     ver: ScannedVersion,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<VersionManagePage>,
 ) -> impl IntoElement {
-    let colors = app.state.colors();
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
     let req_java = required_java_major(&ver.mc_version, None);
     let root_dir = ver.version_dir.clone();
-    let cfg = app.state.managing_version_settings.clone();
-    let global_mem = app.state.config.max_memory_mb;
-    let verifying = app.state.verifying_integrity;
-    let confirming_delete = app.state.confirming_delete_version;
-    let javas = app.state.java_installations.clone();
+    let cfg = page.settings.clone();
+    let global_mem = store.state.config.max_memory_mb;
+    let global_java = store.state.config.default_java_path.clone();
+    let verifying = store.state.verifying_integrity;
+    let confirming_delete = page.confirming_delete;
+    let javas = store.state.java_installations.clone();
+    let sys_mem = store.state.system_memory;
 
     let info_row = |k: &'static str, v: String| {
         div()
@@ -2129,7 +2864,6 @@ fn render_ver_settings_tab(
             )
     };
 
-    let sys_mem = app.state.system_memory;
     let total_mb = sys_mem.total_mb.max(1024);
     let used_mb = sys_mem.used_mb.min(total_mb);
     let alloc_max_mb = sys_mem.allocatable_max_mb();
@@ -2140,13 +2874,13 @@ fn render_ver_settings_tab(
     let smooth_used_ratio = animated_ratio("ver-mem-used-ratio", used_ratio, window, cx);
     let smooth_alloc_ratio = animated_ratio("ver-mem-alloc-ratio", alloc_ratio, window, cx);
     let ver_name_for_delete = ver.name.clone();
+    let delete_anchor_for_track = page.delete_focus_anchor.clone();
     let delete_confirm_panel = reveal_panel(
-        "ver-delete-confirm-reveal",
+        ("ver-delete-confirm-reveal", page.page_id),
         confirming_delete,
         window,
         cx,
         |cx| {
-            // 将顶部 12px 间距包进裁剪容器内部，收起末帧零突跳
             div().w_full().pt(px(12.)).child(
                 div()
                     .w_full()
@@ -2192,14 +2926,14 @@ fn render_ver_settings_tab(
                                     .text_color(colors.text)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.confirming_delete_version = false;
-                                        this.ver_delete_focus_anchor.cancel_focus();
+                                        this.confirming_delete = false;
+                                        this.delete_focus_anchor.cancel_focus();
                                         cx.notify();
                                     }))
                                     .child("取消"),
                             )
                             .child(
-                                app.ver_delete_focus_anchor.track(
+                                delete_anchor_for_track.track(
                                     div()
                                         .id("ver-delete-confirm-btn")
                                         .px(px(11.))
@@ -2239,9 +2973,10 @@ fn render_ver_settings_tab(
         _ => None,
     };
 
-    isolated_scroll_y_with_focus_anchor(
-        "ver-settings-scroll",
-        app.ver_delete_focus_anchor.clone(),
+    smooth_scroll_y_with_focus_anchor(
+        ("ver-settings-scroll", page.page_id),
+        &page.scroll_handle,
+        page.delete_focus_anchor.clone(),
         div()
             .w_full()
             .flex()
@@ -2289,8 +3024,8 @@ fn render_ver_settings_tab(
                                 .text_color(colors.muted)
                                 .cursor_pointer()
                                 .hover(|s| s.bg(colors.card_hover).text_color(colors.text))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.reset_version_settings(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reset_version_settings(window, cx);
                                 }))
                                 .child("全部恢复继承全局"),
                         )
@@ -2328,7 +3063,7 @@ fn render_ver_settings_tab(
                     .flex()
                     .flex_col()
                     .gap(px(12.))
-                    // 独立最大堆内存（滑条 + 设备已使用与将分配内存双段可视化展示）
+                    // 独立最大堆内存
                     .child(
                         div()
                             .flex()
@@ -2416,7 +3151,10 @@ fn render_ver_settings_tab(
                                                             .text_color(colors.text)
                                                     })
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.refresh_memory_sliders(cx);
+                                                        this.store.update(cx, |s, cx| {
+                                                            s.refresh_system_memory_now(true, cx);
+                                                        });
+                                                        this.rebuild_version_memory_slider(cx);
                                                     }))
                                                     .child(Icon::new(IconName::RefreshCw).xsmall())
                                                     .child("刷新内存"),
@@ -2523,12 +3261,12 @@ fn render_ver_settings_tab(
                                             ),
                                     ),
                             )
-                            // 原生可拖拽内存滑条（上限为 设备上限 - 设备已使用内存）
+                            // 原生可拖拽内存滑条
                             .child(
                                 div()
                                     .w_full()
                                     .py(px(3.))
-                                    .child(Slider::new(&app.ver_memory_slider)),
+                                    .child(Slider::new(&page.ver_memory_slider)),
                             )
                             .child(
                                 div()
@@ -2584,9 +3322,7 @@ fn render_ver_settings_tab(
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.set_version_memory_override(
-                                                            None,
-                                                            Some(window),
-                                                            cx,
+                                                            None, window, cx,
                                                         );
                                                     }))
                                                     .child("继承全局"),
@@ -2625,7 +3361,7 @@ fn render_ver_settings_tab(
                                                         move |this, _, window, cx| {
                                                             this.set_version_memory_override(
                                                                 Some(mb),
-                                                                Some(window),
+                                                                window,
                                                                 cx,
                                                             );
                                                         },
@@ -2673,7 +3409,9 @@ fn render_ver_settings_tab(
                                             .cursor_pointer()
                                             .hover(|s| s.bg(colors.card_hover))
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.browse_version_java_executable(cx);
+                                                this.store.update(cx, |s, cx| {
+                                                    s.browse_version_java_executable(cx);
+                                                });
                                             }))
                                             .child("手动浏览 java.exe..."),
                                     ),
@@ -2684,7 +3422,7 @@ fn render_ver_settings_tab(
                                     .text_color(colors.muted)
                                     .truncate()
                                     .child(match cfg.java_mode {
-                                        VersionJavaMode::InheritGlobal => match &app.state.config.default_java_path {
+                                        VersionJavaMode::InheritGlobal => match &global_java {
                                             Some(global_p) => {
                                                 format!("当前继承全局设置：{}", global_p.display())
                                             }
@@ -2938,8 +3676,10 @@ fn render_ver_settings_tab(
                                             colors.text
                                         })
                                         .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.set_version_resolution_preset(preset_val, cx);
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.set_version_resolution_preset(
+                                                preset_val, window, cx,
+                                            );
                                         }))
                                         .child(*label)
                                 },
@@ -2956,7 +3696,7 @@ fn render_ver_settings_tab(
                                 div()
                                     .w(px(120.))
                                     .child(
-                                        Input::new(&app.ver_width_input)
+                                        Input::new(&page.ver_width_input)
                                             .h(px(32.))
                                             .text_size(px(12.)),
                                     ),
@@ -2966,7 +3706,7 @@ fn render_ver_settings_tab(
                                 div()
                                     .w(px(120.))
                                     .child(
-                                        Input::new(&app.ver_height_input)
+                                        Input::new(&page.ver_height_input)
                                             .h(px(32.))
                                             .text_size(px(12.)),
                                     ),
@@ -3000,7 +3740,7 @@ fn render_ver_settings_tab(
                                             .flex_1()
                                             .min_w(px(200.))
                                             .child(
-                                                Input::new(&app.ver_jvm_args_input)
+                                                Input::new(&page.ver_jvm_args_input)
                                                     .h(px(32.))
                                                     .text_size(px(12.)),
                                             ),
@@ -3058,7 +3798,7 @@ fn render_ver_settings_tab(
                                     .flex_1()
                                     .min_w(px(180.))
                                     .child(
-                                        Input::new(&app.ver_rename_input)
+                                        Input::new(&page.ver_rename_input)
                                             .h(px(32.))
                                             .text_size(px(12.)),
                                     ),
@@ -3084,7 +3824,7 @@ fn render_ver_settings_tab(
                                     .child("重命名版本"),
                             ),
                     )
-                    // 工具动作行 + 删除二次确认警告条（合在同一无 gap 容器内，避免末帧突跳）
+                    // 工具动作行 + 删除二次确认警告条
                     .child(
                         div()
                             .w_full()
@@ -3147,7 +3887,9 @@ fn render_ver_settings_tab(
                                             .cursor_pointer()
                                             .hover(|s| s.bg(colors.card_hover))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.open_path_in_explorer(&root_dir, cx);
+                                                this.store.update(cx, |s, cx| {
+                                                    s.open_path_in_explorer(&root_dir, cx);
+                                                });
                                             }))
                                             .child(Icon::new(IconName::FolderOpen).xsmall())
                                             .child("打开版本目录"),
@@ -3165,9 +3907,8 @@ fn render_ver_settings_tab(
                                             .text_color(colors.text)
                                             .cursor_pointer()
                                             .hover(|s| s.bg(colors.card_hover))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.exit_version_manage(cx);
-                                                this.switch_route(AppRoute::Settings, cx);
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.emit(NavAction::SwitchRoute(AppRoute::Settings));
                                             }))
                                             .child("调整全局默认设置"),
                                     )
@@ -3191,8 +3932,8 @@ fn render_ver_settings_tab(
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(colors.card_hover))
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.state.confirming_delete_version = true;
-                                                    this.ver_delete_focus_anchor.request_focus();
+                                                    this.confirming_delete = true;
+                                                    this.delete_focus_anchor.request_focus();
                                                     cx.notify();
                                                 }))
                                                 .child(Icon::new(IconName::Trash).xsmall())
@@ -3200,7 +3941,6 @@ fn render_ver_settings_tab(
                                         )
                                     }),
                             )
-                            // 删除二次确认警告条（`MotionReveal` 真实高度展开 + 平滑滚动聚焦）
                             .when_some(delete_confirm_panel, |this, panel| this.child(panel)),
                     ),
             ),

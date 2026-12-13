@@ -26,13 +26,16 @@ pub fn render_update_modal(
     window: &mut Window,
     cx: &mut Context<HatchyApp>,
 ) -> Option<AnyElement> {
-    let colors = app.state.colors();
-    let update_state = app.state.app_update_state.clone();
-    let open = app.state.update_modal_open && update_state.available_update().is_some();
+    let store = app.store.read(cx);
+    let colors = store.state.colors();
+    let update_state = store.state.app_update_state.clone();
+    let open = store.state.update_modal_open && update_state.available_update().is_some();
 
     let Some(update) = update_state.available_update().cloned() else {
         // 即使没有关联更新信息也保持 Presence key 稳定，确保关闭后平滑离场
-        let on_empty_close = cx.listener(|this, _, _, cx| this.close_update_modal(cx));
+        let on_empty_close = cx.listener(|this, _, _, cx| {
+            this.store.update(cx, |s, cx| s.close_update_modal(cx));
+        });
         return modal_presence(
             "app-update-modal-presence",
             false,
@@ -43,9 +46,9 @@ pub fn render_update_modal(
         );
     };
 
-    let game_active = !matches!(app.state.launch_state, HatchLaunchState::Idle);
+    let game_active = !matches!(store.state.launch_state, HatchLaunchState::Idle);
     let bg_download_active =
-        app.state.active_download.is_some() || app.state.java_download.is_some();
+        app.download.read(cx).is_installing_busy() || store.state.java_download.is_some();
 
     let (is_downloading, is_ready, error_msg, dl_ratio, dl_stage, dl_detail) = match &update_state {
         AppUpdateState::Downloading {
@@ -139,31 +142,35 @@ pub fn render_update_modal(
     };
 
     let on_backdrop_close = cx.listener(|this, _, _, cx| {
-        this.close_update_modal(cx);
+        this.store.update(cx, |s, cx| s.close_update_modal(cx));
     });
     let on_close_btn = cx.listener(|this, _, _, cx| {
-        this.close_update_modal(cx);
+        this.store.update(cx, |s, cx| s.close_update_modal(cx));
     });
     let on_hide_bg_btn = cx.listener(|this, _, _, cx| {
-        this.close_update_modal(cx);
+        this.store.update(cx, |s, cx| s.close_update_modal(cx));
     });
     let on_ready_later_btn = cx.listener(|this, _, _, cx| {
-        this.close_update_modal(cx);
+        this.store.update(cx, |s, cx| s.close_update_modal(cx));
     });
     let on_later_btn = cx.listener(|this, _, _, cx| {
-        this.close_update_modal(cx);
+        this.store.update(cx, |s, cx| s.close_update_modal(cx));
     });
     let on_skip_btn = cx.listener(|this, _, _, cx| {
-        this.skip_available_update_version(cx);
+        this.store
+            .update(cx, |s, cx| s.skip_available_update_version(cx));
     });
     let on_download_btn = cx.listener(|this, _, _, cx| {
-        this.start_app_update_download(cx);
+        this.store
+            .update(cx, |s, cx| s.start_app_update_download(cx));
     });
     let on_cancel_dl_btn = cx.listener(|this, _, _, cx| {
-        this.cancel_app_update_download(cx);
+        this.store
+            .update(cx, |s, cx| s.cancel_app_update_download(cx));
     });
     let on_restart_btn = cx.listener(|this, _, _, cx| {
-        this.restart_and_apply_update(cx);
+        this.store
+            .update(cx, |s, cx| s.restart_and_apply_update(cx));
     });
 
     modal_presence(
@@ -177,7 +184,7 @@ pub fn render_update_modal(
                 .w(px(480.))
                 .p(px(20.))
                 .rounded(px(16.))
-                .bg(colors.card)
+                .bg(colors.modal_surface())
                 .border_1()
                 .border_color(colors.border)
                 .shadow_lg()

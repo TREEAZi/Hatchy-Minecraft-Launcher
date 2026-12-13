@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 authors = ["TREEAZi"]
 license = "GPL-3.0-only"
@@ -40,7 +40,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # 压缩、图像与哈希校验
 encoding_rs = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
-image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 getrandom = "0.3"
 md-5 = "0.10"
 sha1 = "0.10"

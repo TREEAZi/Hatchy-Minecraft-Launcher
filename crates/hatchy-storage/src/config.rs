@@ -40,10 +40,58 @@ pub enum DownloadMirror {
     Official,
 }
 
+/// 自定义静态壁纸配置（默认关闭，仅保存开关、缓存相对路径与视觉混合参数）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WallpaperConfig {
+    /// 是否启用自定义壁纸背景
+    pub enabled: bool,
+    /// 降采样清晰壁纸相对路径（位于可执行文件同级 `./hatchy/wallpaper_raw_<timestamp>.png`）
+    pub raw_path: Option<String>,
+    /// 离线高斯模糊壁纸相对路径（位于可执行文件同级 `./hatchy/wallpaper_blur_<timestamp>.png`）
+    pub blur_path: Option<String>,
+    /// 全屏可读性遮罩透明度（`0.0 ~ 0.85`，默认 `0.45`）
+    pub overlay_opacity: f32,
+    /// 模糊混合层强度（`0.0 ~ 1.0`，默认 `0.0`）
+    pub blur_intensity: f32,
+}
+
+impl Default for WallpaperConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            raw_path: None,
+            blur_path: None,
+            overlay_opacity: 0.45,
+            blur_intensity: 0.0,
+        }
+    }
+}
+
+impl WallpaperConfig {
+    /// 规范化浮点参数，防止手动编辑配置导致越界或 `NaN`。
+    pub fn sanitize(&mut self) {
+        self.overlay_opacity = if self.overlay_opacity.is_finite() {
+            self.overlay_opacity.clamp(0.0, 0.85)
+        } else {
+            0.45
+        };
+        self.blur_intensity = if self.blur_intensity.is_finite() {
+            self.blur_intensity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+}
+
 /// 启动器全局配置模型。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub server_root: Option<PathBuf>,
+    /// 服务器启动就绪后自动开启 EasyTier 房间码联机
+    #[serde(default)]
+    pub server_auto_share: bool,
     /// 外观主题
     pub theme: ThemeMode,
     /// 当前启用的自定义主题名（对应 `.hatchy/theme/<主题名>.toml`；为 `Some` 时与内置 `theme` 互斥覆盖）
@@ -52,6 +100,9 @@ pub struct AppConfig {
     /// 吉祥物与启动器图标组（新版像素 / 旧版图标）
     #[serde(default)]
     pub icon_pack: IconPack,
+    /// 自定义静态壁纸背景配置
+    #[serde(default)]
+    pub wallpaper: WallpaperConfig,
     /// 最大堆内存（MB，对应 `-Xmx`）
     pub max_memory_mb: u32,
     /// 用户手动指定的默认 Java 路径（为空时自动探测匹配）
@@ -115,9 +166,12 @@ const fn default_auto_check_update() -> bool {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            server_root: None,
+            server_auto_share: false,
             theme: ThemeMode::Light,
             custom_theme: None,
             icon_pack: IconPack::New,
+            wallpaper: WallpaperConfig::default(),
             max_memory_mb: 4096,
             default_java_path: None,
             download_mirror: DownloadMirror::Bmclapi,
@@ -148,7 +202,8 @@ impl AppConfig {
             return Ok(Self::default());
         }
         let raw = std::fs::read_to_string(path)?;
-        let config = toml::from_str(&raw)?;
+        let mut config: Self = toml::from_str(&raw)?;
+        config.wallpaper.sanitize();
         Ok(config)
     }
 
@@ -178,9 +233,18 @@ mod tests {
         let path = dir.join("config.toml");
 
         let cfg = AppConfig {
+            server_root: Some(PathBuf::from("测试服务器")),
+            server_auto_share: false,
             theme: ThemeMode::Dark,
             custom_theme: Some("深海蓝".into()),
             icon_pack: IconPack::Legacy,
+            wallpaper: WallpaperConfig {
+                enabled: true,
+                raw_path: Some("./hatchy/wallpaper_raw_1765123456789.png".into()),
+                blur_path: Some("./hatchy/wallpaper_blur_1765123456789.png".into()),
+                overlay_opacity: 0.55,
+                blur_intensity: 0.35,
+            },
             max_memory_mb: 6144,
             default_java_path: Some(PathBuf::from(r"C:\Program Files\Zulu\zulu-21\bin\java.exe")),
             download_mirror: DownloadMirror::Official,

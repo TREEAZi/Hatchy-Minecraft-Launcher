@@ -40,3 +40,6 @@ desktop.ini
 
 # 自托管 Cloudflare Worker 联机信令与私有引导节点（不随主仓库公开）
 /cloudflare/
+
+# antigravity rules
+/.agents/rules

@@ -21,17 +21,18 @@ pub fn render_empty_game_dir_modal(
     window: &mut Window,
     cx: &mut Context<HatchyApp>,
 ) -> Option<AnyElement> {
-    let colors = app.state.colors();
-    let open = app.state.empty_game_dir_prompt.is_some();
+    let store = app.store.read(cx);
+    let colors = store.state.colors();
+    let open = store.state.empty_game_dir_prompt.is_some();
     let default_path_str = default_minecraft_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| ".minecraft".to_string());
 
-    let active_action = app
+    let active_action = store
         .state
         .empty_game_dir_prompt
         .as_ref()
-        .or(app.state.last_empty_dir_action.as_ref());
+        .or(store.state.last_empty_dir_action.as_ref());
 
     let action_hint = match active_action {
         Some(PendingGameDirAction::StartWizardInstall { instance_name, .. }) => {
@@ -51,19 +52,24 @@ pub fn render_empty_game_dir_modal(
     };
 
     let on_backdrop_close = cx.listener(|this, _, _, cx| {
-        this.dismiss_empty_game_dir_prompt(cx);
+        this.store
+            .update(cx, |s, cx| s.dismiss_empty_game_dir_prompt(cx));
     });
     let on_close_btn = cx.listener(|this, _, _, cx| {
-        this.dismiss_empty_game_dir_prompt(cx);
+        this.store
+            .update(cx, |s, cx| s.dismiss_empty_game_dir_prompt(cx));
     });
     let on_cancel_btn = cx.listener(|this, _, _, cx| {
-        this.dismiss_empty_game_dir_prompt(cx);
+        this.store
+            .update(cx, |s, cx| s.dismiss_empty_game_dir_prompt(cx));
     });
     let on_browse_btn = cx.listener(|this, _, _, cx| {
-        this.confirm_prompt_browse_game_dir(cx);
+        this.store
+            .update(cx, |s, cx| s.confirm_prompt_browse_game_dir(cx));
     });
     let on_create_btn = cx.listener(|this, _, _, cx| {
-        this.confirm_prompt_create_default_game_dir(cx);
+        this.store
+            .update(cx, |s, cx| s.confirm_prompt_create_default_game_dir(cx));
     });
 
     modal_presence(
@@ -77,7 +83,7 @@ pub fn render_empty_game_dir_modal(
                 .w(px(450.))
                 .p(px(20.))
                 .rounded(px(16.))
-                .bg(colors.card)
+                .bg(colors.modal_surface())
                 .border_1()
                 .border_color(colors.border)
                 .shadow_lg()

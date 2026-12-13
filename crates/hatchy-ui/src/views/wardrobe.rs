@@ -3,34 +3,144 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
-    div, img, prelude::FluentBuilder as _, px,
+    AnyElement, Context, Entity, EventEmitter, FocusHandle, FontWeight, InteractiveElement as _,
+    IntoElement, ObjectFit, ParentElement as _, Render, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Window, div, img,
+    prelude::FluentBuilder as _, px,
 };
 use hatchy_storage::{SkinModelVariant, StoredAccountKind};
 
-use crate::app::HatchyApp;
 use crate::components::motion::{
     SegmentedItem, SegmentedStyle, loading_spinner, sliding_segmented_bar,
 };
-use crate::components::scroll_box::isolated_scroll_y_box;
-use crate::components::skin_viewer_3d::render_skin_viewer_3d_card;
+use crate::components::scroll_box::smooth_scroll_y_box;
+use crate::components::skin_viewer_3d::{Skin3dViewerController, render_skin_viewer_3d_card};
+use crate::managers::{AppStore, NavAction, WardrobeManager, next_page_instance_id};
+use crate::state::AccountModalTab;
 use crate::theme::HatchyColors;
 
+/// 「皮肤与披风」独立页面视图（3D 镜头姿态与滚动位置随切页重置；云端档案与上传任务订阅 `WardrobeManager`）。
+pub struct WardrobePage {
+    page_id: u64,
+    pub store: Entity<AppStore>,
+    pub wardrobe: Entity<WardrobeManager>,
+    pub skin_viewer: Skin3dViewerController,
+    focus_handle: FocusHandle,
+    right_scroll_handle: ScrollHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<NavAction> for WardrobePage {}
+
+impl WardrobePage {
+    pub fn new(
+        store: Entity<AppStore>,
+        wardrobe: Entity<WardrobeManager>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // 初始化分流：若正在同步云端档案或上传皮肤则仅绑定展示；若空闲且账号变化则自动拉取云端档案
+        let should_fetch = {
+            let wm = wardrobe.read(cx);
+            let s = store.read(cx);
+            !wm.is_busy()
+                && s.state.active_account().is_some_and(|acc| {
+                    acc.kind == StoredAccountKind::Microsoft
+                        && wm.state.account_uuid.as_deref() != Some(acc.uuid.as_str())
+                })
+        };
+        if should_fetch {
+            store.update(cx, |s, cx| s.refresh_wardrobe_profile(cx));
+        }
+
+        let s1 = cx.observe(&store, |_, _, cx| cx.notify());
+        let s2 = cx.observe(&wardrobe, |_, _, cx| cx.notify());
+        Self {
+            page_id: next_page_instance_id(),
+            store,
+            wardrobe,
+            skin_viewer: Skin3dViewerController::default(),
+            focus_handle: cx.focus_handle(),
+            right_scroll_handle: ScrollHandle::new(),
+            _subscriptions: vec![s1, s2],
+        }
+    }
+
+    fn preview_saved_skin(&mut self, skin_id: &str, cx: &mut Context<Self>) {
+        let res = self
+            .wardrobe
+            .update(cx, |w, cx| w.preview_saved_skin(skin_id, cx));
+        match res {
+            Ok(_) => {
+                self.skin_viewer.focus_front();
+                cx.notify();
+            }
+            Err(err) => {
+                self.store
+                    .update(cx, |s, cx| s.show_error_toast("加载皮肤预览失败", err, cx));
+            }
+        }
+    }
+
+    fn delete_saved_skin(&mut self, skin_id: &str, cx: &mut Context<Self>) {
+        let repo = self.store.read(cx).state.skin_library_repo();
+        let res = self
+            .wardrobe
+            .update(cx, |w, cx| w.delete_saved_skin(&repo, skin_id, cx));
+        match res {
+            Ok(_) => {
+                self.store
+                    .update(cx, |s, cx| s.show_toast("已从本地皮肤文件夹移除", cx));
+            }
+            Err(err) => {
+                self.store.update(cx, |s, cx| s.show_toast(err, cx));
+            }
+        }
+    }
+
+    fn reload_local_skin_library(&mut self, cx: &mut Context<Self>) {
+        let repo = self.store.read(cx).state.skin_library_repo();
+        let res = self
+            .wardrobe
+            .update(cx, |w, cx| w.reload_local_skins(&repo, cx));
+        match res {
+            Ok(count) => {
+                self.store.update(cx, |s, cx| {
+                    s.show_toast(format!("已刷新本地皮肤文件夹（共 {count} 款皮肤）"), cx);
+                });
+            }
+            Err(err) => {
+                self.store
+                    .update(cx, |s, cx| s.show_error_toast("扫描本地皮肤文件夹失败", err, cx));
+            }
+        }
+    }
+}
+
+impl Render for WardrobePage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        render_wardrobe_view(self, window, cx)
+    }
+}
+
 /// 渲染「皮肤与披风」独立主页面。
-pub fn render_wardrobe_view(
-    app: &HatchyApp,
+fn render_wardrobe_view(
+    page: &WardrobePage,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<WardrobePage>,
 ) -> AnyElement {
-    let colors = app.state.colors();
-    let active_acc = app.state.active_account().cloned();
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
+    let active_acc = store.state.active_account().cloned();
     let acc_kind = active_acc
         .as_ref()
         .map(|a| a.kind)
         .unwrap_or(StoredAccountKind::Offline);
     let is_ms = acc_kind == StoredAccountKind::Microsoft;
-    let wardrobe = &app.state.wardrobe;
+    let (wardrobe_loading, wardrobe_busy, wardrobe_error) = {
+        let wm = page.wardrobe.read(cx);
+        (wm.state.loading, wm.state.busy, wm.state.error.clone())
+    };
 
     let (acc_badge, acc_badge_bg, acc_badge_fg) = match acc_kind {
         StoredAccountKind::Microsoft => ("微软正版".to_string(), colors.mint_soft, colors.mint),
@@ -73,9 +183,9 @@ pub fn render_wardrobe_view(
             .cursor_pointer()
             .hover(|s| s.bg(colors.card_hover))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.refresh_wardrobe_profile(cx);
+                this.store.update(cx, |s, cx| s.refresh_wardrobe_profile(cx));
             }))
-            .child(if wardrobe.loading || wardrobe.busy {
+            .child(if wardrobe_loading || wardrobe_busy {
                 loading_spinner(colors.beak)
             } else {
                 Icon::new(IconName::RefreshCw)
@@ -83,9 +193,9 @@ pub fn render_wardrobe_view(
                     .text_color(colors.muted)
                     .into_any_element()
             })
-            .child(if wardrobe.loading {
+            .child(if wardrobe_loading {
                 "正在同步档案..."
-            } else if wardrobe.busy {
+            } else if wardrobe_busy {
                 "正在同步云端..."
             } else {
                 "刷新云端档案"
@@ -113,7 +223,8 @@ pub fn render_wardrobe_view(
                 .cursor_pointer()
                 .hover(|s| s.bg(colors.accent_hover))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_external_url(&web_url, cx);
+                    this.store
+                        .update(cx, |s, cx| s.open_external_url(&web_url, cx));
                 }))
                 .child(Icon::new(IconName::Globe).xsmall())
                 .child("前往皮肤站修改 ↗")
@@ -134,19 +245,17 @@ pub fn render_wardrobe_view(
             .text_color(colors.accent_fg)
             .cursor_pointer()
             .hover(|s| s.bg(colors.accent_hover))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_account_modal(window, cx);
-                this.state.account_modal_tab = crate::state::AccountModalTab::AddMicrosoft;
-                cx.notify();
+            .on_click(cx.listener(|_, _, _, cx| {
+                cx.emit(NavAction::OpenAccountModal(AccountModalTab::AddMicrosoft));
             }))
             .child("登录微软正版账号")
             .into_any_element(),
     };
 
-    let viewer_3d = render_skin_viewer_3d_card(app, window, cx);
-    let skin_manage_card = render_skin_manage_card(app, is_ms, acc_kind, &colors, window, cx);
-    let cape_manage_card = render_cape_manage_card(app, is_ms, &colors, cx);
-    let library_card = render_saved_skins_card(app, &colors, cx);
+    let viewer_3d = render_skin_viewer_3d_card(page, window, cx);
+    let skin_manage_card = render_skin_manage_card(page, is_ms, acc_kind, &colors, window, cx);
+    let cape_manage_card = render_cape_manage_card(page, is_ms, &colors, cx);
+    let library_card = render_saved_skins_card(page, &colors, cx);
 
     let right_scroll_body = div()
         .w_full()
@@ -154,7 +263,7 @@ pub fn render_wardrobe_view(
         .flex_col()
         .gap(px(14.))
         .pb(px(16.))
-        .when_some(wardrobe.error.clone(), |el, err| {
+        .when_some(wardrobe_error, |el, err| {
             el.child(
                 div()
                     .w_full()
@@ -182,8 +291,7 @@ pub fn render_wardrobe_view(
                             .id("wardrobe-err-close")
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.wardrobe.error = None;
-                                cx.notify();
+                                this.wardrobe.update(cx, |w, cx| w.clear_error(cx));
                             }))
                             .child(Icon::new(IconName::X).xsmall().text_color(colors.wattle)),
                     ),
@@ -194,6 +302,8 @@ pub fn render_wardrobe_view(
         .child(library_card);
 
     div()
+        .id(("page-wardrobe", page.page_id))
+        .track_focus(&page.focus_handle)
         .w_full()
         .h_full()
         .flex()
@@ -265,8 +375,9 @@ pub fn render_wardrobe_view(
                         .flex_1()
                         .min_w(px(0.))
                         .h_full()
-                        .child(isolated_scroll_y_box(
-                            "wardrobe-right-scroll",
+                        .child(smooth_scroll_y_box(
+                            ("wardrobe-right-scroll", page.page_id),
+                            &page.right_scroll_handle,
                             |b| b.size_full().pr(px(6.)),
                             right_scroll_body,
                         )),
@@ -277,19 +388,31 @@ pub fn render_wardrobe_view(
 
 /// 右栏卡片 1：皮肤模型、同步到云端与上传/导入操作。
 fn render_skin_manage_card(
-    app: &HatchyApp,
+    page: &WardrobePage,
     is_ms: bool,
     acc_kind: StoredAccountKind,
     colors: &HatchyColors,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<WardrobePage>,
 ) -> AnyElement {
-    let wardrobe = &app.state.wardrobe;
-    let busy = wardrobe.busy || wardrobe.loading;
-
-    let variant_idx = match wardrobe.selected_variant {
-        SkinModelVariant::Classic => 0,
-        SkinModelVariant::Slim => 1,
+    let (busy, variant_idx, previewing_local_entry, sync_summary) = {
+        let wm = page.wardrobe.read(cx);
+        let wardrobe = &wm.state;
+        let busy = wardrobe.busy || wardrobe.loading;
+        let variant_idx = match wardrobe.selected_variant {
+            SkinModelVariant::Classic => 0,
+            SkinModelVariant::Slim => 1,
+        };
+        let previewing_local_entry = wardrobe
+            .previewing_local_skin_id
+            .as_deref()
+            .and_then(|id| wm.saved_skins.iter().find(|s| s.id == id).cloned());
+        let sync_summary = format!(
+            "当前皮肤：{} · {}",
+            wardrobe.current_skin_label,
+            wardrobe.selected_variant.display_zh()
+        );
+        (busy, variant_idx, previewing_local_entry, sync_summary)
     };
     let variant_items = [
         (
@@ -311,8 +434,7 @@ fn render_skin_manage_card(
         label,
         width_px,
         on_click: Box::new(cx.listener(move |this, _, _, cx| {
-            this.state.wardrobe.selected_variant = var;
-            cx.notify();
+            this.wardrobe.update(cx, |w, cx| w.set_variant(var, cx));
         })),
     })
     .collect();
@@ -337,17 +459,6 @@ fn render_skin_manage_card(
         },
         window,
         cx,
-    );
-
-    let previewing_local_entry = wardrobe
-        .previewing_local_skin_id
-        .as_deref()
-        .and_then(|id| app.state.saved_skins.iter().find(|s| s.id == id).cloned());
-
-    let sync_summary = format!(
-        "当前皮肤：{} · {}",
-        wardrobe.current_skin_label,
-        wardrobe.selected_variant.display_zh()
     );
 
     div()
@@ -425,7 +536,8 @@ fn render_skin_manage_card(
                                 b.cursor_pointer()
                                     .hover(|s| s.bg(colors.accent_hover))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.sync_current_wardrobe_to_cloud(cx);
+                                        this.store
+                                            .update(cx, |s, cx| s.sync_current_wardrobe_to_cloud(cx));
                                     }))
                             })
                             .when(busy, |b| b.opacity(0.6))
@@ -452,7 +564,7 @@ fn render_skin_manage_card(
                         .cursor_pointer()
                         .hover(|s| s.bg(colors.card_hover))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.import_skin_to_library(cx);
+                            this.store.update(cx, |s, cx| s.import_skin_to_library(cx));
                         }))
                         .child(Icon::new(IconName::Blocks).xsmall().text_color(colors.muted))
                         .child("导入至本地库"),
@@ -495,7 +607,7 @@ fn render_skin_manage_card(
                             .cursor_pointer()
                             .hover(|s| s.bg(colors.card_hover))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_wardrobe_profile(cx);
+                                this.store.update(cx, |s, cx| s.refresh_wardrobe_profile(cx));
                             }))
                             .child("恢复云端皮肤"),
                     )
@@ -530,12 +642,13 @@ fn render_skin_manage_card(
 
 /// 右栏卡片 2：正版披风管理网格。
 fn render_cape_manage_card(
-    app: &HatchyApp,
+    page: &WardrobePage,
     is_ms: bool,
     colors: &HatchyColors,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<WardrobePage>,
 ) -> AnyElement {
-    let wardrobe = &app.state.wardrobe;
+    let wm = page.wardrobe.read(cx);
+    let wardrobe = &wm.state;
     let busy = wardrobe.busy || wardrobe.loading;
 
     let body: AnyElement = if !is_ms {
@@ -595,7 +708,8 @@ fn render_cape_manage_card(
                     el.cursor_pointer()
                         .hover(|s| s.bg(colors.card_hover))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.select_minecraft_cape(None, cx);
+                            this.store
+                                .update(cx, |s, cx| s.select_minecraft_cape(None, cx));
                         }))
                 })
                 .when(busy, |el| el.opacity(0.65))
@@ -652,7 +766,10 @@ fn render_cape_manage_card(
                         el.cursor_pointer()
                             .hover(|s| s.bg(colors.card_hover))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_minecraft_cape(Some(cape_id.clone()), cx);
+                                this.skin_viewer.focus_back();
+                                this.store.update(cx, |s, cx| {
+                                    s.select_minecraft_cape(Some(cape_id.clone()), cx);
+                                });
                             }))
                     })
                     .when(busy, |el| el.opacity(0.65))
@@ -792,12 +909,13 @@ fn render_cape_manage_card(
 
 /// 右栏卡片 3：基于 `.hatchy/skins/` 文件夹的本地皮肤库（含全部 9 款官方默认皮肤及角色标签）。
 fn render_saved_skins_card(
-    app: &HatchyApp,
+    page: &WardrobePage,
     colors: &HatchyColors,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<WardrobePage>,
 ) -> AnyElement {
-    let skins = &app.state.saved_skins;
-    let previewing_id = app.state.wardrobe.previewing_local_skin_id.as_deref();
+    let wm = page.wardrobe.read(cx);
+    let skins = &wm.saved_skins;
+    let previewing_id = wm.state.previewing_local_skin_id.as_deref();
 
     let body = if skins.is_empty() {
         div()
@@ -1052,7 +1170,9 @@ fn render_saved_skins_card(
                                 .cursor_pointer()
                                 .hover(|s| s.bg(colors.card_hover))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_skins_folder(cx);
+                                    let dir = this.store.read(cx).state.skins_dir();
+                                    this.store
+                                        .update(cx, |s, cx| s.open_path_in_explorer(&dir, cx));
                                 }))
                                 .child(Icon::new(IconName::FolderOpen).xsmall())
                                 .child("打开文件夹"),

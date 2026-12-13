@@ -56,6 +56,14 @@ impl DownloadSource for BmclapiSource {
                 "https://bmclapi2.bangbang93.com/maven",
             ),
             (
+                "https://meta.fabricmc.net",
+                "https://bmclapi2.bangbang93.com/fabric-meta",
+            ),
+            (
+                "https://maven.minecraftforge.net",
+                "https://bmclapi2.bangbang93.com/maven",
+            ),
+            (
                 "https://files.minecraftforge.net/maven",
                 "https://bmclapi2.bangbang93.com/maven",
             ),

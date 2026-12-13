@@ -1,37 +1,300 @@
-//! 内置联机视图（EasyTier `--no-tun` 沙箱 + Hatchy 魔数认证 + L7 MC 协议守卫）。
+//! 内置联机独立页面视图 `MultiplayerPage`（EasyTier `--no-tun` 沙箱 + Hatchy 魔数认证 + L7 MC 协议守卫）。
+//!
+//! 状态分离设计：
+//! - 已建立的联机房间、建房/加房过渡态、房主守卫实时指标与局域网世界扫描结果托管于长期存活的 `MultiplayerManager`；
+//! - 本页仅保存未连接时的临时表单输入框、页签切换状态、高级端口折叠态与自有 `ScrollHandle` / `FocusHandle`；
+//! - 切走时不中断活跃房间；再次切回时，若房间仍在连接/过渡中则直接恢复实时视图，若空闲则重置表单并重启局域网发现。
+
+use std::net::Ipv4Addr;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _, px,
+    AppContext as _, Context, Entity, EventEmitter, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Render, ScrollHandle, StatefulInteractiveElement as _, Styled,
+    Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use hatchy_core::multiplayer::{
-    ActiveRoomSummary, ExtraPortProtocol, MAX_EXTRA_PORTS, MultiplayerRole,
-    format_room_code_display,
+    ActiveRoomSummary, ExtraPortProtocol, ExtraPortSpec, HostRoomParams, JoinRoomParams,
+    MAX_EXTRA_PORTS, MultiplayerRole, format_room_code_display,
 };
 
-use crate::app::HatchyApp;
 use crate::components::motion::{
     SegmentedItem, SegmentedStyle, loading_spinner, page_enter, pulsing_status_dot,
     sliding_segmented_bar,
 };
-use crate::components::scroll_box::isolated_scroll_y_with_reset;
+use crate::components::scroll_box::smooth_scroll_y_with_reset;
+use crate::managers::{AppStore, MultiplayerManager, NavAction, next_page_instance_id};
 use crate::state::MultiplayerSetupTab;
 
+/// 内置联机独立页面视图实体。
+pub struct MultiplayerPage {
+    page_id: u64,
+    store: Entity<AppStore>,
+    multiplayer: Entity<MultiplayerManager>,
+    focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
+    mp_room_name_input: Entity<InputState>,
+    mp_host_port_input: Entity<InputState>,
+    mp_host_password_input: Entity<InputState>,
+    mp_extra_port_input: Entity<InputState>,
+    mp_join_code_input: Entity<InputState>,
+    mp_join_password_input: Entity<InputState>,
+    setup_tab: MultiplayerSetupTab,
+    setup_tab_seq: u64,
+    advanced_open: bool,
+    extra_ports: Vec<ExtraPortSpec>,
+    extra_port_proto: ExtraPortProtocol,
+    selected_lan_port: Option<u16>,
+    max_players: u8,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<NavAction> for MultiplayerPage {}
+
+impl MultiplayerPage {
+    pub fn new(
+        store: Entity<AppStore>,
+        multiplayer: Entity<MultiplayerManager>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let default_max_players = store.read(cx).state.config.mp_default_max_players;
+        multiplayer.update(cx, |m, cx| m.on_page_enter(cx));
+
+        let mp_room_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如：周末生存小窝（留空自动生成）"));
+        let mp_host_port_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("如 54321（或点击上方世界自动填充）")
+        });
+        let mp_host_password_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("留空则无需密码");
+            s.set_masked(true, window, cx);
+            s
+        });
+        let mp_extra_port_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如：24454（语音模组端口）"));
+        let mp_join_code_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如：AB3K9P"));
+        let mp_join_password_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("如房主设了密码请填写");
+            s.set_masked(true, window, cx);
+            s
+        });
+
+        let sub_store = cx.observe(&store, |_, _, cx| cx.notify());
+        let sub_mp = cx.observe(&multiplayer, |_, _, cx| cx.notify());
+
+        Self {
+            page_id: next_page_instance_id(),
+            store,
+            multiplayer,
+            focus_handle: cx.focus_handle(),
+            scroll_handle: ScrollHandle::new(),
+            mp_room_name_input,
+            mp_host_port_input,
+            mp_host_password_input,
+            mp_extra_port_input,
+            mp_join_code_input,
+            mp_join_password_input,
+            setup_tab: MultiplayerSetupTab::Host,
+            setup_tab_seq: 0,
+            advanced_open: false,
+            extra_ports: Vec::new(),
+            extra_port_proto: ExtraPortProtocol::Udp,
+            selected_lan_port: None,
+            max_players: default_max_players,
+            _subscriptions: vec![sub_store, sub_mp],
+        }
+    }
+
+    /// 点选自动发现的本地局域网世界，自动回填端口与房间标题。
+    fn select_lan_world(
+        &mut self,
+        port: u16,
+        motd: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_lan_port = Some(port);
+        self.mp_host_port_input.update(cx, |input, cx| {
+            input.set_value(port.to_string(), window, cx);
+        });
+        if self.mp_room_name_input.read(cx).value().trim().is_empty() {
+            self.mp_room_name_input.update(cx, |input, cx| {
+                input.set_value(&motd, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// 读取输入框端口并添加到高级附加端口列表。
+    fn submit_extra_port_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.mp_extra_port_input.read(cx).value().trim().to_string();
+        let Ok(port) = raw.parse::<u16>() else {
+            self.store
+                .update(cx, |s, cx| s.show_toast("请输入有效的端口号（1024~65535）", cx));
+            return;
+        };
+        if port < 1024 {
+            self.store
+                .update(cx, |s, cx| s.show_toast("端口号必须位于 1024~65535 之间", cx));
+            return;
+        }
+        if self.extra_ports.len() >= MAX_EXTRA_PORTS {
+            self.store.update(cx, |s, cx| {
+                s.show_toast(format!("最多仅支持附加 {MAX_EXTRA_PORTS} 个模组端口"), cx);
+            });
+            return;
+        }
+        let spec = ExtraPortSpec {
+            protocol: self.extra_port_proto,
+            service_port: port,
+        };
+        if self
+            .extra_ports
+            .iter()
+            .any(|p| p.protocol == spec.protocol && p.service_port == spec.service_port)
+        {
+            self.store
+                .update(cx, |s, cx| s.show_toast("该附加端口已在列表中", cx));
+            return;
+        }
+        self.extra_ports.push(spec);
+        self.mp_extra_port_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        cx.notify();
+    }
+
+    /// 房主发起建房（开房前由后端执行本地 MC SLP 探活）。
+    fn start_host_multiplayer_room(&mut self, cx: &mut Context<Self>) {
+        if self.multiplayer.read(cx).busy {
+            return;
+        }
+        let port_raw = self.mp_host_port_input.read(cx).value().trim().to_string();
+        let port = if port_raw.is_empty() {
+            self.selected_lan_port.or_else(|| {
+                self.multiplayer
+                    .read(cx)
+                    .lan_worlds
+                    .first()
+                    .map(|w| w.port)
+            })
+        } else {
+            port_raw.parse::<u16>().ok()
+        };
+        let Some(local_mc_port) = port.filter(|&p| p >= 1024) else {
+            self.multiplayer.update(cx, |m, cx| {
+                m.set_error(
+                    "请先在游戏中开启「对局域网开放」，或手动输入有效的本地 MC 端口（1024~65535）"
+                        .into(),
+                    cx,
+                );
+            });
+            return;
+        };
+
+        let room_name = self.mp_room_name_input.read(cx).value().trim().to_string();
+        let password_raw = self
+            .mp_host_password_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let password = (!password_raw.is_empty()).then_some(password_raw);
+
+        let (signaling_url, runtime_dir) = {
+            let store = self.store.read(cx);
+            (
+                store.state.config.mp_signaling_url.clone(),
+                store.state.runtimes_dir(),
+            )
+        };
+
+        let params = HostRoomParams {
+            local_mc_port,
+            room_name,
+            max_players: self.max_players,
+            password,
+            extra_ports: self.extra_ports.clone(),
+            signaling_url,
+            runtime_dir,
+        };
+        self.multiplayer
+            .update(cx, |m, cx| m.start_host(params, cx));
+    }
+
+    /// 访客输入 6 位房间码加入房间。
+    fn join_multiplayer_room(&mut self, cx: &mut Context<Self>) {
+        if self.multiplayer.read(cx).busy {
+            return;
+        }
+        let room_code = self.mp_join_code_input.read(cx).value().trim().to_string();
+        if room_code.is_empty() {
+            self.multiplayer.update(cx, |m, cx| {
+                m.set_error("请输入房主分享的 6 位房间码".into(), cx);
+            });
+            return;
+        }
+        let password_raw = self
+            .mp_join_password_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let password = (!password_raw.is_empty()).then_some(password_raw);
+
+        let (signaling_url, runtime_dir) = {
+            let store = self.store.read(cx);
+            (
+                store.state.config.mp_signaling_url.clone(),
+                store.state.runtimes_dir(),
+            )
+        };
+
+        let params = JoinRoomParams {
+            room_code,
+            password,
+            signaling_url,
+            runtime_dir,
+        };
+        self.multiplayer.update(cx, |m, cx| m.join_room(params, cx));
+    }
+
+    fn leave_multiplayer_room(&mut self, cx: &mut Context<Self>) {
+        self.multiplayer.update(cx, |m, cx| m.leave_room(cx));
+    }
+
+    fn kick_multiplayer_peer(&mut self, guest_ip: Ipv4Addr, cx: &mut Context<Self>) {
+        self.multiplayer.update(cx, |m, _| m.kick_peer(guest_ip));
+        self.store
+            .update(cx, |s, cx| s.show_toast(format!("已踢出并封禁访客 {guest_ip}"), cx));
+    }
+
+    fn copy_text_with_toast(&mut self, text: String, msg: &'static str, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| s.copy_text(&text, msg, cx));
+    }
+}
+
+impl Render for MultiplayerPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        render_multiplayer_view(self, window, cx)
+    }
+}
+
 /// 渲染内置联机主视图（顶部标题栏与页签切换条固定，仅下方内容区滚动）。
-pub fn render_multiplayer_view(
-    app: &HatchyApp,
+fn render_multiplayer_view(
+    page: &MultiplayerPage,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<MultiplayerPage>,
 ) -> impl IntoElement {
-    let colors = app.state.colors();
-    let mp = &app.state.multiplayer;
+    let colors = page.store.read(cx).state.colors();
+    let mp = page.multiplayer.read(cx);
     let active_room = mp.active_room.clone();
     let error = mp.error.clone();
-
-    let scroll_reset_epoch = mp.setup_tab_seq;
+    let scroll_reset_epoch = page.setup_tab_seq;
 
     let fixed_header = div()
         .w_full()
@@ -91,7 +354,7 @@ pub fn render_multiplayer_view(
                     .flex()
                     .flex_row()
                     .items_center()
-                    .child(render_setup_tab_bar(app, window, cx)),
+                    .child(render_setup_tab_bar(page, window, cx)),
             )
         })
         // 错误横幅
@@ -124,8 +387,7 @@ pub fn render_multiplayer_view(
                             .cursor_pointer()
                             .text_color(colors.wattle)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.multiplayer.error = None;
-                                cx.notify();
+                                this.multiplayer.update(cx, |m, cx| m.dismiss_error(cx));
                             }))
                             .child(Icon::new(IconName::X).xsmall()),
                     ),
@@ -138,12 +400,14 @@ pub fn render_multiplayer_view(
             .px(px(24.))
             .py(px(18.))
             .child(if let Some(room) = active_room {
-                render_connected_panel(app, &room, cx).into_any_element()
+                render_connected_panel(page, &room, cx).into_any_element()
             } else {
-                render_setup_panels(app, cx).into_any_element()
+                render_setup_panels(page, cx).into_any_element()
             });
 
     div()
+        .id(("multiplayer-page-root", page.page_id))
+        .track_focus(&page.focus_handle)
         .size_full()
         .flex()
         .flex_col()
@@ -153,8 +417,9 @@ pub fn render_multiplayer_view(
                 .flex_1()
                 .min_h(px(0.))
                 .w_full()
-                .child(isolated_scroll_y_with_reset(
-                    "multiplayer-scroll",
+                .child(smooth_scroll_y_with_reset(
+                    ("multiplayer-scroll", page.page_id),
+                    &page.scroll_handle,
                     scroll_reset_epoch,
                     scroll_body,
                 )),
@@ -162,12 +427,12 @@ pub fn render_multiplayer_view(
 }
 
 fn render_connected_panel(
-    app: &HatchyApp,
+    page: &MultiplayerPage,
     room: &ActiveRoomSummary,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<MultiplayerPage>,
 ) -> impl IntoElement {
-    let colors = app.state.colors();
-    let mp = &app.state.multiplayer;
+    let colors = page.store.read(cx).state.colors();
+    let host_metrics = page.multiplayer.read(cx).host_metrics.clone();
     let display_code = format_room_code_display(&room.room_code);
     let copy_code = display_code.clone();
     let is_host = room.role == MultiplayerRole::Host;
@@ -330,8 +595,8 @@ fn render_connected_panel(
         )
         // 房主专属：安全守卫统计与在线玩家管理
         .when(is_host, |this| {
-            let peers = mp.host_metrics.connected_peers.clone();
-            let blocked = mp.host_metrics.blocked_connections;
+            let peers = host_metrics.connected_peers.clone();
+            let blocked = host_metrics.blocked_connections;
             let extra_summary = if room.extra_ports.is_empty() {
                 "仅放行游戏主端口".to_string()
             } else {
@@ -616,18 +881,18 @@ fn render_connected_panel(
 }
 
 fn render_setup_tab_bar(
-    app: &HatchyApp,
+    page: &MultiplayerPage,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<MultiplayerPage>,
 ) -> impl IntoElement {
-    let colors = app.state.colors();
-    let active_index = match app.state.multiplayer.setup_tab {
+    let colors = page.store.read(cx).state.colors();
+    let active_index = match page.setup_tab {
         MultiplayerSetupTab::Host => 0,
         MultiplayerSetupTab::Join => 1,
     };
 
     sliding_segmented_bar(
-        "mp-setup-tabs",
+        ("mp-setup-tabs", page.page_id),
         active_index,
         vec![
             SegmentedItem {
@@ -635,10 +900,9 @@ fn render_setup_tab_bar(
                 label: "创建房间（房主）",
                 width_px: 152.0,
                 on_click: Box::new(cx.listener(|this, _, _, cx| {
-                    if this.state.multiplayer.setup_tab != MultiplayerSetupTab::Host {
-                        this.state.multiplayer.setup_tab = MultiplayerSetupTab::Host;
-                        this.state.multiplayer.setup_tab_seq =
-                            this.state.multiplayer.setup_tab_seq.wrapping_add(1);
+                    if this.setup_tab != MultiplayerSetupTab::Host {
+                        this.setup_tab = MultiplayerSetupTab::Host;
+                        this.setup_tab_seq = this.setup_tab_seq.wrapping_add(1);
                         cx.notify();
                     }
                 })),
@@ -648,10 +912,9 @@ fn render_setup_tab_bar(
                 label: "加入房间（访客）",
                 width_px: 152.0,
                 on_click: Box::new(cx.listener(|this, _, _, cx| {
-                    if this.state.multiplayer.setup_tab != MultiplayerSetupTab::Join {
-                        this.state.multiplayer.setup_tab = MultiplayerSetupTab::Join;
-                        this.state.multiplayer.setup_tab_seq =
-                            this.state.multiplayer.setup_tab_seq.wrapping_add(1);
+                    if this.setup_tab != MultiplayerSetupTab::Join {
+                        this.setup_tab = MultiplayerSetupTab::Join;
+                        this.setup_tab_seq = this.setup_tab_seq.wrapping_add(1);
                         cx.notify();
                     }
                 })),
@@ -676,11 +939,13 @@ fn render_setup_tab_bar(
     )
 }
 
-fn render_setup_panels(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl IntoElement {
-    let mp = &app.state.multiplayer;
-    let active_tab = mp.setup_tab;
-    let tab_seq = mp.setup_tab_seq;
-    let reduce_motion = app.state.config.reduce_motion;
+fn render_setup_panels(
+    page: &MultiplayerPage,
+    cx: &mut Context<MultiplayerPage>,
+) -> impl IntoElement {
+    let active_tab = page.setup_tab;
+    let tab_seq = page.setup_tab_seq;
+    let reduce_motion = page.store.read(cx).state.config.reduce_motion;
 
     // 首次进入无横向位移；切换至「加入房间」从右侧滑入，切回「创建房间」从左侧滑入
     let slide_offset_x = if tab_seq == 0 {
@@ -693,12 +958,12 @@ fn render_setup_panels(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl Int
     };
 
     let active_page = match active_tab {
-        MultiplayerSetupTab::Host => render_host_setup_page(app, cx),
-        MultiplayerSetupTab::Join => render_join_setup_page(app, cx),
+        MultiplayerSetupTab::Host => render_host_setup_page(page, cx),
+        MultiplayerSetupTab::Join => render_join_setup_page(page, cx),
     };
 
     div().w_full().overflow_hidden().child(page_enter(
-        ("mp-setup-panel-slide", tab_seq),
+        ("mp-setup-panel-slide", page.page_id.wrapping_mul(31).wrapping_add(tab_seq)),
         slide_offset_x,
         px(0.),
         reduce_motion,
@@ -707,7 +972,11 @@ fn render_setup_panels(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl Int
 }
 
 /// 创建房间（房主）整页布局：左侧探测卡 + 表单卡，右侧开房指南 + 安全说明。
-fn render_host_setup_page(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_kit::Div {
+fn render_host_setup_page(
+    page: &MultiplayerPage,
+    cx: &mut Context<MultiplayerPage>,
+) -> gpui_kit::Div {
+    let colors = page.store.read(cx).state.colors();
     div()
         .w_full()
         .flex()
@@ -718,7 +987,7 @@ fn render_host_setup_page(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .child(render_host_setup_card(app, cx)),
+                .child(render_host_setup_card(page, cx)),
         )
         .child(
             div()
@@ -727,19 +996,22 @@ fn render_host_setup_page(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
                 .flex()
                 .flex_col()
                 .gap(px(14.))
-                .child(render_guide_card(app, MultiplayerSetupTab::Host))
-                .child(render_security_card_compact(app)),
+                .child(render_guide_card(&colors, MultiplayerSetupTab::Host))
+                .child(render_security_card_compact(&colors)),
         )
 }
 
 /// 加入房间（访客）整页布局：上行左右严格等高（输入房间码卡 + 加入指南卡），下行通栏安全与网络说明卡。
-fn render_join_setup_page(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_kit::Div {
+fn render_join_setup_page(
+    page: &MultiplayerPage,
+    cx: &mut Context<MultiplayerPage>,
+) -> gpui_kit::Div {
+    let colors = page.store.read(cx).state.colors();
     div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(16.))
-        // 第一行：左侧输入房间码卡与右侧加入指南卡严格等高对齐
         .child(
             div()
                 .w_full()
@@ -747,17 +1019,16 @@ fn render_join_setup_page(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
                 .flex_row()
                 .items_stretch()
                 .gap(px(16.))
-                .child(render_join_setup_card(app, cx))
+                .child(render_join_setup_card(page, cx))
                 .child(
                     div()
                         .w(px(268.))
                         .flex_shrink_0()
                         .flex()
-                        .child(render_guide_card(app, MultiplayerSetupTab::Join)),
+                        .child(render_guide_card(&colors, MultiplayerSetupTab::Join)),
                 ),
         )
-        // 第二行：通栏 2×2 安全与网络说明卡片，视觉平衡无左下留白
-        .child(render_security_card_wide(app))
+        .child(render_security_card_wide(&colors))
 }
 
 /// 表单字段上方小标题（支持右侧轻量标注如「可选」）。
@@ -788,12 +1059,18 @@ fn render_field_label(
         })
 }
 
-fn render_host_setup_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_kit::Div {
-    let colors = app.state.colors();
-    let mp = &app.state.multiplayer;
+fn render_host_setup_card(
+    page: &MultiplayerPage,
+    cx: &mut Context<MultiplayerPage>,
+) -> gpui_kit::Div {
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
+    let reduce_motion = store.state.config.reduce_motion;
+    let mp = page.multiplayer.read(cx);
     let busy = mp.busy;
-    let reduce_motion = app.state.config.reduce_motion;
-    let lan_count = mp.lan_worlds.len();
+    let busy_label = mp.busy_label.clone();
+    let lan_worlds = mp.lan_worlds.clone();
+    let lan_count = lan_worlds.len();
 
     div()
         .w_full()
@@ -874,7 +1151,7 @@ fn render_host_setup_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
                                 ),
                         ),
                 )
-                .child(if mp.lan_worlds.is_empty() {
+                .child(if lan_worlds.is_empty() {
                     div()
                         .px(px(11.))
                         .py(px(9.))
@@ -888,10 +1165,10 @@ fn render_host_setup_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
                         .into_any_element()
                 } else {
                     let mut list = div().flex().flex_col().gap(px(6.));
-                    for world in &mp.lan_worlds {
+                    for world in lan_worlds {
                         let port = world.port;
                         let motd = world.motd.clone();
-                        let selected = mp.selected_lan_port == Some(port);
+                        let selected = page.selected_lan_port == Some(port);
                         list = list.child(
                             div()
                                 .id(("mp-lan-world", u32::from(port)))
@@ -926,7 +1203,7 @@ fn render_host_setup_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(colors.text)
                                         .truncate()
-                                        .child(world.motd.clone()),
+                                        .child(world.motd),
                                 )
                                 .child(
                                     div()
@@ -960,7 +1237,7 @@ fn render_host_setup_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
                         .flex_col()
                         .gap(px(6.))
                         .child(render_field_label("房间名称", Some("可选"), &colors))
-                        .child(Input::new(&app.mp_room_name_input)),
+                        .child(Input::new(&page.mp_room_name_input)),
                 )
                 // 第 2 行双列：本地 MC 端口 + 房间密码
                 .child(
@@ -978,7 +1255,7 @@ fn render_host_setup_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
                                 .flex_col()
                                 .gap(px(6.))
                                 .child(render_field_label("本地 MC 端口", None, &colors))
-                                .child(Input::new(&app.mp_host_port_input)),
+                                .child(Input::new(&page.mp_host_port_input)),
                         )
                         .child(
                             div()
@@ -988,7 +1265,7 @@ fn render_host_setup_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
                                 .flex_col()
                                 .gap(px(6.))
                                 .child(render_field_label("房间密码", Some("可选"), &colors))
-                                .child(Input::new(&app.mp_host_password_input)),
+                                .child(Input::new(&page.mp_host_password_input)),
                         ),
                 )
                 // 第 3 行：最大人数上限
@@ -1008,7 +1285,7 @@ fn render_host_setup_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
                         .child({
                             let mut row = div().flex().flex_row().gap(px(6.));
                             for count in [4u8, 8, 12, 16] {
-                                let active = mp.max_players == count;
+                                let active = page.max_players == count;
                                 row = row.child(
                                     div()
                                         .id(("mp-max-p", u32::from(count)))
@@ -1035,9 +1312,10 @@ fn render_host_setup_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
                                         })
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.multiplayer.max_players = count;
-                                            this.state.config.mp_default_max_players = count;
-                                            this.state.save_config();
+                                            this.max_players = count;
+                                            this.store.update(cx, |s, cx| {
+                                                s.set_mp_default_max_players(count, cx);
+                                            });
                                             cx.notify();
                                         }))
                                         .child(format!("{count} 人")),
@@ -1047,7 +1325,7 @@ fn render_host_setup_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
                         }),
                 )
                 // 可折叠：高级可选附加端口（最多 2 个）
-                .child(render_extra_ports_section(app, cx))
+                .child(render_extra_ports_section(page, cx))
                 // 开房主按钮
                 .child(
                     div()
@@ -1068,13 +1346,11 @@ fn render_host_setup_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
                         .justify_center()
                         .gap(px(8.))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if !this.state.multiplayer.busy {
-                                this.start_host_multiplayer_room(cx);
-                            }
+                            this.start_host_multiplayer_room(cx);
                         }))
                         .when(busy, |d| d.child(loading_spinner(colors.accent_fg)))
                         .child(if busy {
-                            mp.busy_label.clone()
+                            busy_label
                         } else {
                             "创建联机房间".to_string()
                         }),
@@ -1082,10 +1358,14 @@ fn render_host_setup_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
         )
 }
 
-fn render_join_setup_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_kit::Div {
-    let colors = app.state.colors();
-    let mp = &app.state.multiplayer;
+fn render_join_setup_card(
+    page: &MultiplayerPage,
+    cx: &mut Context<MultiplayerPage>,
+) -> gpui_kit::Div {
+    let colors = page.store.read(cx).state.colors();
+    let mp = page.multiplayer.read(cx);
     let busy = mp.busy;
+    let busy_label = mp.busy_label.clone();
 
     div()
         .flex_1()
@@ -1139,7 +1419,7 @@ fn render_join_setup_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
                                 .flex_col()
                                 .gap(px(6.))
                                 .child(render_field_label("房间码", None, &colors))
-                                .child(Input::new(&app.mp_join_code_input)),
+                                .child(Input::new(&page.mp_join_code_input)),
                         )
                         .child(
                             div()
@@ -1149,7 +1429,7 @@ fn render_join_setup_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
                                 .flex_col()
                                 .gap(px(6.))
                                 .child(render_field_label("房间密码", Some("可选"), &colors))
-                                .child(Input::new(&app.mp_join_password_input)),
+                                .child(Input::new(&page.mp_join_password_input)),
                         ),
                 )
                 // 进服方式提示条
@@ -1204,13 +1484,11 @@ fn render_join_setup_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
                 .justify_center()
                 .gap(px(8.))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    if !this.state.multiplayer.busy {
-                        this.join_multiplayer_room(cx);
-                    }
+                    this.join_multiplayer_room(cx);
                 }))
                 .when(busy, |d| d.child(loading_spinner(colors.bg)))
                 .child(if busy {
-                    mp.busy_label.clone()
+                    busy_label
                 } else {
                     "加入联机房间".to_string()
                 }),
@@ -1218,8 +1496,10 @@ fn render_join_setup_card(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> gpui_
 }
 
 /// 开房 / 加入 3 步指引卡片（随页签切换内容，支持在等高行内自动拉伸）。
-fn render_guide_card(app: &HatchyApp, active_tab: MultiplayerSetupTab) -> gpui_kit::Div {
-    let colors = app.state.colors();
+fn render_guide_card(
+    colors: &crate::theme::HatchyColors,
+    active_tab: MultiplayerSetupTab,
+) -> gpui_kit::Div {
     let (guide_title, steps): (&str, [(&str, &str); 3]) = match active_tab {
         MultiplayerSetupTab::Host => (
             "开房指南",
@@ -1308,8 +1588,7 @@ fn render_guide_card(app: &HatchyApp, active_tab: MultiplayerSetupTab) -> gpui_k
 }
 
 /// 侧栏竖排「安全与网络说明」卡片（用于创建房间页右侧）。
-fn render_security_card_compact(app: &HatchyApp) -> gpui_kit::Div {
-    let colors = app.state.colors();
+fn render_security_card_compact(colors: &crate::theme::HatchyColors) -> gpui_kit::Div {
     div()
         .w_full()
         .p(px(16.))
@@ -1354,8 +1633,7 @@ fn render_security_card_compact(app: &HatchyApp) -> gpui_kit::Div {
 }
 
 /// 通栏 2×2「安全与网络说明」卡片（用于加入房间页下方，平衡整页视觉重心）。
-fn render_security_card_wide(app: &HatchyApp) -> gpui_kit::Div {
-    let colors = app.state.colors();
+fn render_security_card_wide(colors: &crate::theme::HatchyColors) -> gpui_kit::Div {
     let item = |title: &'static str, desc: &'static str| {
         div()
             .flex_1()
@@ -1434,12 +1712,14 @@ fn render_security_card_wide(app: &HatchyApp) -> gpui_kit::Div {
         )
 }
 
-fn render_extra_ports_section(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl IntoElement {
-    let colors = app.state.colors();
-    let mp = &app.state.multiplayer;
-    let expanded = mp.advanced_open;
-    let extra_ports = mp.extra_ports.clone();
-    let proto = mp.extra_port_proto;
+fn render_extra_ports_section(
+    page: &MultiplayerPage,
+    cx: &mut Context<MultiplayerPage>,
+) -> impl IntoElement {
+    let colors = page.store.read(cx).state.colors();
+    let expanded = page.advanced_open;
+    let extra_ports = page.extra_ports.clone();
+    let proto = page.extra_port_proto;
     let can_add = extra_ports.len() < MAX_EXTRA_PORTS;
 
     div()
@@ -1461,7 +1741,7 @@ fn render_extra_ports_section(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
                 .items_center()
                 .justify_between()
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.multiplayer.advanced_open = !this.state.multiplayer.advanced_open;
+                    this.advanced_open = !this.advanced_open;
                     cx.notify();
                 }))
                 .child(
@@ -1520,15 +1800,10 @@ fn render_extra_ports_section(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
                                         .text_color(colors.text)
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.state.multiplayer.extra_port_proto =
-                                                match this.state.multiplayer.extra_port_proto {
-                                                    ExtraPortProtocol::Udp => {
-                                                        ExtraPortProtocol::Tcp
-                                                    }
-                                                    ExtraPortProtocol::Tcp => {
-                                                        ExtraPortProtocol::Udp
-                                                    }
-                                                };
+                                            this.extra_port_proto = match this.extra_port_proto {
+                                                ExtraPortProtocol::Udp => ExtraPortProtocol::Tcp,
+                                                ExtraPortProtocol::Tcp => ExtraPortProtocol::Udp,
+                                            };
                                             cx.notify();
                                         }))
                                         .child(proto.as_str().to_uppercase()),
@@ -1537,7 +1812,7 @@ fn render_extra_ports_section(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
                                     div()
                                         .flex_1()
                                         .min_w(px(0.))
-                                        .child(Input::new(&app.mp_extra_port_input)),
+                                        .child(Input::new(&page.mp_extra_port_input)),
                                 )
                                 .child(
                                     div()
@@ -1588,8 +1863,8 @@ fn render_extra_ports_section(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
                                             .cursor_pointer()
                                             .text_color(colors.wattle)
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                if idx < this.state.multiplayer.extra_ports.len() {
-                                                    this.state.multiplayer.extra_ports.remove(idx);
+                                                if idx < this.extra_ports.len() {
+                                                    this.extra_ports.remove(idx);
                                                     cx.notify();
                                                 }
                                             }))

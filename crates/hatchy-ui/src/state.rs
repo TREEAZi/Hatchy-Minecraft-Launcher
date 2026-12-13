@@ -10,32 +10,30 @@ use hatchy_core::auth::{
 };
 use hatchy_core::download::set_global_http_proxy;
 use hatchy_core::instance::{
-    ModFileEntry, ResourceLinkStatus, ScannedVersion, SharedResourceKind, VersionSettings,
-    default_minecraft_dir, detect_default_minecraft_dirs, inspect_resource_link, list_mods,
-    scan_game_dir_versions,
+    ResourceLinkStatus, ScannedVersion, SharedResourceKind, VersionSettings, default_minecraft_dir,
+    detect_default_minecraft_dirs, inspect_resource_link, scan_game_dir_versions,
 };
 use hatchy_core::java::{JavaInstallation, required_java_major, select_best_java};
 use hatchy_core::launch::CrashDiagnosis;
 use hatchy_core::loader::{LoaderKind, LoaderVersionOption};
-use hatchy_core::meta::{VersionManifest, VersionSummary, VersionType};
-use hatchy_core::multiplayer::{
-    ActiveRoomSummary, ExtraPortProtocol, ExtraPortSpec, HostGuardMetrics, LanWorldInfo,
-};
 use hatchy_core::platform::{
     CurseForgeFile, CurseForgeModHit, LocalModUpdateInfo, McmodDatabase, ModpackPreview,
-    ModrinthProjectType, ModrinthSearchHit, ModrinthVersion, RestrictedModInfo,
+    ModrinthProjectType, ModrinthSearchHit, ModrinthVersion,
 };
 use hatchy_core::system::{SystemMemoryInfo, query_system_memory};
 use hatchy_core::updater::AvailableUpdate;
 use hatchy_storage::{
-    AccountStore, AppConfig, CustomThemeSpec, PlaytimeDashboardSnapshot, PlaytimeRange,
-    PlaytimeRepository, SavedSkinEntry, SkinLibraryRepository, SkinModelVariant, StoredAccount,
-    StoredAccountKind, ThemeMode, scan_custom_themes, unix_now_secs,
+    AccountStore, AppConfig, CustomThemeSpec, PlaytimeRepository, SavedSkinEntry,
+    SkinLibraryRepository, SkinModelVariant, StoredAccount, StoredAccountKind, ThemeMode,
+    scan_custom_themes, unix_now_secs,
 };
 use tracing::warn;
 
-use crate::runtime::DownloadTaskSnapshot;
 use crate::theme::{HatchyColors, HatchyPalette};
+use crate::wallpaper::{
+    ResolvedWallpaperPaths, executable_base_dir, resolve_active_wallpaper_in,
+    resolve_relative_wallpaper_path,
+};
 
 pub const MAX_LOG_LINES: usize = 5000;
 
@@ -78,57 +76,6 @@ pub enum MultiplayerSetupTab {
     Host,
     /// 加入房间（访客）
     Join,
-}
-
-/// 内置联机页运行时状态。
-#[derive(Debug, Clone)]
-pub struct MultiplayerUiState {
-    /// 是否正在建房 / 加房 / 退出中
-    pub busy: bool,
-    /// 忙碌状态提示文案
-    pub busy_label: String,
-    /// 当前已连接的房间摘要（为 `None` 表示未联机）
-    pub active_room: Option<ActiveRoomSummary>,
-    /// 房主守卫实时指标（在线玩家 + 非法连接拦截数）
-    pub host_metrics: HostGuardMetrics,
-    /// 本地自动扫描到的 Minecraft 局域网世界列表（UDP 4445）
-    pub lan_worlds: Vec<LanWorldInfo>,
-    /// 房主在列表中点选的局域网世界端口
-    pub selected_lan_port: Option<u16>,
-    /// 未连接态当前选中的页签（创建房间 / 加入房间）
-    pub setup_tab: MultiplayerSetupTab,
-    /// 页签切换计数（用于触发方向性左右滑动入场动画）
-    pub setup_tab_seq: u64,
-    /// 是否展开「高级选项（附加端口，最多 2 个）」
-    pub advanced_open: bool,
-    /// 房主待生效的附加模组端口列表（最多 2 个）
-    pub extra_ports: Vec<ExtraPortSpec>,
-    /// 附加端口新增条目的协议切换（TCP / UDP）
-    pub extra_port_proto: ExtraPortProtocol,
-    /// 开房最大人数（2~16）
-    pub max_players: u8,
-    /// 最近一次联机错误提示
-    pub error: Option<String>,
-}
-
-impl Default for MultiplayerUiState {
-    fn default() -> Self {
-        Self {
-            busy: false,
-            busy_label: String::new(),
-            active_room: None,
-            host_metrics: HostGuardMetrics::default(),
-            lan_worlds: Vec::new(),
-            selected_lan_port: None,
-            setup_tab: MultiplayerSetupTab::Host,
-            setup_tab_seq: 0,
-            advanced_open: false,
-            extra_ports: Vec::new(),
-            extra_port_proto: ExtraPortProtocol::Udp,
-            max_players: 8,
-            error: None,
-        }
-    }
 }
 
 /// 当用户在「皮肤与披风」页触发云端操作但正版令牌待续期时，暂存挂起动作以便续期后自动执行。
@@ -222,7 +169,7 @@ pub enum VersionFilter {
     All,
 }
 
-/// 下载中心「游戏核心」三步向导状态机。
+/// 下载中心「游戏核心」局部交互步骤（Step 3 后台下载/安装详情由 `DownloadManager` 托管）。
 #[derive(Debug, Clone, Default)]
 pub enum DownloadCoreStep {
     /// Step 1：浏览筛选并选择目标 Minecraft 版本
@@ -233,32 +180,8 @@ pub enum DownloadCoreStep {
         mc_version: String,
         loader_kind: LoaderKind,
         loader_version: Option<String>,
-        available_loaders: Vec<LoaderVersionOption>,
-        loading_loaders: bool,
-        loader_error: Option<String>,
         /// 用户是否已手动编辑过实例名（未手动修改时切换加载器会自动更新命名）
         name_edited_manually: bool,
-    },
-    /// Step 3：独立下载安装详情页（支持暂停/继续与取消，以及 CurseForge 受限 Mod 手动补齐清单）
-    Installing {
-        instance_name: String,
-        mc_version: String,
-        loader_label: String,
-        stage: String,
-        percent: u8,
-        speed_bps: u64,
-        done_files: usize,
-        total_files: usize,
-        paused: bool,
-        finished: bool,
-        cancelled: bool,
-        error: Option<String>,
-        /// 安装完成后的实例隔离目录（用于受限 Mod 补齐页快捷打开）
-        instance_dir: Option<PathBuf>,
-        /// CurseForge 等整合包中无法自动下载、需手动补齐的受限 Mod 清单
-        restricted_mods: Vec<RestrictedModInfo>,
-        /// 导入完成后的非致命提示信息
-        import_warnings: Vec<String>,
     },
 }
 
@@ -594,7 +517,7 @@ impl LogEntry {
     }
 }
 
-/// 全局应用状态模型。
+/// 全局共享业务状态模型（由 `AppStore` 持有，不包含任何单页面临时视图态）。
 #[derive(Debug, Clone)]
 pub struct AppState {
     /// 启动器元数据目录（`.hatchy`，存放 `config.toml`、`accounts.toml`、`avatars/`）
@@ -603,6 +526,12 @@ pub struct AppState {
     pub config: AppConfig,
     /// 从 `.hatchy/theme/` 扫描到的有效用户自定义主题列表
     pub custom_themes: Vec<CustomThemeSpec>,
+    /// 可执行文件同级基准目录（壁纸缓存位于其下的 `./hatchy` 目录）
+    pub wallpaper_base_dir: PathBuf,
+    /// 当前已校验磁盘存在且启用中的壁纸双图层绝对路径（避免渲染帧重复磁盘 I/O）
+    pub resolved_wallpaper: Option<ResolvedWallpaperPaths>,
+    /// 后台线程池是否正在处理新选中的壁纸图片（降采样 + 离线高斯模糊）
+    pub wallpaper_processing: bool,
     /// 全部已添加游戏目录实时扫描 `versions/` 得到的版本映射（不依赖 `instances.toml`）
     pub versions_by_dir: HashMap<PathBuf, Vec<ScannedVersion>>,
     /// 多账号持久化容器
@@ -615,54 +544,8 @@ pub struct AppState {
     pub live_yggdrasil_sessions: HashMap<String, Account>,
     /// 当用户点击启动游戏但正版令牌待续期时，记录挂起意图以便自动续期完成后无缝拉起
     pub pending_launch_after_refresh: bool,
-    /// 当前页面路由
-    pub active_route: AppRoute,
-    /// 下载中心当前标签页
-    pub download_tab: DownloadTab,
-    /// 下载中心「游戏核心」三步向导状态
-    pub download_core_step: DownloadCoreStep,
-    /// 下载中心核心版本筛选器
-    pub version_filter: VersionFilter,
-    /// 下载中心搜索关键字
-    pub version_search: String,
-    /// 下载中心核心版本列表回顶复位序号（搜索/筛选/刷新时递增）
-    pub core_version_scroll_epoch: u64,
-    /// 在线版本清单缓存
-    pub version_manifest: Option<VersionManifest>,
-    pub manifest_loading: bool,
-    pub manifest_error: Option<String>,
-    /// Modrinth 模组、整合包、资源包与光影包搜索结果缓存与分页状态
-    pub modrinth_mod_hits: Vec<ModrinthSearchHit>,
-    pub modrinth_pack_hits: Vec<ModrinthSearchHit>,
-    pub modrinth_rp_hits: Vec<ModrinthSearchHit>,
-    pub modrinth_shader_hits: Vec<ModrinthSearchHit>,
-    pub modrinth_mod_page: SearchPagination,
-    pub modrinth_pack_page: SearchPagination,
-    pub modrinth_rp_page: SearchPagination,
-    pub modrinth_shader_page: SearchPagination,
-    pub modrinth_loading: bool,
-    pub modrinth_error: Option<String>,
-    /// Modrinth / CurseForge 列表筛选：可选加载器（None 表示不限）
-    pub modrinth_filter_loader: Option<LoaderKind>,
-    /// Modrinth / CurseForge 列表筛选：下拉框选中的游戏版本（None 表示全部版本）
-    pub modrinth_filter_mc_version: Option<String>,
-    /// Modrinth 项目独立详情页（Some 时替代对应搜索列表渲染，并隐藏外层下载中心顶栏）
-    pub modrinth_project_detail: Option<ModrinthProjectDetailState>,
-    /// 模组下载源（Modrinth / CurseForge）与 CurseForge 搜索/分页/详情状态
-    pub mod_download_source: ModDownloadSource,
-    pub curseforge_mod_hits: Vec<CurseForgeModHit>,
-    pub curseforge_mod_page: SearchPagination,
-    pub curseforge_loading: bool,
-    pub curseforge_error: Option<String>,
-    pub curseforge_mod_detail: Option<CurseForgeModDetailState>,
-    /// 远程模组/资源图标本地磁盘缓存映射（`url -> 本地图片路径`）
-    pub mod_icon_cache: HashMap<String, PathBuf>,
-    /// 已派发后台下载的远程图标 URL 集合（防重复请求）
-    pub mod_icon_inflight: HashSet<String>,
     /// 是否正在测试网络代理连通性
     pub testing_proxy: bool,
-    /// 标题栏与后台实时下载任务快照
-    pub active_download: Option<DownloadTaskSnapshot>,
     /// Adoptium 自动下载 JRE 实时进度
     pub java_download: Option<JavaDownloadProgress>,
     /// 最近一次游戏异常退出的自动崩溃诊断结论
@@ -675,32 +558,25 @@ pub struct AppState {
     pub system_memory: SystemMemoryInfo,
     /// 实时运行日志环形缓冲区
     pub logs: VecDeque<LogEntry>,
-    pub log_filter: LogFilter,
+    /// 全局轻提示文本（空表示不可见）
     pub toast: Option<String>,
-    pub instance_picker_open: bool,
-    /// 记录上次因点击外部关闭版本上拉框的时间戳，避免点击触发按钮收起时被同一次 click 重新打开
-    pub picker_dismissed_at: Option<std::time::Instant>,
-    pub hatch_hovered: bool,
+    /// 最近一次展示的轻提示文本（供 Toast 退场动画期间保持文本可见）
+    pub last_toast_text: String,
+    /// 全局账号管理弹窗状态
     pub account_modal_open: bool,
     pub account_modal_tab: AccountModalTab,
     pub ms_login_state: MicrosoftLoginState,
     pub yggdrasil_login_state: YggdrasilLoginState,
-    /// 版本独立管理上下文：当前正在管理的 `(所属游戏目录, 版本名)`、所处子菜单、返回来源路由、独立配置与本地 Mod 文件列表
-    pub managing_version_target: Option<(PathBuf, String)>,
-    pub version_manage_tab: VersionManageTab,
-    pub version_manage_return_route: AppRoute,
-    pub managing_version_settings: VersionSettings,
-    /// 版本管理「删除此版本」二次确认展开标志
-    pub confirming_delete_version: bool,
     /// 是否正在后台执行游戏文件完整性校验
     pub verifying_integrity: bool,
-    pub current_mod_files: Vec<ModFileEntry>,
-    /// 当前管理版本通过 Modrinth SHA1 查得的 Mod 来源信息与更新状态缓存
+    /// 本地 Mod 通过 Modrinth SHA1 查得的更新状态缓存
     pub local_mod_updates: HashMap<PathBuf, LocalModUpdateInfo>,
     pub checking_mod_updates: bool,
     pub updating_local_mods: bool,
     /// 当点击按钮检测到游戏目录为空时弹出的确认弹窗及挂起操作
     pub empty_game_dir_prompt: Option<PendingGameDirAction>,
+    /// 最近一次空游戏目录弹窗的动作上下文（供弹窗退场动画期间保留提示文案）
+    pub last_empty_dir_action: Option<PendingGameDirAction>,
     /// 正在后台探测解析中的本地整合包路径（防重入）
     pub inspecting_modpack_path: Option<PathBuf>,
     /// 本地整合包导入前预览确认弹窗状态
@@ -715,43 +591,19 @@ pub struct AppState {
     /// 最近一次同步 MC 百科词库失败时的错误信息
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub mcmod_error: Option<String>,
-    /// 版本「存档与资源」页当前展开了链接目标选择面板的资源目录类型
-    pub active_resource_link_picker: Option<SharedResourceKind>,
-    /// 版本「存档与资源」页磁盘状态快照（避免动画帧内频繁调用 Win32/NTFS 磁盘 I/O 导致掉帧）
-    pub version_content_snapshot: Option<VersionContentSnapshot>,
-    /// 最近一次展示的轻提示文本（供 Toast 退场动画期间保持文本可见）
-    pub last_toast_text: String,
-    /// 最近一次空游戏目录弹窗的动作上下文（供弹窗退场动画期间保留提示文案）
-    pub last_empty_dir_action: Option<PendingGameDirAction>,
-    /// 游戏时间统计页 SQLite 仪表板快照
-    pub playtime_dashboard: PlaytimeDashboardSnapshot,
-    /// 游戏时间统计页当前选中的时间范围
-    pub playtime_range: PlaytimeRange,
-    /// 热力图当前选中的日期（`YYYY-MM-DD`，`None` 时默认展示今日或最高单日）
-    pub playtime_selected_date: Option<String>,
-    /// 游戏时间页「清空全部记录」二次确认状态
-    pub confirming_clear_playtime: bool,
     /// 当前运行中游戏对应的 SQLite `playtime_sessions.id`
     pub active_playtime_session_id: Option<i64>,
     /// 当前运行中游戏的本地单调起始时刻（用于游戏时间页实时秒表展示）
     pub active_playtime_started: Option<std::time::Instant>,
-    /// 3D 皮肤与披风管理页状态
-    pub wardrobe: WardrobeState,
-    /// 正版令牌静默续期后待自动续执行的皮肤/披风动作
-    pub pending_wardrobe_action: Option<PendingWardrobeAction>,
-    /// SQLite 本地皮肤收藏库条目列表
-    pub saved_skins: Vec<SavedSkinEntry>,
     /// 启动器自动更新状态机
     pub app_update_state: AppUpdateState,
     /// 全局自动更新详情弹窗是否可见
     pub update_modal_open: bool,
-    /// 内置联机模块 UI 状态
-    pub multiplayer: MultiplayerUiState,
 }
 
 impl AppState {
-    /// 从磁盘加载配置与账号，并按跨平台规则自动探测默认 Minecraft 游戏目录。
-    pub fn load_from_disk() -> Self {
+    /// 从磁盘加载配置、账号、皮肤初始状态，并按跨平台规则自动探测默认 Minecraft 游戏目录。
+    pub fn load_from_disk() -> (Self, WardrobeState, Vec<SavedSkinEntry>) {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let data_dir = cwd.join(".hatchy");
 
@@ -868,13 +720,6 @@ impl AppState {
         if let Err(err) = playtime_repo.reconcile_unfinished_sessions() {
             warn!(error = %err, "修复上次未封口的游戏时间会话失败");
         }
-        let playtime_range = PlaytimeRange::Last30Days;
-        let playtime_dashboard = playtime_repo
-            .query_dashboard(playtime_range)
-            .unwrap_or_else(|err| {
-                warn!(error = %err, "读取 SQLite 游戏时间统计快照失败");
-                PlaytimeDashboardSnapshot::default()
-            });
 
         // 皮肤改由 `.hatchy/skins/` 文件夹管理：自动初始化 9 款官方默认皮肤（优先从本机 MC 客户端 JAR 提取原版 PNG）
         let skins_dir = data_dir.join("skins");
@@ -892,7 +737,6 @@ impl AppState {
                 }
             })
             .collect();
-        // 优先检查版本号较新的 JAR（1.19.3+ 含全套 9 款默认皮肤）
         client_jars.sort_by(|a, b| b.cmp(a));
         ensure_official_default_skins(&skin_repo.defaults_dir(), &client_jars);
         let saved_skins = skin_repo.list_all().unwrap_or_else(|err| {
@@ -923,105 +767,63 @@ impl AppState {
             let _ = config.save(&config_path);
         }
 
-        let init_mp_max_players = config.mp_default_max_players.clamp(2, 16);
+        // 解析可执行文件同级 `./hatchy` 壁纸缓存；若原缓存文件已被手动删除则安全回退
+        let wallpaper_base_dir = executable_base_dir();
+        config.wallpaper.sanitize();
+        let resolved_wallpaper = resolve_active_wallpaper_in(&wallpaper_base_dir, &config.wallpaper);
+        if config.wallpaper.enabled && resolved_wallpaper.is_none() {
+            warn!("已启用的壁纸缓存文件不存在，已安全回退为默认主题底色");
+            config.wallpaper.enabled = false;
+            let _ = config.save(&config_path);
+        }
+
         let mut state = Self {
             data_dir,
             config,
             custom_themes,
+            wallpaper_base_dir,
+            resolved_wallpaper,
+            wallpaper_processing: false,
             versions_by_dir,
             account_store,
             live_microsoft_sessions: HashMap::new(),
             ms_refresh_inflight: HashSet::new(),
             live_yggdrasil_sessions: HashMap::new(),
             pending_launch_after_refresh: false,
-            active_route: AppRoute::Home,
-            download_tab: DownloadTab::Core,
-            download_core_step: DownloadCoreStep::SelectVersion,
-            version_filter: VersionFilter::Release,
-            version_search: String::new(),
-            core_version_scroll_epoch: 0,
-            version_manifest: None,
-            manifest_loading: false,
-            manifest_error: None,
-            modrinth_mod_hits: Vec::new(),
-            modrinth_pack_hits: Vec::new(),
-            modrinth_rp_hits: Vec::new(),
-            modrinth_shader_hits: Vec::new(),
-            modrinth_mod_page: SearchPagination::default(),
-            modrinth_pack_page: SearchPagination::default(),
-            modrinth_rp_page: SearchPagination::default(),
-            modrinth_shader_page: SearchPagination::default(),
-            modrinth_loading: false,
-            modrinth_error: None,
-            modrinth_filter_loader: None,
-            modrinth_filter_mc_version: None,
-            modrinth_project_detail: None,
-            mod_download_source: ModDownloadSource::Modrinth,
-            curseforge_mod_hits: Vec::new(),
-            curseforge_mod_page: SearchPagination::default(),
-            curseforge_loading: false,
-            curseforge_error: None,
-            curseforge_mod_detail: None,
-            mod_icon_cache: HashMap::new(),
-            mod_icon_inflight: HashSet::new(),
             testing_proxy: false,
-            active_download: None,
             java_download: None,
             last_crash_diagnosis: None,
             launch_state: HatchLaunchState::Idle,
             java_installations: Vec::new(),
             system_memory: query_system_memory(),
             logs,
-            log_filter: LogFilter::All,
             toast: None,
-            instance_picker_open: false,
-            picker_dismissed_at: None,
-            hatch_hovered: false,
+            last_toast_text: String::new(),
             account_modal_open: false,
             account_modal_tab: AccountModalTab::List,
             ms_login_state: MicrosoftLoginState::Idle,
             yggdrasil_login_state: YggdrasilLoginState::Idle,
-            managing_version_target: None,
-            version_manage_tab: VersionManageTab::Overview,
-            version_manage_return_route: AppRoute::Instances,
-            managing_version_settings: VersionSettings::default(),
-            confirming_delete_version: false,
             verifying_integrity: false,
-            current_mod_files: Vec::new(),
             local_mod_updates: HashMap::new(),
             checking_mod_updates: false,
             updating_local_mods: false,
             empty_game_dir_prompt: None,
+            last_empty_dir_action: None,
             inspecting_modpack_path: None,
             modpack_import_modal: None,
             last_modpack_import_modal: None,
             mcmod_db: None,
             mcmod_syncing: false,
             mcmod_error: None,
-            active_resource_link_picker: None,
-            version_content_snapshot: None,
-            last_toast_text: String::new(),
-            last_empty_dir_action: None,
-            playtime_dashboard,
-            playtime_range,
-            playtime_selected_date: None,
-            confirming_clear_playtime: false,
             active_playtime_session_id: None,
             active_playtime_started: None,
-            wardrobe: init_wardrobe,
-            pending_wardrobe_action: None,
-            saved_skins,
             app_update_state: AppUpdateState::Idle,
             update_modal_open: false,
-            multiplayer: MultiplayerUiState {
-                max_players: init_mp_max_players,
-                ..MultiplayerUiState::default()
-            },
         };
         if state.reconcile_active_version() {
             state.save_config();
         }
-        state
+        (state, init_wardrobe, saved_skins)
     }
 
     pub fn avatars_dir(&self) -> PathBuf {
@@ -1140,15 +942,42 @@ impl AppState {
             .map_or(self.config.theme, |spec| spec.base)
     }
 
+    /// 重新校验当前壁纸配置对应的缓存文件是否存在，并更新内存路径快照。
+    pub fn refresh_resolved_wallpaper(&mut self) {
+        self.config.wallpaper.sanitize();
+        self.resolved_wallpaper =
+            resolve_active_wallpaper_in(&self.wallpaper_base_dir, &self.config.wallpaper);
+    }
+
+    /// 检查当前配置是否指向一份磁盘上仍存在的有效壁纸缓存文件（与 `enabled` 开关无关）。
+    pub fn has_cached_wallpaper(&self) -> bool {
+        self.config
+            .wallpaper
+            .raw_path
+            .as_deref()
+            .and_then(|rel| resolve_relative_wallpaper_path(&self.wallpaper_base_dir, rel))
+            .is_some_and(|p| p.is_file())
+    }
+
+    /// 当前是否处于壁纸激活显示状态（已启用且缓存文件有效）。
+    pub fn is_wallpaper_active(&self) -> bool {
+        self.config.wallpaper.enabled && self.resolved_wallpaper.is_some()
+    }
+
     pub const fn palette(&self) -> HatchyPalette {
         HatchyPalette::for_mode(self.config.theme)
     }
 
     pub fn colors(&self) -> HatchyColors {
-        if let Some(spec) = self.active_custom_theme() {
+        let base = if let Some(spec) = self.active_custom_theme() {
             HatchyColors::from_custom_theme(spec)
         } else {
             HatchyColors::for_mode(self.config.theme)
+        };
+        if self.is_wallpaper_active() {
+            base.with_wallpaper_translucency()
+        } else {
+            base
         }
     }
 
@@ -1288,21 +1117,18 @@ impl AppState {
         self.current_version_with_dir().map(|(_, ver)| ver)
     }
 
-    /// 获取当前处于「独立管理模式」的版本信息。
-    pub fn managing_version(&self) -> Option<&ScannedVersion> {
-        let (dir, name) = self.managing_version_target.as_ref()?;
+    /// 按 `(game_dir, version_name)` 查找已扫描版本信息。
+    pub fn find_version(&self, game_dir: &Path, name: &str) -> Option<&ScannedVersion> {
         self.versions_by_dir
-            .get(dir)
-            .and_then(|list| list.iter().find(|v| &v.name == name))
+            .get(game_dir)
+            .and_then(|list| list.iter().find(|v| v.name == name))
     }
 
-    /// 刷新正在管理版本的「存档与资源」磁盘快照（集中一次性探测目录联接与条目数，渲染期零磁盘 I/O）。
-    pub fn reload_managed_version_content(&mut self) {
-        let Some(ver) = self.managing_version().cloned() else {
-            self.version_content_snapshot = None;
-            return;
-        };
-
+    /// 构建指定版本的「存档与资源」磁盘快照（集中一次性探测目录联接与条目数，渲染期零磁盘 I/O）。
+    pub fn build_version_content_snapshot(
+        &self,
+        ver: &ScannedVersion,
+    ) -> VersionContentSnapshot {
         let mut dirs = HashMap::with_capacity(SharedResourceKind::ALL.len());
         for kind in SharedResourceKind::ALL {
             let dir = ver.version_dir.join(kind.dir_name());
@@ -1369,31 +1195,11 @@ impl AppState {
             }
         }
 
-        self.version_content_snapshot = Some(VersionContentSnapshot {
-            version_dir: ver.version_dir,
+        VersionContentSnapshot {
+            version_dir: ver.version_dir.clone(),
             dirs,
             saves_list,
             other_version_labels,
-        });
-    }
-
-    /// 刷新正在管理版本的本地 Mod 文件列表。
-    pub fn reload_managed_mods(&mut self) {
-        if let Some(ver) = self.managing_version() {
-            let dir = ver.version_dir.clone();
-            self.current_mod_files = list_mods(&dir);
-        } else {
-            self.current_mod_files.clear();
-        }
-    }
-
-    /// 从磁盘重新加载当前正在管理版本的独立配置（`hatchy-version.toml`）。
-    pub fn reload_managed_version_settings(&mut self) {
-        if let Some(ver) = self.managing_version() {
-            let dir = ver.version_dir.clone();
-            self.managing_version_settings = VersionSettings::load_or_default(&dir);
-        } else {
-            self.managing_version_settings = VersionSettings::default();
         }
     }
 
@@ -1447,54 +1253,15 @@ impl AppState {
             .push_back(LogEntry::classify(is_stderr, line.into()));
     }
 
-    pub fn filtered_logs(&self) -> Vec<LogEntry> {
+    pub fn filtered_logs_with(&self, filter: LogFilter) -> Vec<LogEntry> {
         self.logs
             .iter()
-            .filter(|entry| match self.log_filter {
+            .filter(|entry| match filter {
                 LogFilter::All => true,
                 LogFilter::Info => entry.level == LogLevel::Info,
                 LogFilter::Warn => entry.level == LogLevel::Warn,
                 LogFilter::Error => entry.level == LogLevel::Error,
             })
-            .cloned()
-            .collect()
-    }
-
-    pub fn modrinth_page(&self, project_type: ModrinthProjectType) -> &SearchPagination {
-        match project_type {
-            ModrinthProjectType::Mod => &self.modrinth_mod_page,
-            ModrinthProjectType::Modpack => &self.modrinth_pack_page,
-            ModrinthProjectType::ResourcePack => &self.modrinth_rp_page,
-            ModrinthProjectType::Shader => &self.modrinth_shader_page,
-        }
-    }
-
-    pub fn modrinth_page_mut(
-        &mut self,
-        project_type: ModrinthProjectType,
-    ) -> &mut SearchPagination {
-        match project_type {
-            ModrinthProjectType::Mod => &mut self.modrinth_mod_page,
-            ModrinthProjectType::Modpack => &mut self.modrinth_pack_page,
-            ModrinthProjectType::ResourcePack => &mut self.modrinth_rp_page,
-            ModrinthProjectType::Shader => &mut self.modrinth_shader_page,
-        }
-    }
-
-    pub fn filtered_manifest_versions(&self) -> Vec<VersionSummary> {
-        let Some(manifest) = &self.version_manifest else {
-            return Vec::new();
-        };
-        let kw = self.version_search.trim().to_ascii_lowercase();
-        manifest
-            .versions
-            .iter()
-            .filter(|v| match self.version_filter {
-                VersionFilter::Release => v.version_type == VersionType::Release,
-                VersionFilter::Snapshot => v.version_type == VersionType::Snapshot,
-                VersionFilter::All => true,
-            })
-            .filter(|v| kw.is_empty() || v.id.to_ascii_lowercase().contains(&kw))
             .cloned()
             .collect()
     }

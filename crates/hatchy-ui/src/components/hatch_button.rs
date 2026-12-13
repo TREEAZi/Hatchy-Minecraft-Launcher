@@ -9,25 +9,32 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, relative,
 };
 
-use crate::app::HatchyApp;
 use crate::components::motion::animated_ratio;
 use crate::components::pixel_art::{pixel_chick_hatched, pixel_egg_crack, pixel_egg_idle};
 use crate::state::HatchLaunchState;
+use crate::views::home::HomePage;
 
 /// 渲染右下角标志性破壳启动按钮（含悬停/破壳动画、按压微反馈与 Launching 贴边平滑进度条）。
 pub fn render_hatch_button(
-    app: &HatchyApp,
+    page: &HomePage,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<HomePage>,
 ) -> AnyElement {
-    let colors = app.state.colors();
-    let icon_pack = app.state.config.icon_pack;
-    let hovered = app.state.hatch_hovered;
-    let current = app.state.current_version();
-    let launch_ratio = match &app.state.launch_state {
-        HatchLaunchState::Launching { progress, .. } => Some(*progress),
-        _ => None,
+    let (colors, icon_pack, launch_ratio, launch_state, current) = {
+        let store = page.store.read(cx);
+        let launch_ratio = match &store.state.launch_state {
+            HatchLaunchState::Launching { progress, .. } => Some(*progress),
+            _ => None,
+        };
+        (
+            store.state.colors(),
+            store.state.config.icon_pack,
+            launch_ratio,
+            store.state.launch_state.clone(),
+            store.state.current_version().cloned(),
+        )
     };
+    let hovered = page.hatch_hovered;
     let smooth_btn_progress = animated_ratio(
         "hatch-btn-launch-progress",
         launch_ratio.unwrap_or(0.0),
@@ -35,9 +42,9 @@ pub fn render_hatch_button(
         cx,
     );
 
-    let (btn_bg, btn_hover_bg, btn_fg, title, subtitle) = match &app.state.launch_state {
+    let (btn_bg, btn_hover_bg, btn_fg, title, subtitle) = match &launch_state {
         HatchLaunchState::Idle => {
-            let sub = if let Some(ver) = current {
+            let sub = if let Some(ver) = current.as_ref() {
                 format!("{} · {} · 晓基!启动!", ver.mc_version, ver.loader_display())
             } else {
                 "前往下载中心或添加游戏目录".to_string()
@@ -76,7 +83,7 @@ pub fn render_hatch_button(
         ),
     };
 
-    let icon_element = match &app.state.launch_state {
+    let icon_element = match &launch_state {
         HatchLaunchState::Idle => {
             let base = div()
                 .w(px(38.))
@@ -156,13 +163,13 @@ pub fn render_hatch_button(
         .hover(move |s| s.bg(btn_hover_bg))
         .active(|s| s.opacity(0.9).top(px(1.)))
         .on_hover(cx.listener(|this, is_hovered, _, cx| {
-            if this.state.hatch_hovered != *is_hovered {
-                this.state.hatch_hovered = *is_hovered;
+            if this.hatch_hovered != *is_hovered {
+                this.hatch_hovered = *is_hovered;
                 cx.notify();
             }
         }))
         .on_click(cx.listener(|this, _, _, cx| {
-            this.on_hatch_button_click(cx);
+            this.on_hatch_click(cx);
         }))
         .when(launch_ratio.is_some(), |this| {
             this.child(

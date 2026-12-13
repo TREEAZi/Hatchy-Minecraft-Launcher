@@ -1,78 +1,857 @@
-//! 下载中心视图（Phase 6 全功能版）。
+//! 下载中心独立页面视图 `DownloadPage`。
 //!
-//! 功能模块：
-//! 1. 「游戏核心」三步向导流：
-//!    - Step 1：浏览筛选并选择目标 Minecraft 版本（带原生滚动条与防穿透）
-//!    - Step 2：实例命名与加载器选择（Fabric / Quilt / NeoForge / Forge，不选即为原版），进入后自动隐藏顶栏
-//!    - Step 3：独立下载安装详情页（分阶段进度、文件数、速率、暂停/继续与取消）
-//! 2. 「模组」多源统一视图（Modrinth / CurseForge 仅作为数据源切换）：
-//!    - 共用同一套模组搜索列表视图与项目详情页视图，各来源仅负责适配数据到统一视图模型
-//!    - 详情页自动隐藏下载中心顶栏，展示当前加载器对应的前置模组（支持逐个勾选是否随主模组递归下载）
-//!    - 按 Loader 与 Minecraft 版本分组展示发布文件并支持自选目录下载，双源均支持递归前置解析与下载
-//! 3. 「整合包 / 资源包 / 光影包」复用同一套项目列表与项目详情组件，整合包额外支持本地 `.mrpack` 导入
+//! 状态分离设计：
+//! - 后台下载/安装任务（`active_download` + `install_task`）、版本总清单、远程图标缓存及流式搜索/详情
+//!   由长期存活的 `DownloadManager` 托管，切换菜单离开下载中心时后台任务绝不中断；
+//! - `DownloadPage` 每次进入时按需重建，持有自身页签/筛选/向导步骤、全部搜索/命名输入框与下拉框，以及
+//!   独立 `ScrollHandle` / `UniformListScrollHandle` / `FocusHandle`；
+//! - 初始化分流：
+//!   - 后台存在进行中（运行/暂停）下载任务，或已完成且存在 CurseForge 受限 Mod 待补齐清单 → 直接恢复安装/补齐视图，不重置；
+//!   - 后台空闲（含常规完成 / 失败 / 已取消） → 自动清理历史结果并重置回 Step 1 初始界面，同时按需刷新版本清单。
+
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::Input;
-use gpui_kit::component::select::Select;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, SharedString, StatefulInteractiveElement as _, Styled,
-    StyledImage as _, Window, div, img, linear_color_stop, linear_gradient,
-    prelude::FluentBuilder as _, px, relative, uniform_list,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle,
+    FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit, ParentElement, Render,
+    ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled,
+    StyledImage as _, Subscription, UniformListScrollHandle, Window, div, img, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder as _, px, relative, uniform_list,
 };
-use hatchy_core::loader::LoaderKind;
+use hatchy_core::loader::{LoaderKind, sanitize_instance_dir_name};
 use hatchy_core::meta::VersionType;
 use hatchy_core::platform::{
-    CurseForgeFile, ModrinthProjectType, ModrinthVersion, builtin_curseforge_api_key,
+    CurseForgeFile, CurseForgeModHit, ModrinthProjectType, ModrinthSearchHit, ModrinthVersion,
+    builtin_curseforge_api_key,
 };
 use hatchy_storage::DownloadMirror;
 
-use crate::app::HatchyApp;
 use crate::components::motion::{
     ClickHandler, SegmentedItem, SegmentedStyle, animated_chevron, animated_ratio, loading_spinner,
     page_enter, reveal_panel, skeleton_bar, sliding_segmented_bar,
 };
 use crate::components::pixel_art::loader_icon_badge;
 use crate::components::scroll_box::{
-    isolated_scroll_y, isolated_scroll_y_box, isolated_scroll_y_with_reach_bottom_and_reset,
+    smooth_scroll_y, smooth_scroll_y_box, smooth_scroll_y_with_reach_bottom_and_reset,
     smooth_uniform_list_wrap_with_reset,
+};
+use crate::managers::{
+    AppStore, DownloadManager, DownloadSignal, InstallTaskState, NavAction, next_page_instance_id,
 };
 use crate::runtime::format_speed;
 use crate::state::{
-    AppRoute, DownloadCoreStep, DownloadTab, ModDownloadSource, UNKNOWN_MC_VERSION_GROUP,
-    VersionFilter, compare_mc_version_desc,
+    ALL_MC_VERSIONS_LABEL, AppRoute, DetailDependencyMeta, DownloadCoreStep, DownloadTab,
+    ModDownloadSource, PendingGameDirAction, UNKNOWN_MC_VERSION_GROUP, VersionFilter,
+    build_mc_version_dropdown_items, compare_mc_version_desc,
 };
 use crate::theme::{HatchyColors, hex};
 
+/// 下载中心独立页面视图实体。
+pub struct DownloadPage {
+    page_id: u64,
+    store: Entity<AppStore>,
+    download: Entity<DownloadManager>,
+    focus_handle: FocusHandle,
+    core_versions_scroll_handle: UniformListScrollHandle,
+    loader_scroll_handle: ScrollHandle,
+    restricted_scroll_handle: ScrollHandle,
+    hits_scroll_handle: ScrollHandle,
+    detail_scroll_handle: ScrollHandle,
+    detail_desc_scroll_handle: ScrollHandle,
+    version_search_input: Entity<InputState>,
+    install_name_input: Entity<InputState>,
+    modrinth_search_input: Entity<InputState>,
+    curseforge_search_input: Entity<InputState>,
+    modpack_search_input: Entity<InputState>,
+    resourcepack_search_input: Entity<InputState>,
+    shader_search_input: Entity<InputState>,
+    modrinth_mc_ver_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    active_tab: DownloadTab,
+    core_step: DownloadCoreStep,
+    version_filter: VersionFilter,
+    version_search: String,
+    core_version_scroll_epoch: u64,
+    mod_download_source: ModDownloadSource,
+    modrinth_filter_loader: Option<LoaderKind>,
+    modrinth_filter_mc_version: Option<String>,
+    suppress_name_edit_flag: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<NavAction> for DownloadPage {}
+
+impl DownloadPage {
+    pub fn new(
+        store: Entity<AppStore>,
+        download: Entity<DownloadManager>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_tab(store, download, None, window, cx)
+    }
+
+    pub fn new_with_tab(
+        store: Entity<AppStore>,
+        download: Entity<DownloadManager>,
+        initial_tab: Option<DownloadTab>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mirror = store.read(cx).state.config.download_mirror;
+        let restore_install = download.update(cx, |dl, cx| dl.prepare_for_page_enter(mirror, cx));
+
+        let active_tab = if restore_install {
+            DownloadTab::Core
+        } else {
+            initial_tab.unwrap_or(DownloadTab::Core)
+        };
+
+        let version_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索版本号（如 1.21.4）"));
+        let install_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入实例文件夹名称"));
+        let modrinth_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索 Modrinth 模组（支持中文/英文）..."));
+        let curseforge_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索 CurseForge 模组（支持英文关键词）...")
+        });
+        let modpack_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索 Modrinth 整合包..."));
+        let resourcepack_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索 Modrinth 资源包..."));
+        let shader_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索 Modrinth 光影包..."));
+
+        let init_mc_items: Vec<SharedString> =
+            build_mc_version_dropdown_items(download.read(cx).version_manifest.as_ref())
+                .into_iter()
+                .map(SharedString::from)
+                .collect();
+        let modrinth_mc_ver_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(init_mc_items), None, window, cx).searchable(true)
+        });
+
+        let mut subscriptions = Vec::new();
+
+        subscriptions.push(cx.observe(&store, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.observe(&download, |_, _, cx| cx.notify()));
+
+        subscriptions.push(cx.subscribe_in(
+            &download,
+            window,
+            |this, _, sig: &DownloadSignal, window, cx| match sig {
+                DownloadSignal::ManifestUpdated => {
+                    this.sync_mc_version_dropdown(window, cx);
+                }
+                DownloadSignal::LoaderVersionsUpdated => {
+                    this.on_loader_versions_updated(window, cx);
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe(
+            &version_search_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.version_search = input.read(cx).value().to_string();
+                    this.reset_core_version_list_scroll();
+                    cx.notify();
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe(
+            &install_name_input,
+            |this, _, event: &InputEvent, _| {
+                if matches!(event, InputEvent::Change) && !this.suppress_name_edit_flag {
+                    if let DownloadCoreStep::Configure {
+                        name_edited_manually,
+                        ..
+                    } = &mut this.core_step
+                    {
+                        *name_edited_manually = true;
+                    }
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe(
+            &modrinth_search_input,
+            |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.search_modrinth_current(ModrinthProjectType::Mod, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &curseforge_search_input,
+            |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.search_curseforge_current(cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &modpack_search_input,
+            |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.search_modrinth_current(ModrinthProjectType::Modpack, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &resourcepack_search_input,
+            |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.search_modrinth_current(ModrinthProjectType::ResourcePack, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &shader_search_input,
+            |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.search_modrinth_current(ModrinthProjectType::Shader, cx);
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe(
+            &modrinth_mc_ver_select,
+            |this, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                let SelectEvent::Confirm(opt_val) = event;
+                let next_ver = opt_val.as_ref().and_then(|s| {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() || trimmed == ALL_MC_VERSIONS_LABEL {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                });
+                if this.modrinth_filter_mc_version == next_ver {
+                    return;
+                }
+                this.modrinth_filter_mc_version = next_ver;
+                this.trigger_search_for_current_tab(cx);
+            },
+        ));
+
+        let mut page = Self {
+            page_id: next_page_instance_id(),
+            store,
+            download,
+            focus_handle: cx.focus_handle(),
+            core_versions_scroll_handle: UniformListScrollHandle::new(),
+            loader_scroll_handle: ScrollHandle::new(),
+            restricted_scroll_handle: ScrollHandle::new(),
+            hits_scroll_handle: ScrollHandle::new(),
+            detail_scroll_handle: ScrollHandle::new(),
+            detail_desc_scroll_handle: ScrollHandle::new(),
+            version_search_input,
+            install_name_input,
+            modrinth_search_input,
+            curseforge_search_input,
+            modpack_search_input,
+            resourcepack_search_input,
+            shader_search_input,
+            modrinth_mc_ver_select,
+            active_tab,
+            core_step: DownloadCoreStep::SelectVersion,
+            version_filter: VersionFilter::Release,
+            version_search: String::new(),
+            core_version_scroll_epoch: 0,
+            mod_download_source: ModDownloadSource::Modrinth,
+            modrinth_filter_loader: None,
+            modrinth_filter_mc_version: None,
+            suppress_name_edit_flag: false,
+            _subscriptions: subscriptions,
+        };
+
+        if !restore_install && active_tab != DownloadTab::Core {
+            page.trigger_search_for_current_tab(cx);
+        }
+
+        page
+    }
+
+    fn sync_mc_version_dropdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items: Vec<SharedString> =
+            build_mc_version_dropdown_items(self.download.read(cx).version_manifest.as_ref())
+                .into_iter()
+                .map(SharedString::from)
+                .collect();
+        self.modrinth_mc_ver_select.update(cx, |sel, cx| {
+            sel.set_items(SearchableVec::new(items), window, cx);
+        });
+    }
+
+    fn reset_core_version_list_scroll(&mut self) {
+        self.core_version_scroll_epoch = self.core_version_scroll_epoch.wrapping_add(1);
+        self.core_versions_scroll_handle
+            .scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    fn sync_default_install_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let DownloadCoreStep::Configure {
+            mc_version,
+            loader_kind,
+            loader_version,
+            name_edited_manually,
+        } = &self.core_step
+        else {
+            return;
+        };
+        if *name_edited_manually {
+            return;
+        }
+        let suggested =
+            build_default_instance_name(mc_version, *loader_kind, loader_version.as_deref());
+        self.suppress_name_edit_flag = true;
+        self.install_name_input.update(cx, |input, cx| {
+            input.set_value(&suggested, window, cx);
+        });
+        self.suppress_name_edit_flag = false;
+    }
+
+    fn on_loader_versions_updated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let auto_pick = {
+            let dl = self.download.read(cx);
+            if let DownloadCoreStep::Configure {
+                mc_version,
+                loader_kind,
+                loader_version,
+                ..
+            } = &self.core_step
+            {
+                if dl.loader_fetch.mc_version == *mc_version
+                    && dl.loader_fetch.loader_kind == *loader_kind
+                    && loader_version.is_none()
+                {
+                    dl.loader_fetch
+                        .available_loaders
+                        .iter()
+                        .find(|v| v.stable)
+                        .or_else(|| dl.loader_fetch.available_loaders.first())
+                        .map(|v| v.version.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(chosen) = auto_pick {
+            if let DownloadCoreStep::Configure { loader_version, .. } = &mut self.core_step {
+                *loader_version = Some(chosen);
+            }
+            self.sync_default_install_name(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn switch_download_tab(&mut self, tab: DownloadTab, cx: &mut Context<Self>) {
+        if self.active_tab == tab {
+            return;
+        }
+        self.download.update(cx, |dl, cx| {
+            if dl.modrinth_project_detail.is_some() {
+                dl.close_modrinth_detail(cx);
+            }
+            if dl.curseforge_mod_detail.is_some() {
+                dl.close_curseforge_detail(cx);
+            }
+        });
+        self.active_tab = tab;
+        match tab {
+            DownloadTab::Core => {}
+            DownloadTab::ModrinthMod => {
+                let empty = match self.mod_download_source {
+                    ModDownloadSource::Modrinth => {
+                        self.download.read(cx).modrinth_mod_hits.is_empty()
+                    }
+                    ModDownloadSource::CurseForge => {
+                        self.download.read(cx).curseforge_mod_hits.is_empty()
+                    }
+                };
+                if empty {
+                    self.trigger_search_for_current_tab(cx);
+                }
+            }
+            DownloadTab::Modpack => {
+                if self.download.read(cx).modrinth_pack_hits.is_empty() {
+                    self.search_modrinth_current(ModrinthProjectType::Modpack, cx);
+                }
+            }
+            DownloadTab::ResourcePack => {
+                if self.download.read(cx).modrinth_rp_hits.is_empty() {
+                    self.search_modrinth_current(ModrinthProjectType::ResourcePack, cx);
+                }
+            }
+            DownloadTab::Shader => {
+                if self.download.read(cx).modrinth_shader_hits.is_empty() {
+                    self.search_modrinth_current(ModrinthProjectType::Shader, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn switch_mod_download_source(&mut self, source: ModDownloadSource, cx: &mut Context<Self>) {
+        if self.mod_download_source == source {
+            return;
+        }
+        self.mod_download_source = source;
+        match source {
+            ModDownloadSource::Modrinth => {
+                if self.download.read(cx).modrinth_mod_hits.is_empty() {
+                    self.search_modrinth_current(ModrinthProjectType::Mod, cx);
+                }
+            }
+            ModDownloadSource::CurseForge => {
+                if self.download.read(cx).curseforge_mod_hits.is_empty() {
+                    self.search_curseforge_current(cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn trigger_search_for_current_tab(&mut self, cx: &mut Context<Self>) {
+        match self.active_tab {
+            DownloadTab::Core => {}
+            DownloadTab::ModrinthMod => match self.mod_download_source {
+                ModDownloadSource::Modrinth => {
+                    self.search_modrinth_current(ModrinthProjectType::Mod, cx);
+                }
+                ModDownloadSource::CurseForge => {
+                    self.search_curseforge_current(cx);
+                }
+            },
+            DownloadTab::Modpack => {
+                self.search_modrinth_current(ModrinthProjectType::Modpack, cx);
+            }
+            DownloadTab::ResourcePack => {
+                self.search_modrinth_current(ModrinthProjectType::ResourcePack, cx);
+            }
+            DownloadTab::Shader => {
+                self.search_modrinth_current(ModrinthProjectType::Shader, cx);
+            }
+        }
+    }
+
+    fn refresh_version_manifest(&mut self, cx: &mut Context<Self>) {
+        let mirror = self.store.read(cx).state.config.download_mirror;
+        self.download
+            .update(cx, |dl, cx| dl.refresh_version_manifest(mirror, cx));
+    }
+
+    fn select_core_version_for_configure(
+        &mut self,
+        mc_version: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.core_step = DownloadCoreStep::Configure {
+            mc_version: mc_version.clone(),
+            loader_kind: LoaderKind::Vanilla,
+            loader_version: None,
+            name_edited_manually: false,
+        };
+        self.download.update(cx, |dl, cx| {
+            dl.fetch_loader_versions(mc_version, LoaderKind::Vanilla, cx);
+        });
+        self.sync_default_install_name(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_wizard_loader_kind(
+        &mut self,
+        target: LoaderKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (mc_ver, next_kind) = {
+            let DownloadCoreStep::Configure {
+                mc_version,
+                loader_kind,
+                loader_version,
+                ..
+            } = &mut self.core_step
+            else {
+                return;
+            };
+            let next = if *loader_kind == target {
+                LoaderKind::Vanilla
+            } else {
+                target
+            };
+            *loader_kind = next;
+            *loader_version = None;
+            (mc_version.clone(), next)
+        };
+        self.download.update(cx, |dl, cx| {
+            dl.fetch_loader_versions(mc_ver, next_kind, cx);
+        });
+        self.sync_default_install_name(window, cx);
+        cx.notify();
+    }
+
+    fn reload_wizard_loader_versions(
+        &mut self,
+        loader_kind: LoaderKind,
+        cx: &mut Context<Self>,
+    ) {
+        let DownloadCoreStep::Configure { mc_version, .. } = &self.core_step else {
+            return;
+        };
+        let mc_ver = mc_version.clone();
+        self.download.update(cx, |dl, cx| {
+            dl.fetch_loader_versions(mc_ver, loader_kind, cx);
+        });
+    }
+
+    fn select_wizard_loader_version(
+        &mut self,
+        ver: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let DownloadCoreStep::Configure { loader_version, .. } = &mut self.core_step {
+            *loader_version = Some(ver);
+        }
+        self.sync_default_install_name(window, cx);
+        cx.notify();
+    }
+
+    fn start_wizard_install(&mut self, cx: &mut Context<Self>) {
+        if self.download.read(cx).is_installing_busy() {
+            self.store
+                .update(cx, |s, cx| s.show_toast("当前已有下载安装任务正在进行中", cx));
+            return;
+        }
+        let DownloadCoreStep::Configure {
+            mc_version,
+            loader_kind,
+            loader_version,
+            ..
+        } = &self.core_step
+        else {
+            return;
+        };
+        let mc_version = mc_version.clone();
+        let loader_kind = *loader_kind;
+        let loader_version = loader_version.clone();
+        let raw_name = self.install_name_input.read(cx).value().trim().to_string();
+        let fallback_name =
+            build_default_instance_name(&mc_version, loader_kind, loader_version.as_deref());
+        let instance_name = sanitize_instance_dir_name(if raw_name.is_empty() {
+            &fallback_name
+        } else {
+            &raw_name
+        });
+
+        let (game_dir_opt, mirror, concurrency) = {
+            let s = self.store.read(cx);
+            (
+                s.state.config.active_game_dir.clone(),
+                s.state.config.download_mirror,
+                s.state.config.download_concurrency,
+            )
+        };
+        let Some(game_dir) = game_dir_opt else {
+            cx.emit(NavAction::PromptEmptyGameDir(
+                PendingGameDirAction::StartWizardInstall {
+                    mc_version,
+                    loader_kind,
+                    loader_version,
+                    instance_name,
+                },
+            ));
+            return;
+        };
+
+        self.core_step = DownloadCoreStep::SelectVersion;
+        self.download.update(cx, |dl, cx| {
+            dl.start_wizard_install(
+                game_dir,
+                mc_version,
+                loader_kind,
+                loader_version,
+                instance_name.clone(),
+                mirror,
+                concurrency,
+                cx,
+            );
+        });
+        self.store.update(cx, |s, cx| {
+            s.show_toast(format!("开始下载安装「{instance_name}」"), cx);
+        });
+    }
+
+    fn toggle_pause_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(msg) = self.download.update(cx, |dl, cx| dl.toggle_pause(cx)) {
+            self.store.update(cx, |s, cx| s.show_toast(msg, cx));
+        }
+    }
+
+    fn cancel_download(&mut self, cx: &mut Context<Self>) {
+        self.download.update(cx, |dl, _| dl.cancel_download());
+        self.store
+            .update(cx, |s, cx| s.show_toast("正在取消下载任务...", cx));
+    }
+
+    fn dismiss_install_and_back_to_list(&mut self, cx: &mut Context<Self>) {
+        self.core_step = DownloadCoreStep::SelectVersion;
+        self.download
+            .update(cx, |dl, cx| dl.dismiss_install_result(cx));
+        cx.notify();
+    }
+
+    fn dismiss_install_and_go_home(&mut self, cx: &mut Context<Self>) {
+        self.core_step = DownloadCoreStep::SelectVersion;
+        self.download
+            .update(cx, |dl, cx| dl.dismiss_install_result(cx));
+        cx.emit(NavAction::SwitchRoute(AppRoute::Home));
+    }
+
+    fn search_modrinth_current(&mut self, project_type: ModrinthProjectType, cx: &mut Context<Self>) {
+        let query = match project_type {
+            ModrinthProjectType::Mod => self.modrinth_search_input.read(cx).value().to_string(),
+            ModrinthProjectType::Modpack => self.modpack_search_input.read(cx).value().to_string(),
+            ModrinthProjectType::ResourcePack => {
+                self.resourcepack_search_input.read(cx).value().to_string()
+            }
+            ModrinthProjectType::Shader => self.shader_search_input.read(cx).value().to_string(),
+        };
+        let mc_version = self.modrinth_filter_mc_version.clone();
+        let loader = self.modrinth_filter_loader;
+        self.download.update(cx, |dl, cx| {
+            dl.search_modrinth(project_type, query, mc_version, loader, cx);
+        });
+    }
+
+    fn search_curseforge_current(&mut self, cx: &mut Context<Self>) {
+        let query = self.curseforge_search_input.read(cx).value().to_string();
+        let mc_version = self.modrinth_filter_mc_version.clone();
+        let loader = self.modrinth_filter_loader;
+        self.download.update(cx, |dl, cx| {
+            dl.search_curseforge(query, mc_version, loader, cx);
+        });
+    }
+
+    fn load_more_modrinth(&mut self, project_type: ModrinthProjectType, cx: &mut Context<Self>) {
+        self.download
+            .update(cx, |dl, cx| dl.load_more_modrinth(project_type, cx));
+    }
+
+    fn load_more_curseforge(&mut self, cx: &mut Context<Self>) {
+        self.download.update(cx, |dl, cx| dl.load_more_curseforge(cx));
+    }
+
+    fn open_modrinth_project_detail(
+        &mut self,
+        hit: ModrinthSearchHit,
+        project_type: ModrinthProjectType,
+        cx: &mut Context<Self>,
+    ) {
+        let loader = self.modrinth_filter_loader;
+        let mc_ver = self.modrinth_filter_mc_version.clone();
+        self.download.update(cx, |dl, cx| {
+            dl.open_modrinth_detail(project_type, hit, loader, mc_ver, cx);
+        });
+    }
+
+    fn open_curseforge_mod_detail(&mut self, hit: CurseForgeModHit, cx: &mut Context<Self>) {
+        let loader = self.modrinth_filter_loader;
+        let mc_ver = self.modrinth_filter_mc_version.clone();
+        self.download.update(cx, |dl, cx| {
+            dl.open_curseforge_detail(hit, loader, mc_ver, cx);
+        });
+    }
+
+    fn browse_download_modrinth_version(
+        &mut self,
+        version: ModrinthVersion,
+        title: String,
+        selected_loader: Option<LoaderKind>,
+        group_mc_version: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let (slug, selected_deps) = self
+            .download
+            .read(cx)
+            .modrinth_project_detail
+            .as_ref()
+            .map(|d| (d.hit.slug.clone(), d.selected_dep_ids.clone()))
+            .unwrap_or_default();
+        let filter_mc = self.modrinth_filter_mc_version.clone();
+        self.store.update(cx, |s, cx| {
+            s.browse_download_modrinth_version(
+                version,
+                title,
+                slug,
+                selected_loader,
+                group_mc_version,
+                filter_mc,
+                selected_deps,
+                cx,
+            );
+        });
+    }
+
+    fn browse_download_modrinth_asset_version(
+        &mut self,
+        version: ModrinthVersion,
+        title: String,
+        project_type: ModrinthProjectType,
+        cx: &mut Context<Self>,
+    ) {
+        let subdir = match project_type {
+            ModrinthProjectType::ResourcePack => "resourcepacks",
+            ModrinthProjectType::Shader => "shaderpacks",
+            ModrinthProjectType::Mod => "mods",
+            ModrinthProjectType::Modpack => "modpacks",
+        };
+        self.store.update(cx, |s, cx| {
+            s.browse_download_modrinth_asset_version(version, title, subdir, cx);
+        });
+    }
+
+    fn browse_download_curseforge_file(
+        &mut self,
+        file: CurseForgeFile,
+        title: String,
+        selected_loader: Option<LoaderKind>,
+        group_mc_version: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let (slug, selected_dep_mod_ids) = self
+            .download
+            .read(cx)
+            .curseforge_mod_detail
+            .as_ref()
+            .map(|d| {
+                let ids: HashSet<u64> = d
+                    .selected_dep_ids
+                    .iter()
+                    .filter_map(|s| s.parse::<u64>().ok())
+                    .collect();
+                (d.hit.slug.clone(), ids)
+            })
+            .unwrap_or_default();
+        let filter_mc = self.modrinth_filter_mc_version.clone();
+        self.store.update(cx, |s, cx| {
+            s.browse_download_curseforge_file(
+                file,
+                title,
+                slug,
+                selected_loader,
+                group_mc_version,
+                filter_mc,
+                selected_dep_mod_ids,
+                cx,
+            );
+        });
+    }
+
+    fn install_modrinth_modpack_version(
+        &mut self,
+        version: ModrinthVersion,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(reason) = self.store.read(cx).modpack_install_blocker(cx) {
+            self.store.update(cx, |s, cx| s.show_toast(reason, cx));
+            return;
+        }
+        let (game_dir_opt, mirror, concurrency) = {
+            let s = self.store.read(cx);
+            (
+                s.state.config.active_game_dir.clone(),
+                s.state.config.download_mirror,
+                s.state.config.download_concurrency,
+            )
+        };
+        let Some(game_dir) = game_dir_opt else {
+            cx.emit(NavAction::PromptEmptyGameDir(
+                PendingGameDirAction::InstallModrinthModpackVersion { version, title },
+            ));
+            return;
+        };
+
+        self.active_tab = DownloadTab::Core;
+        self.core_step = DownloadCoreStep::SelectVersion;
+        self.download.update(cx, |dl, cx| {
+            dl.close_modrinth_detail(cx);
+            dl.start_modrinth_modpack_version_install(
+                game_dir,
+                version,
+                title.clone(),
+                mirror,
+                concurrency,
+                cx,
+            );
+        });
+        self.store.update(cx, |s, cx| {
+            s.show_toast(format!("开始导入整合包「{title}」"), cx);
+        });
+        cx.notify();
+    }
+}
+
+impl Render for DownloadPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        render_download_view(self, window, cx)
+    }
+}
+
+fn build_default_instance_name(
+    mc_version: &str,
+    loader_kind: LoaderKind,
+    loader_version: Option<&str>,
+) -> String {
+    match (loader_kind, loader_version) {
+        (LoaderKind::Vanilla, _) => sanitize_instance_dir_name(mc_version),
+        (kind, Some(lv)) if !lv.trim().is_empty() => {
+            sanitize_instance_dir_name(&format!("{mc_version}-{}_{lv}", kind.display_name()))
+        }
+        (kind, _) => sanitize_instance_dir_name(&format!("{mc_version}-{}", kind.display_name())),
+    }
+}
+
 /// 渲染下载中心主视图。
-pub fn render_download_view(
-    app: &HatchyApp,
+fn render_download_view(
+    page: &DownloadPage,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<DownloadPage>,
 ) -> impl IntoElement {
-    let colors = app.state.colors();
-    let reduce_motion = app.state.config.reduce_motion;
-    let current_tab = app.state.download_tab;
-    let mirror_label = match app.state.config.download_mirror {
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
+    let reduce_motion = store.state.config.reduce_motion;
+    let concurrency = store.state.config.download_concurrency;
+    let mirror_label = match store.state.config.download_mirror {
         DownloadMirror::Bmclapi => "BMCLAPI 社区镜像",
         DownloadMirror::Official => "Mojang 官方源",
     };
 
-    // 进入核心配置/安装页，或进入任意 Modrinth 项目独立详情页时，隐藏顶部标题与标签栏以释放垂直空间
+    let dl = page.download.read(cx);
+    let has_install_task = dl.install_task.is_some();
+    let has_mr_detail = dl.modrinth_project_detail.is_some();
+    let has_cf_detail = dl.curseforge_mod_detail.is_some();
+    let current_tab = page.active_tab;
+
+    // 进入核心配置/安装页，或进入任意项目独立详情页时，隐藏顶部标题与标签栏以释放垂直空间
     let in_core_substep = current_tab == DownloadTab::Core
-        && !matches!(
-            app.state.download_core_step,
-            DownloadCoreStep::SelectVersion
-        );
+        && (has_install_task || !matches!(page.core_step, DownloadCoreStep::SelectVersion));
     let in_project_detail = current_tab != DownloadTab::Core
-        && (app.state.modrinth_project_detail.is_some()
-            || (current_tab == DownloadTab::ModrinthMod
-                && app.state.curseforge_mod_detail.is_some()));
+        && (has_mr_detail || (current_tab == DownloadTab::ModrinthMod && has_cf_detail));
     let show_header = !in_core_substep && !in_project_detail;
 
-    // 仅按顶层页签、核心向导步骤与详情页打开态触发整页过渡；
-    // 模组页内 Modrinth / CurseForge 仅为数据来源切换，不重播整页入场，保持顶部筛选栏与滑块稳固不动
     let tab_key: usize = match current_tab {
         DownloadTab::Core => 1,
         DownloadTab::ModrinthMod => 2,
@@ -80,24 +859,27 @@ pub fn render_download_view(
         DownloadTab::ResourcePack => 4,
         DownloadTab::Shader => 5,
     };
-    let core_step_key: usize = match app.state.download_core_step {
-        DownloadCoreStep::SelectVersion => 1,
-        DownloadCoreStep::Configure { .. } => 2,
-        DownloadCoreStep::Installing { .. } => 3,
+    let core_step_key: usize = if has_install_task {
+        3
+    } else {
+        match page.core_step {
+            DownloadCoreStep::SelectVersion => 1,
+            DownloadCoreStep::Configure { .. } => 2,
+        }
     };
     let detail_key: usize = if in_project_detail { 1 } else { 0 };
     let dl_anim_key = tab_key * 100 + core_step_key * 10 + detail_key;
 
     let body_content = match current_tab {
-        DownloadTab::Core => render_core_wizard_tab(app, window, cx).into_any_element(),
-        DownloadTab::ModrinthMod => render_mods_tab(app, window, cx).into_any_element(),
-        DownloadTab::Modpack => render_modpacks_tab(app, window, cx).into_any_element(),
+        DownloadTab::Core => render_core_wizard_tab(page, window, cx).into_any_element(),
+        DownloadTab::ModrinthMod => render_mods_tab(page, window, cx).into_any_element(),
+        DownloadTab::Modpack => render_modpacks_tab(page, window, cx).into_any_element(),
         DownloadTab::ResourcePack => {
-            render_modrinth_assets_tab(app, ModrinthProjectType::ResourcePack, window, cx)
+            render_modrinth_assets_tab(page, ModrinthProjectType::ResourcePack, window, cx)
                 .into_any_element()
         }
         DownloadTab::Shader => {
-            render_modrinth_assets_tab(app, ModrinthProjectType::Shader, window, cx)
+            render_modrinth_assets_tab(page, ModrinthProjectType::Shader, window, cx)
                 .into_any_element()
         }
     };
@@ -128,7 +910,7 @@ pub fn render_download_view(
         })
         .collect();
         Some(sliding_segmented_bar(
-            "dl-main-tabs-seg",
+            ("dl-main-tabs-seg", page.page_id),
             active_tab_idx,
             items,
             SegmentedStyle {
@@ -153,6 +935,8 @@ pub fn render_download_view(
     };
 
     div()
+        .id(("download-page-root", page.page_id))
+        .track_focus(&page.focus_handle)
         .w_full()
         .h_full()
         .flex()
@@ -188,8 +972,7 @@ pub fn render_download_view(
                                     .text_color(colors.muted)
                                     .truncate()
                                     .child(format!(
-                                        "当前源：{mirror_label} · {} 并发 · SHA1 校验开启",
-                                        app.state.config.download_concurrency
+                                        "当前源：{mirror_label} · {concurrency} 并发 · SHA1 校验开启"
                                     )),
                             ),
                     )
@@ -197,7 +980,10 @@ pub fn render_download_view(
             )
         })
         .child(page_enter(
-            ("dl-content-transition", dl_anim_key),
+            (
+                "dl-content-transition",
+                page.page_id.wrapping_mul(1009).wrapping_add(dl_anim_key as u64),
+            ),
             px(0.),
             px(8.),
             reduce_motion,
@@ -217,33 +1003,34 @@ pub fn render_download_view(
 // ============================================================================
 
 fn render_core_wizard_tab(
-    app: &HatchyApp,
+    page: &DownloadPage,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<DownloadPage>,
 ) -> impl IntoElement {
-    match &app.state.download_core_step {
+    if let Some(task) = page.download.read(cx).install_task.clone() {
+        return render_step_installing(page, task, window, cx).into_any_element();
+    }
+    match &page.core_step {
         DownloadCoreStep::SelectVersion => {
-            render_step_select_version(app, window, cx).into_any_element()
+            render_step_select_version(page, window, cx).into_any_element()
         }
-        DownloadCoreStep::Configure { .. } => render_step_configure(app, cx).into_any_element(),
-        DownloadCoreStep::Installing { .. } => {
-            render_step_installing(app, window, cx).into_any_element()
-        }
+        DownloadCoreStep::Configure { .. } => render_step_configure(page, cx).into_any_element(),
     }
 }
 
 /// Step 1：浏览筛选并选择 Minecraft 版本（带原生垂直滚动条与滚轮冒泡阻断）。
 fn render_step_select_version(
-    app: &HatchyApp,
+    page: &DownloadPage,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<DownloadPage>,
 ) -> impl IntoElement {
-    let colors = app.state.colors();
-    let filter = app.state.version_filter;
-    let filtered = app.state.filtered_manifest_versions();
+    let colors = page.store.read(cx).state.colors();
+    let dl = page.download.read(cx);
+    let filter = page.version_filter;
+    let filtered = dl.filtered_manifest_versions(filter, &page.version_search);
     let total_count = filtered.len();
-    let manifest_loading = app.state.manifest_loading;
-    let manifest_error = app.state.manifest_error.clone();
+    let manifest_loading = dl.manifest_loading;
+    let manifest_error = dl.manifest_error.clone();
 
     let active_filter_idx: usize = match filter {
         VersionFilter::Release => 0,
@@ -266,14 +1053,14 @@ fn render_step_select_version(
         label,
         width_px,
         on_click: Box::new(cx.listener(move |this, _, _, cx| {
-            this.state.version_filter = target;
+            this.version_filter = target;
             this.reset_core_version_list_scroll();
             cx.notify();
         })),
     })
     .collect();
     let filter_bar = sliding_segmented_bar(
-        "dl-core-filter-seg",
+        ("dl-core-filter-seg", page.page_id),
         active_filter_idx,
         filter_items,
         SegmentedStyle {
@@ -321,7 +1108,7 @@ fn render_step_select_version(
                         .gap(px(8.))
                         .child(
                             div().w(px(200.)).child(
-                                Input::new(&app.version_search_input)
+                                Input::new(&page.version_search_input)
                                     .h(px(32.))
                                     .text_size(px(12.5)),
                             ),
@@ -423,13 +1210,13 @@ fn render_step_select_version(
                         .into_any_element()
                 } else {
                     let entity = cx.entity().clone();
-                    let scroll_handle = app.core_versions_scroll_handle.clone();
+                    let scroll_handle = page.core_versions_scroll_handle.clone();
                     smooth_uniform_list_wrap_with_reset(
-                        "core-ver-list-wrap",
+                        ("core-ver-list-wrap", page.page_id),
                         &scroll_handle,
-                        app.state.core_version_scroll_epoch,
+                        page.core_version_scroll_epoch,
                         uniform_list(
-                            "core-version-virtual-list",
+                            ("core-version-virtual-list", page.page_id),
                             total_count,
                             move |range, _, _| {
                                 range
@@ -544,17 +1331,23 @@ fn render_step_select_version(
 }
 
 /// Step 2：配置实例名称与模组加载器（无原版选项，不选 Loader 即原版；列表带原生垂直滚动条且防穿透）。
-fn render_step_configure(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl IntoElement {
-    let colors = app.state.colors();
+fn render_step_configure(
+    page: &DownloadPage,
+    cx: &mut Context<DownloadPage>,
+) -> impl IntoElement {
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
+    let target_dir_hint = match &store.state.config.active_game_dir {
+        Some(dir) => format!("将安装至游戏目录：{}", dir.display()),
+        None => "当前未配置游戏目录".to_string(),
+    };
+
     let DownloadCoreStep::Configure {
         mc_version,
         loader_kind,
         loader_version,
-        available_loaders,
-        loading_loaders,
-        loader_error,
         ..
-    } = &app.state.download_core_step
+    } = &page.core_step
     else {
         return div().into_any_element();
     };
@@ -562,13 +1355,18 @@ fn render_step_configure(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl I
     let mc_ver = mc_version.clone();
     let current_loader = *loader_kind;
     let selected_lv = loader_version.clone();
-    let loaders_list = available_loaders.clone();
-    let is_loading = *loading_loaders;
-    let load_err = loader_error.clone();
 
-    let target_dir_hint = match &app.state.config.active_game_dir {
-        Some(dir) => format!("将安装至游戏目录：{}", dir.display()),
-        None => "当前未配置游戏目录".to_string(),
+    let (loaders_list, is_loading, load_err) = {
+        let fetch = &page.download.read(cx).loader_fetch;
+        if fetch.mc_version == mc_ver && fetch.loader_kind == current_loader {
+            (
+                fetch.available_loaders.clone(),
+                fetch.loading,
+                fetch.error.clone(),
+            )
+        } else {
+            (Vec::new(), false, None)
+        }
     };
 
     let can_start = current_loader == LoaderKind::Vanilla
@@ -622,7 +1420,7 @@ fn render_step_configure(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl I
                         .cursor_pointer()
                         .hover(|s| s.bg(colors.card_hover))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.download_core_step = DownloadCoreStep::SelectVersion;
+                            this.core_step = DownloadCoreStep::SelectVersion;
                             cx.notify();
                         }))
                         .child(Icon::new(IconName::ChevronLeft).xsmall())
@@ -674,7 +1472,7 @@ fn render_step_configure(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl I
                         ),
                 )
                 .child(
-                    Input::new(&app.install_name_input)
+                    Input::new(&page.install_name_input)
                         .h(px(34.))
                         .text_size(px(12.5)),
                 ),
@@ -887,12 +1685,8 @@ fn render_step_configure(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl I
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::BOLD)
                                         .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.reload_wizard_loader_versions(
-                                                current_loader,
-                                                window,
-                                                cx,
-                                            );
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.reload_wizard_loader_versions(current_loader, cx);
                                         }))
                                         .child("重试"),
                                 )
@@ -915,8 +1709,9 @@ fn render_step_configure(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl I
                                 ))
                                 .into_any_element()
                         } else {
-                            isolated_scroll_y(
-                                "loader-versions-scroll",
+                            smooth_scroll_y(
+                                ("loader-versions-scroll", page.page_id),
+                                &page.loader_scroll_handle,
                                 div()
                                     .w_full()
                                     .flex()
@@ -1069,66 +1864,58 @@ fn render_step_configure(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl I
         .into_any_element()
 }
 
-/// Step 3：独立下载安装详情页（展示分阶段进度、文件数、实时速率，提供暂停/继续与取消按钮）。
+/// Step 3：独立下载安装详情页（由 `DownloadManager.install_task` 驱动，离开切回自动恢复实时进度或受限 Mod 补齐清单）。
 fn render_step_installing(
-    app: &HatchyApp,
+    page: &DownloadPage,
+    task: InstallTaskState,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<DownloadPage>,
 ) -> impl IntoElement {
-    let colors = app.state.colors();
-    let DownloadCoreStep::Installing {
-        instance_name,
-        mc_version,
-        loader_label,
-        stage,
-        percent,
-        speed_bps,
-        done_files,
-        total_files,
-        paused,
-        finished,
-        cancelled,
-        error,
-        instance_dir,
-        restricted_mods,
-        import_warnings,
-    } = &app.state.download_core_step
-    else {
-        return div().into_any_element();
-    };
+    let colors = page.store.read(cx).state.colors();
 
-    let pct_f = (*percent as f32 / 100.0).clamp(0.03, 1.0);
+    let is_active = task.is_active();
+    let is_paused = task.is_paused();
+    let is_finished = task.is_finished();
+    let is_cancelled = task.is_cancelled();
+    let error = task.error_message().map(str::to_string);
+    let has_restricted = task.has_pending_restricted_mods();
+    let can_pause = task.can_pause;
+
+    let pct_f = (task.percent as f32 / 100.0).clamp(0.03, 1.0);
     let smooth_pct =
         animated_ratio("download-install-progress", pct_f, window, cx).clamp(0.03, 1.0);
-    let is_active = !*finished && !*cancelled && error.is_none();
 
-    let (status_badge, status_bg, status_fg) = if *finished {
+    let (status_badge, status_bg, status_fg) = if is_finished {
         ("安装完成", colors.mint_soft, colors.mint)
-    } else if *cancelled {
+    } else if is_cancelled {
         ("已取消", colors.sidebar, colors.muted)
     } else if error.is_some() {
         ("安装失败", colors.sidebar, colors.wattle)
-    } else if *paused {
+    } else if is_paused {
         ("已暂停", colors.accent_soft, colors.beak)
     } else {
         ("正在下载安装", colors.accent_soft, colors.text)
     };
 
-    let files_text = if *total_files > 0 {
-        format!("{done_files} / {total_files} 个文件")
+    let files_text = if task.total_files > 0 {
+        format!("{} / {} 个文件", task.done_files, task.total_files)
     } else {
         "正在解析依赖文件...".to_string()
     };
 
-    let speed_text = if *paused {
+    let speed_text = if is_paused {
         "下载已暂停，点击继续可恢复".to_string()
-    } else if *speed_bps > 0 {
-        format_speed(*speed_bps)
-    } else if *finished {
+    } else if task.speed_bps > 0 {
+        format_speed(task.speed_bps)
+    } else if is_finished {
         "全部文件已通过哈希校验".to_string()
     } else {
         "准备中...".to_string()
     };
+
+    let restricted_mods = task.restricted_mods;
+    let import_warnings = task.import_warnings;
+    let instance_dir = task.instance_dir;
 
     div()
         .w_full()
@@ -1166,13 +1953,16 @@ fn render_step_installing(
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(colors.text)
                                         .truncate()
-                                        .child(instance_name.clone()),
+                                        .child(task.instance_name),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.))
                                         .text_color(colors.muted)
-                                        .child(format!("Minecraft {mc_version} · {loader_label}")),
+                                        .child(format!(
+                                            "Minecraft {} · {}",
+                                            task.mc_version, task.loader_label
+                                        )),
                                 ),
                         )
                         .child(
@@ -1189,7 +1979,7 @@ fn render_step_installing(
                                 .text_size(px(12.))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(status_fg)
-                                .when(is_active && !*paused, |el| {
+                                .when(is_active && !is_paused, |el| {
                                     el.child(loading_spinner(status_fg))
                                 })
                                 .child(status_badge),
@@ -1211,14 +2001,14 @@ fn render_step_installing(
                                         .text_size(px(13.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(colors.text)
-                                        .child(stage.clone()),
+                                        .child(task.stage),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(15.))
                                         .font_weight(FontWeight::EXTRA_BOLD)
                                         .text_color(colors.text)
-                                        .child(format!("{percent}%")),
+                                        .child(format!("{}%", task.percent)),
                                 ),
                         )
                         .child(
@@ -1230,7 +2020,7 @@ fn render_step_installing(
                                 .overflow_hidden()
                                 .child(
                                     div().h_full().w(relative(smooth_pct)).rounded(px(999.)).bg(
-                                        if *finished {
+                                        if is_finished {
                                             linear_gradient(
                                                 90.,
                                                 linear_color_stop(colors.mint, 0.),
@@ -1271,9 +2061,8 @@ fn render_step_installing(
                             .child(format!("错误详情：{err}")),
                     )
                 })
-                .when(*finished && !restricted_mods.is_empty(), |this| {
-                    let restricted_list = restricted_mods.clone();
-                    let count = restricted_list.len();
+                .when(is_finished && !restricted_mods.is_empty(), |this| {
+                    let count = restricted_mods.len();
                     let inst_dir_for_btn = instance_dir.clone();
                     this.child(
                         div()
@@ -1328,7 +2117,9 @@ fn render_step_installing(
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(colors.card_hover))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_path_in_explorer(&dir, cx);
+                                                    this.store.update(cx, |s, cx| {
+                                                        s.open_path_in_explorer(&dir, cx);
+                                                    });
                                                 }))
                                                 .child("打开实例目录"),
                                         )
@@ -1338,18 +2129,19 @@ fn render_step_installing(
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(colors.muted)
-                                    .child("其余 Mod 与配置已全部导入完成。以下项目因作者限制第三方自动分发，请点击打开下载页后放入对应文件夹："),
+                                    .child("其余 Mod 与配置已全部导入完成。以下项目因作者限制第三方自动分发，请点击打开下载页后放入对应文件夹（补齐后点击下方「完成并返回」即可清除本清单）："),
                             )
                             .child(
                                 div().max_h(px(210.)).overflow_hidden().child(
-                                    isolated_scroll_y(
-                                        "restricted-mods-scroll",
+                                    smooth_scroll_y(
+                                        ("restricted-mods-scroll", page.page_id),
+                                        &page.restricted_scroll_handle,
                                         div()
                                             .flex()
                                             .flex_col()
                                             .gap(px(6.))
                                             .pr(px(4.))
-                                            .children(restricted_list.into_iter().enumerate().map(
+                                            .children(restricted_mods.into_iter().enumerate().map(
                                                 |(idx, item)| {
                                                     let url = item.download_page_url.clone();
                                                     let target_dir = item.target_dir.clone();
@@ -1452,8 +2244,14 @@ fn render_step_installing(
                                                                         })
                                                                         .on_click(cx.listener(
                                                                             move |this, _, _, cx| {
-                                                                                this.open_external_url(
-                                                                                    &url, cx,
+                                                                                this.store.update(
+                                                                                    cx,
+                                                                                    |s, cx| {
+                                                                                        s.open_external_url(
+                                                                                            &url,
+                                                                                            cx,
+                                                                                        );
+                                                                                    },
                                                                                 );
                                                                             },
                                                                         ))
@@ -1480,9 +2278,14 @@ fn render_step_installing(
                                                                         .on_click(cx.listener(
                                                                             move |this, _, _, cx| {
                                                                                 let _ = std::fs::create_dir_all(&target_dir);
-                                                                                this.open_path_in_explorer(
-                                                                                    &target_dir,
+                                                                                this.store.update(
                                                                                     cx,
+                                                                                    |s, cx| {
+                                                                                        s.open_path_in_explorer(
+                                                                                            &target_dir,
+                                                                                            cx,
+                                                                                        );
+                                                                                    },
                                                                                 );
                                                                             },
                                                                         ))
@@ -1496,8 +2299,7 @@ fn render_step_installing(
                             ),
                     )
                 })
-                .when(*finished && !import_warnings.is_empty() && restricted_mods.is_empty(), |this| {
-                    let warns = import_warnings.clone();
+                .when(is_finished && !import_warnings.is_empty() && !has_restricted, |this| {
                     this.child(
                         div()
                             .p(px(10.))
@@ -1508,7 +2310,7 @@ fn render_step_installing(
                             .flex()
                             .flex_col()
                             .gap(px(4.))
-                            .children(warns.into_iter().map(|w| {
+                            .children(import_warnings.into_iter().map(|w| {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(colors.muted)
@@ -1523,126 +2325,155 @@ fn render_step_installing(
                         .border_color(colors.border)
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
-                        .justify_end()
+                        .justify_between()
                         .gap(px(10.))
-                        .when(is_active, |this| {
-                            let is_paused = *paused;
-                            this.child(
-                                div()
-                                    .id("dl-toggle-pause")
-                                    .px(px(15.))
-                                    .py(px(8.))
-                                    .rounded(px(10.))
-                                    .bg(if is_paused {
-                                        colors.accent
-                                    } else {
-                                        colors.sidebar
-                                    })
-                                    .border_1()
-                                    .border_color(if is_paused {
-                                        colors.accent
-                                    } else {
-                                        colors.border
-                                    })
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(if is_paused {
-                                        colors.accent_fg
-                                    } else {
-                                        colors.text
-                                    })
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(colors.card_hover))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_pause_download(cx);
-                                    }))
-                                    .child(if is_paused {
-                                        "继续下载"
-                                    } else {
-                                        "暂停下载"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("dl-cancel-btn")
-                                    .px(px(15.))
-                                    .py(px(8.))
-                                    .rounded(px(10.))
-                                    .bg(colors.sidebar)
-                                    .border_1()
-                                    .border_color(colors.wattle)
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(colors.wattle)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(colors.card_hover))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_download(cx);
-                                    }))
-                                    .child("取消下载"),
-                            )
-                        })
-                        .when(*finished, |this| {
-                            this.child(
-                                div()
-                                    .id("dl-done-back-list")
-                                    .px(px(14.))
-                                    .py(px(8.))
-                                    .rounded(px(10.))
-                                    .bg(colors.sidebar)
-                                    .border_1()
-                                    .border_color(colors.border)
-                                    .text_size(px(12.5))
-                                    .text_color(colors.text)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.download_core_step =
-                                            DownloadCoreStep::SelectVersion;
-                                        cx.notify();
-                                    }))
-                                    .child("继续下载其他版本"),
-                            )
-                            .child(
-                                div()
-                                    .id("dl-done-go-home")
-                                    .px(px(16.))
-                                    .py(px(8.))
-                                    .rounded(px(10.))
-                                    .bg(colors.accent)
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(colors.accent_fg)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(colors.accent_hover))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.download_core_step =
-                                            DownloadCoreStep::SelectVersion;
-                                        this.switch_route(AppRoute::Home, cx);
-                                    }))
-                                    .child("前往主页启动"),
-                            )
-                        })
-                        .when(*cancelled || error.is_some(), |this| {
-                            this.child(
-                                div()
-                                    .id("dl-err-back-list")
-                                    .px(px(15.))
-                                    .py(px(8.))
-                                    .rounded(px(10.))
-                                    .bg(colors.accent)
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(colors.accent_fg)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.download_core_step =
-                                            DownloadCoreStep::SelectVersion;
-                                        cx.notify();
-                                    }))
-                                    .child("返回版本列表"),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(160.))
+                                .text_size(px(11.5))
+                                .text_color(colors.muted)
+                                .when(is_active && !can_pause, |el| {
+                                    el.child("当前处于安装器处理器或解压收尾阶段，暂不支持暂停（可随时点击取消）")
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(10.))
+                                .when(is_active, |this| {
+                                    let pause_disabled = !is_paused && !can_pause;
+                                    this.child(
+                                        div()
+                                            .id("dl-toggle-pause")
+                                            .px(px(15.))
+                                            .py(px(8.))
+                                            .rounded(px(10.))
+                                            .bg(if is_paused {
+                                                colors.accent
+                                            } else {
+                                                colors.sidebar
+                                            })
+                                            .border_1()
+                                            .border_color(if is_paused {
+                                                colors.accent
+                                            } else {
+                                                colors.border
+                                            })
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if is_paused {
+                                                colors.accent_fg
+                                            } else if pause_disabled {
+                                                colors.muted
+                                            } else {
+                                                colors.text
+                                            })
+                                            .when(pause_disabled, |el| el.opacity(0.6))
+                                            .when(!pause_disabled, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|s| s.bg(colors.card_hover))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.toggle_pause_download(cx);
+                                                    }))
+                                            })
+                                            .child(if is_paused {
+                                                "继续下载"
+                                            } else if !can_pause {
+                                                "当前阶段不支持暂停"
+                                            } else {
+                                                "暂停下载"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("dl-cancel-btn")
+                                            .px(px(15.))
+                                            .py(px(8.))
+                                            .rounded(px(10.))
+                                            .bg(colors.sidebar)
+                                            .border_1()
+                                            .border_color(colors.wattle)
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(colors.wattle)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(colors.card_hover))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_download(cx);
+                                            }))
+                                            .child(if !can_pause {
+                                                "取消安装"
+                                            } else {
+                                                "取消下载"
+                                            }),
+                                    )
+                                })
+                                .when(is_finished, |this| {
+                                    this.child(
+                                        div()
+                                            .id("dl-done-back-list")
+                                            .px(px(14.))
+                                            .py(px(8.))
+                                            .rounded(px(10.))
+                                            .bg(colors.sidebar)
+                                            .border_1()
+                                            .border_color(colors.border)
+                                            .text_size(px(12.5))
+                                            .text_color(colors.text)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(colors.card_hover))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.dismiss_install_and_back_to_list(cx);
+                                            }))
+                                            .child(if has_restricted {
+                                                "完成并返回列表"
+                                            } else {
+                                                "继续下载其他版本"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("dl-done-go-home")
+                                            .px(px(16.))
+                                            .py(px(8.))
+                                            .rounded(px(10.))
+                                            .bg(colors.accent)
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(colors.accent_fg)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(colors.accent_hover))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.dismiss_install_and_go_home(cx);
+                                            }))
+                                            .child("前往主页启动"),
+                                    )
+                                })
+                                .when(is_cancelled || error.is_some(), |this| {
+                                    this.child(
+                                        div()
+                                            .id("dl-err-back-list")
+                                            .px(px(15.))
+                                            .py(px(8.))
+                                            .rounded(px(10.))
+                                            .bg(colors.accent)
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(colors.accent_fg)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.dismiss_install_and_back_to_list(cx);
+                                            }))
+                                            .child("返回版本列表"),
+                                    )
+                                }),
+                        ),
                 ),
         )
         .into_any_element()
@@ -1652,10 +2483,8 @@ fn render_step_installing(
 // 二、模组下载（统一视图：Modrinth / CurseForge 仅作为数据源切换）
 // ============================================================================
 
-/// 触底加载更多回调类型别名（避免结构体字段触发 `clippy::type_complexity`）。
 type ReachBottomHandler = Box<dyn Fn(&mut App) + 'static>;
 
-/// 统一资源列表卡片视图模型（供 Modrinth 模组/整合包/资源包/光影包与 CurseForge 模组共用）。
 struct UnifiedHitCard {
     card_id: SharedString,
     icon_url: Option<String>,
@@ -1666,13 +2495,11 @@ struct UnifiedHitCard {
     on_open: ClickHandler,
 }
 
-/// 统一资源列表面板视图模型。
 struct UnifiedHitsPanelModel {
     scroll_id: &'static str,
     scroll_reset_epoch: u64,
     skeleton_prefix: &'static str,
     footer_btn_id: &'static str,
-    /// 可选阻塞提示（例如 CurseForge 尚未配置内置 API Key）。
     notice: Option<(&'static str, &'static str)>,
     loading: bool,
     error: Option<String>,
@@ -1685,7 +2512,6 @@ struct UnifiedHitsPanelModel {
     on_load_more: ClickHandler,
 }
 
-/// 统一项目详情页 Loader 分组标签模型。
 struct UnifiedLoaderTab {
     id: SharedString,
     label: String,
@@ -1693,7 +2519,6 @@ struct UnifiedLoaderTab {
     on_click: ClickHandler,
 }
 
-/// 统一项目详情页单条发布文件行模型。
 struct UnifiedReleaseRow {
     row_id: SharedString,
     action_btn_id: SharedString,
@@ -1702,7 +2527,6 @@ struct UnifiedReleaseRow {
     channel_bg: Hsla,
     channel_fg: Hsla,
     loader_badges: String,
-    /// 可选前置数量轻量提示（例如 `"2 个必需前置"`）
     dep_hint: Option<String>,
     date_short: String,
     file_info: String,
@@ -1710,7 +2534,6 @@ struct UnifiedReleaseRow {
     on_action: ClickHandler,
 }
 
-/// 统一项目详情页单个可选前置模组卡片视图模型（Modrinth / CurseForge 共用）。
 struct UnifiedDependencyChip {
     id: SharedString,
     icon_url: Option<String>,
@@ -1721,7 +2544,6 @@ struct UnifiedDependencyChip {
     on_toggle: ClickHandler,
 }
 
-/// 统一项目详情页前置模组选择栏视图模型。
 struct UnifiedDependenciesSection {
     loading_meta: bool,
     selected_count: usize,
@@ -1731,7 +2553,6 @@ struct UnifiedDependenciesSection {
     on_clear_all: ClickHandler,
 }
 
-/// 统一项目详情页按 Minecraft 版本折叠的分组模型。
 struct UnifiedMcGroup {
     group_key: SharedString,
     title: String,
@@ -1743,7 +2564,6 @@ struct UnifiedMcGroup {
     items: Vec<UnifiedReleaseRow>,
 }
 
-/// 统一项目独立详情页视图模型（Modrinth 全品类与 CurseForge 模组共用同一套渲染界面）。
 struct UnifiedProjectDetailModel {
     scroll_id: &'static str,
     back_btn_id: &'static str,
@@ -1759,7 +2579,6 @@ struct UnifiedProjectDetailModel {
     loader_tabs: Vec<UnifiedLoaderTab>,
     summary_count_text: Option<String>,
     reload_action: Option<(&'static str, ClickHandler)>,
-    /// 模组前置依赖可选展示栏（当前加载器存在前置时展示；非模组品类为 `None`）
     dependencies: Option<UnifiedDependenciesSection>,
     loading: bool,
     loading_text: &'static str,
@@ -1772,25 +2591,31 @@ struct UnifiedProjectDetailModel {
 }
 
 fn render_mods_tab(
-    app: &HatchyApp,
+    page: &DownloadPage,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<DownloadPage>,
 ) -> AnyElement {
-    let mod_source = app.state.mod_download_source;
+    let mod_source = page.mod_download_source;
+    let (has_cf_detail, has_mr_detail) = {
+        let dl = page.download.read(cx);
+        (
+            dl.curseforge_mod_detail.is_some(),
+            dl.modrinth_project_detail.is_some(),
+        )
+    };
     let active_detail = match mod_source {
-        ModDownloadSource::CurseForge if app.state.curseforge_mod_detail.is_some() => {
-            build_curseforge_detail_model(app, cx)
-        }
-        _ if app.state.modrinth_project_detail.is_some() => build_modrinth_detail_model(app, cx),
+        ModDownloadSource::CurseForge if has_cf_detail => build_curseforge_detail_model(page, cx),
+        _ if has_mr_detail => build_modrinth_detail_model(page, cx),
         _ => None,
     };
     if let Some(detail_vm) = active_detail {
-        return render_project_detail(app, detail_vm, window, cx);
+        return render_project_detail(page, detail_vm, window, cx);
     }
 
-    let colors = app.state.colors();
-    let reduce_motion = app.state.config.reduce_motion;
-    let active_loader = app.state.modrinth_filter_loader;
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
+    let reduce_motion = store.state.config.reduce_motion;
+    let active_loader = page.modrinth_filter_loader;
     let source_idx: usize = match mod_source {
         ModDownloadSource::Modrinth => 0,
         ModDownloadSource::CurseForge => 1,
@@ -1820,7 +2645,7 @@ fn render_mods_tab(
     })
     .collect();
     let source_switcher = sliding_segmented_bar(
-        "mod-source-seg",
+        ("mod-source-seg", page.page_id),
         source_idx,
         source_items,
         SegmentedStyle {
@@ -1869,8 +2694,8 @@ fn render_mods_tab(
             label,
             width_px,
             on_click: Box::new(cx.listener(move |this, _, _, cx| {
-                this.state.modrinth_filter_loader = kind;
-                match this.state.mod_download_source {
+                this.modrinth_filter_loader = kind;
+                match this.mod_download_source {
                     ModDownloadSource::Modrinth => {
                         this.search_modrinth_current(ModrinthProjectType::Mod, cx);
                     }
@@ -1882,7 +2707,7 @@ fn render_mods_tab(
         })
         .collect();
     let loader_switcher = sliding_segmented_bar(
-        "dl-mod-loader-seg",
+        ("dl-mod-loader-seg", page.page_id),
         active_loader_idx,
         loader_items,
         SegmentedStyle {
@@ -1903,12 +2728,11 @@ fn render_mods_tab(
         cx,
     );
 
-    // 同一模组列表页面按来源适配数据，避免把 Modrinth / CurseForge 拆成两套重复页面
     let hits_model = match mod_source {
         ModDownloadSource::Modrinth => {
-            build_modrinth_hits_panel_model(app, ModrinthProjectType::Mod, cx)
+            build_modrinth_hits_panel_model(page, ModrinthProjectType::Mod, cx)
         }
-        ModDownloadSource::CurseForge => build_curseforge_hits_panel_model(app, cx),
+        ModDownloadSource::CurseForge => build_curseforge_hits_panel_model(page, cx),
     };
 
     div()
@@ -1940,12 +2764,10 @@ fn render_mods_tab(
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.))
-                        // Modrinth / CurseForge 双源弹性滑动切换器（同一页面原地切换数据源）
                         .child(source_switcher)
-                        // 加载器筛选弹性滑动条
                         .child(loader_switcher),
                 )
-                .child(render_mc_version_select(app)),
+                .child(render_mc_version_select(page)),
         )
         .child(
             div()
@@ -1959,8 +2781,8 @@ fn render_mods_tab(
                 .child(
                     div().flex_1().child(
                         Input::new(match mod_source {
-                            ModDownloadSource::Modrinth => &app.modrinth_search_input,
-                            ModDownloadSource::CurseForge => &app.curseforge_search_input,
+                            ModDownloadSource::Modrinth => &page.modrinth_search_input,
+                            ModDownloadSource::CurseForge => &page.curseforge_search_input,
                         })
                         .h(px(32.))
                         .text_size(px(12.5)),
@@ -1993,9 +2815,11 @@ fn render_mods_tab(
                         }),
                 ),
         )
-        // 仅对下方模组结果列表区应用轻量淡入过渡，顶部工具栏与滑块始终稳固不动
         .child(page_enter(
-            ("mod-source-list-transition", source_idx),
+            (
+                "mod-source-list-transition",
+                page.page_id.wrapping_mul(13).wrapping_add(source_idx as u64),
+            ),
             px(0.),
             px(5.),
             reduce_motion,
@@ -2006,23 +2830,18 @@ fn render_mods_tab(
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .child(render_project_hits_panel(app, hits_model)),
+                .child(render_project_hits_panel(page, hits_model, cx)),
         ))
         .into_any_element()
 }
 
-/// 将 Modrinth 检索状态映射为统一列表视图模型。
 fn build_modrinth_hits_panel_model(
-    app: &HatchyApp,
+    page: &DownloadPage,
     project_type: ModrinthProjectType,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<DownloadPage>,
 ) -> UnifiedHitsPanelModel {
-    let hits = match project_type {
-        ModrinthProjectType::Mod => &app.state.modrinth_mod_hits,
-        ModrinthProjectType::Modpack => &app.state.modrinth_pack_hits,
-        ModrinthProjectType::ResourcePack => &app.state.modrinth_rp_hits,
-        ModrinthProjectType::Shader => &app.state.modrinth_shader_hits,
-    };
+    let dl = page.download.read(cx);
+    let hits = dl.modrinth_hits(project_type);
     let scroll_id = match project_type {
         ModrinthProjectType::Mod => "modrinth-mods-scroll",
         ModrinthProjectType::Modpack => "modrinth-packs-scroll",
@@ -2041,11 +2860,17 @@ fn build_modrinth_hits_panel_model(
         ModrinthProjectType::ResourcePack => "查看资源包 ›",
         ModrinthProjectType::Shader => "查看光影 ›",
     };
-    let page = app.state.modrinth_page(project_type).clone();
+    let page_meta = dl.modrinth_page(project_type).clone();
+    let loading = dl.modrinth_loading;
+    let error = dl
+        .modrinth_error
+        .as_ref()
+        .map(|err| format!("Modrinth 检索失败：{err}"));
+    let hits_cloned: Vec<ModrinthSearchHit> = hits.to_vec();
     let entity = cx.entity().clone();
 
-    let items = hits
-        .iter()
+    let items = hits_cloned
+        .into_iter()
         .enumerate()
         .map(|(idx, hit)| {
             let hit_open = hit.clone();
@@ -2056,8 +2881,8 @@ fn build_modrinth_hits_panel_model(
             };
             UnifiedHitCard {
                 card_id: SharedString::from(format!("mr-hit-{project_type:?}-{idx}")),
-                icon_url: hit.icon_url.clone(),
-                title: hit.title.clone(),
+                icon_url: hit.icon_url,
+                title: hit.title,
                 meta_line: format!("by {author} · {} 下载", format_downloads(hit.downloads)),
                 summary: collapse_single_line(&hit.description),
                 action_label,
@@ -2070,21 +2895,17 @@ fn build_modrinth_hits_panel_model(
 
     UnifiedHitsPanelModel {
         scroll_id,
-        scroll_reset_epoch: page.scroll_reset_epoch,
+        scroll_reset_epoch: page_meta.scroll_reset_epoch,
         skeleton_prefix: "mr-skel",
         footer_btn_id,
         notice: None,
-        loading: app.state.modrinth_loading,
-        error: app
-            .state
-            .modrinth_error
-            .as_ref()
-            .map(|err| format!("Modrinth 检索失败：{err}")),
+        loading,
+        error,
         empty_hint: "输入关键词并点击搜索，或点击搜索浏览 Modrinth 热门资源",
         items,
-        total_hits: page.total_hits,
-        loading_more: page.loading_more,
-        exhausted: page.exhausted,
+        total_hits: page_meta.total_hits,
+        loading_more: page_meta.loading_more,
+        exhausted: page_meta.exhausted,
         on_reach_bottom: Box::new(move |cx| {
             entity.update(cx, |this, cx| {
                 this.load_more_modrinth(project_type, cx);
@@ -2096,63 +2917,64 @@ fn build_modrinth_hits_panel_model(
     }
 }
 
-/// 将 CurseForge 模组检索状态映射为统一列表视图模型。
 fn build_curseforge_hits_panel_model(
-    app: &HatchyApp,
-    cx: &mut Context<HatchyApp>,
+    page: &DownloadPage,
+    cx: &mut Context<DownloadPage>,
 ) -> UnifiedHitsPanelModel {
     let has_key = builtin_curseforge_api_key().is_some();
-    let page = app.state.curseforge_mod_page.clone();
-    let entity = cx.entity().clone();
-
-    let items = if has_key {
-        app.state
-            .curseforge_mod_hits
-            .iter()
-            .enumerate()
-            .map(|(idx, hit)| {
-                let hit_open = hit.clone();
-                UnifiedHitCard {
-                    card_id: SharedString::from(format!("cf-hit-{idx}")),
-                    icon_url: hit.icon_url.clone(),
-                    title: hit.name.clone(),
-                    meta_line: format!(
-                        "by {} · {} 下载",
-                        hit.author,
-                        format_downloads(hit.download_count)
-                    ),
-                    summary: collapse_single_line(&hit.summary),
-                    action_label: "查看模组 ›",
-                    on_open: Box::new(cx.listener(move |this, _, _, cx| {
-                        this.open_curseforge_mod_detail(hit_open.clone(), cx);
-                    })),
-                }
-            })
-            .collect()
+    let dl = page.download.read(cx);
+    let page_meta = dl.curseforge_mod_page.clone();
+    let loading = dl.curseforge_loading;
+    let error = dl
+        .curseforge_error
+        .as_ref()
+        .map(|err| format!("CurseForge 检索失败：{err}"));
+    let cf_hits = if has_key {
+        dl.curseforge_mod_hits.clone()
     } else {
         Vec::new()
     };
+    let entity = cx.entity().clone();
+
+    let items = cf_hits
+        .into_iter()
+        .enumerate()
+        .map(|(idx, hit)| {
+            let hit_open = hit.clone();
+            UnifiedHitCard {
+                card_id: SharedString::from(format!("cf-hit-{idx}")),
+                icon_url: hit.icon_url,
+                title: hit.name,
+                meta_line: format!(
+                    "by {} · {} 下载",
+                    hit.author,
+                    format_downloads(hit.download_count)
+                ),
+                summary: collapse_single_line(&hit.summary),
+                action_label: "查看模组 ›",
+                on_open: Box::new(cx.listener(move |this, _, _, cx| {
+                    this.open_curseforge_mod_detail(hit_open.clone(), cx);
+                })),
+            }
+        })
+        .collect();
 
     UnifiedHitsPanelModel {
         scroll_id: "curseforge-mods-scroll",
-        scroll_reset_epoch: page.scroll_reset_epoch,
+        scroll_reset_epoch: page_meta.scroll_reset_epoch,
         skeleton_prefix: "cf-skel",
         footer_btn_id: "cf-load-more-btn",
         notice: (!has_key).then_some((
             "当前构建未内置 CurseForge API Key",
             "请在本地 .cargo/config.toml 或构建环境中配置 HATCHY_CURSEFORGE_API_KEY 后重新编译",
         )),
-        loading: app.state.curseforge_loading,
-        error: app
-            .state
-            .curseforge_error
-            .as_ref()
-            .map(|err| format!("CurseForge 检索失败：{err}")),
+        loading,
+        error,
         empty_hint: "点击「搜索 CurseForge」浏览热门模组或输入关键词搜索",
         items,
-        total_hits: page.total_hits,
-        loading_more: page.loading_more,
-        exhausted: page.exhausted,
+        total_hits: page_meta.total_hits,
+        loading_more: page_meta.loading_more,
+        exhausted: page_meta.exhausted,
         on_reach_bottom: Box::new(move |cx| {
             entity.update(cx, |this, cx| {
                 this.load_more_curseforge(cx);
@@ -2164,10 +2986,14 @@ fn build_curseforge_hits_panel_model(
     }
 }
 
-/// 渲染通用资源检索结果列表面板（Modrinth 全品类与 CurseForge 模组共享同一套列表 UI）。
-fn render_project_hits_panel(app: &HatchyApp, model: UnifiedHitsPanelModel) -> AnyElement {
-    let colors = app.state.colors();
-    let reduce_motion = app.state.config.reduce_motion;
+fn render_project_hits_panel(
+    page: &DownloadPage,
+    model: UnifiedHitsPanelModel,
+    cx: &App,
+) -> AnyElement {
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
+    let reduce_motion = store.state.config.reduce_motion;
 
     div()
         .flex_1()
@@ -2207,8 +3033,9 @@ fn render_project_hits_panel(app: &HatchyApp, model: UnifiedHitsPanelModel) -> A
         } else {
             let loaded_len = model.items.len();
             let on_reach_bottom = model.on_reach_bottom;
-            isolated_scroll_y_with_reach_bottom_and_reset(
-                model.scroll_id,
+            smooth_scroll_y_with_reach_bottom_and_reset(
+                (model.scroll_id, page.page_id),
+                &page.hits_scroll_handle,
                 model.scroll_reset_epoch,
                 move |cx| on_reach_bottom(cx),
                 if model.loading {
@@ -2259,10 +3086,11 @@ fn render_project_hits_panel(app: &HatchyApp, model: UnifiedHitsPanelModel) -> A
                                 .hover(|s| s.bg(colors.card_hover))
                                 .on_click(item.on_open)
                                 .child(render_remote_mod_icon(
-                                    app,
+                                    page,
                                     item.icon_url.as_deref(),
                                     42.0,
                                     10.0,
+                                    cx,
                                 ))
                                 .child(
                                     div()
@@ -2336,13 +3164,13 @@ fn render_project_hits_panel(app: &HatchyApp, model: UnifiedHitsPanelModel) -> A
         .into_any_element()
 }
 
-/// 将 CurseForge 模组详情状态映射为统一项目详情视图模型。
 fn build_curseforge_detail_model(
-    app: &HatchyApp,
-    cx: &mut Context<HatchyApp>,
+    page: &DownloadPage,
+    cx: &mut Context<DownloadPage>,
 ) -> Option<UnifiedProjectDetailModel> {
-    let detail = app.state.curseforge_mod_detail.clone()?;
-    let colors = app.state.colors();
+    let detail = page.download.read(cx).curseforge_mod_detail.clone()?;
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
     let title_for_dl = detail.hit.name.clone();
     let loader_groups = collect_curseforge_loader_groups(&detail.files, &detail.hit.loaders);
     let selected_group = detail.selected_loader_group.clone();
@@ -2370,7 +3198,7 @@ fn build_curseforge_detail_model(
     let fetched_all_count = detail.files.len();
     let expected_all_count = detail.total_files_count.max(fetched_all_count);
 
-    let mcmod_entry = app
+    let mcmod_entry = store
         .state
         .mcmod_db
         .as_deref()
@@ -2395,7 +3223,8 @@ fn build_curseforge_detail_model(
                 label: badge_text,
                 active,
                 on_click: Box::new(cx.listener(move |this, _, _, cx| {
-                    this.select_curseforge_loader_group(slug.clone(), cx);
+                    this.download
+                        .update(cx, |dl, cx| dl.select_curseforge_loader_group(slug.clone(), cx));
                 })),
             }
         })
@@ -2409,9 +3238,7 @@ fn build_curseforge_detail_model(
         (kind != LoaderKind::Vanilla).then_some(kind)
     };
 
-    // 汇总当前加载器分组下的全部前置依赖（必需优先，可选按需勾选）
-    let mut dep_required_map: std::collections::HashMap<String, bool> =
-        std::collections::HashMap::new();
+    let mut dep_required_map: HashMap<String, bool> = HashMap::new();
     for f in &loader_files {
         for dep in &f.dependencies {
             if dep.mod_id == 0 || dep.mod_id == cf_mod_id {
@@ -2429,7 +3256,7 @@ fn build_curseforge_detail_model(
         }
     }
     let dependencies = build_dependencies_section(
-        app,
+        page,
         ModDownloadSource::CurseForge,
         dep_required_map,
         &detail.dep_meta,
@@ -2456,7 +3283,6 @@ fn build_curseforge_detail_model(
                 .unwrap_or("")
                 .to_string();
             let count_label = format!("{} 个文件", group_files.len());
-            // 使用「模组 ID + MC 版本」作为稳定语义键，避免后续批次重排插队时动效与展开状态串台
             let group_key = format!("cf-{cf_mod_id}-{mc_ver}");
             let mc_ver_toggle = mc_ver.clone();
 
@@ -2530,7 +3356,8 @@ fn build_curseforge_detail_model(
                 count_label,
                 latest_date,
                 on_toggle: Box::new(cx.listener(move |this, _, _, cx| {
-                    this.toggle_curseforge_mc_group(mc_ver_toggle.clone(), cx);
+                    this.download
+                        .update(cx, |dl, cx| dl.toggle_curseforge_mc_group(mc_ver_toggle.clone(), cx));
                 })),
                 items,
             }
@@ -2542,7 +3369,7 @@ fn build_curseforge_detail_model(
         back_btn_id: "cf-detail-back",
         back_label: "返回模组列表".to_string(),
         on_back: Box::new(cx.listener(|this, _, _, cx| {
-            this.close_curseforge_mod_detail(cx);
+            this.download.update(cx, |dl, cx| dl.close_curseforge_detail(cx));
         })),
         icon_url: detail.hit.icon_url.clone(),
         title: detail.hit.name,
@@ -2561,7 +3388,8 @@ fn build_curseforge_detail_model(
         reload_action: Some((
             "cf-detail-reload",
             Box::new(cx.listener(|this, _, _, cx| {
-                this.reload_curseforge_mod_detail(cx);
+                this.download
+                    .update(cx, |dl, cx| dl.reload_curseforge_detail(cx));
             })),
         )),
         dependencies,
@@ -2572,7 +3400,8 @@ fn build_curseforge_detail_model(
                 format!("拉取文件列表失败：{err}"),
                 "cf-detail-retry",
                 Box::new(cx.listener(|this, _, _, cx| {
-                    this.reload_curseforge_mod_detail(cx);
+                    this.download
+                        .update(cx, |dl, cx| dl.reload_curseforge_detail(cx));
                 })) as ClickHandler,
             )
         }),
@@ -2588,13 +3417,13 @@ fn build_curseforge_detail_model(
     })
 }
 
-/// 将 Modrinth 项目详情状态映射为统一项目详情视图模型（支持模组、整合包、资源包、光影包）。
 fn build_modrinth_detail_model(
-    app: &HatchyApp,
-    cx: &mut Context<HatchyApp>,
+    page: &DownloadPage,
+    cx: &mut Context<DownloadPage>,
 ) -> Option<UnifiedProjectDetailModel> {
-    let detail = app.state.modrinth_project_detail.clone()?;
-    let colors = app.state.colors();
+    let detail = page.download.read(cx).modrinth_project_detail.clone()?;
+    let store = page.store.read(cx);
+    let colors = store.state.colors();
     let project_type = detail.project_type;
     let kind_zh = project_type.display_zh();
     let is_mod = project_type == ModrinthProjectType::Mod;
@@ -2658,7 +3487,7 @@ fn build_modrinth_detail_model(
         detail.hit.author.clone()
     };
 
-    let mcmod_entry = app
+    let mcmod_entry = store
         .state
         .mcmod_db
         .as_deref()
@@ -2684,7 +3513,8 @@ fn build_modrinth_detail_model(
                 label: format!("{label} ({count})"),
                 active,
                 on_click: Box::new(cx.listener(move |this, _, _, cx| {
-                    this.select_modrinth_loader_group(slug.clone(), cx);
+                    this.download
+                        .update(cx, |dl, cx| dl.select_modrinth_loader_group(slug.clone(), cx));
                 })),
             }
         })
@@ -2696,10 +3526,8 @@ fn build_modrinth_detail_model(
         _ => "下载",
     };
 
-    // 仅模组品类汇总当前加载器分组下声明的前置依赖（必需优先，可选按需勾选）
     let dependencies = if is_mod {
-        let mut dep_required_map: std::collections::HashMap<String, bool> =
-            std::collections::HashMap::new();
+        let mut dep_required_map: HashMap<String, bool> = HashMap::new();
         for v in &loader_releases {
             for dep in &v.dependencies {
                 let is_req = dep.dependency_type.eq_ignore_ascii_case("required");
@@ -2722,7 +3550,7 @@ fn build_modrinth_detail_model(
             }
         }
         build_dependencies_section(
-            app,
+            page,
             ModDownloadSource::Modrinth,
             dep_required_map,
             &detail.dep_meta,
@@ -2752,7 +3580,6 @@ fn build_modrinth_detail_model(
                 .unwrap_or("")
                 .to_string();
             let count_label = format!("{} 个版本", group_vers.len());
-            // 使用「项目 ID + MC 版本」作为稳定语义键，避免重排时动效与展开状态串台
             let group_key = format!("mr-{mr_project_id}-{mc_ver}");
             let mc_ver_toggle = mc_ver.clone();
 
@@ -2856,7 +3683,8 @@ fn build_modrinth_detail_model(
                 count_label,
                 latest_date,
                 on_toggle: Box::new(cx.listener(move |this, _, _, cx| {
-                    this.toggle_modrinth_mc_group(mc_ver_toggle.clone(), cx);
+                    this.download
+                        .update(cx, |dl, cx| dl.toggle_modrinth_mc_group(mc_ver_toggle.clone(), cx));
                 })),
                 items,
             }
@@ -2880,7 +3708,7 @@ fn build_modrinth_detail_model(
         back_btn_id: "mod-detail-back",
         back_label: format!("返回{kind_zh}列表"),
         on_back: Box::new(cx.listener(|this, _, _, cx| {
-            this.close_modrinth_project_detail(cx);
+            this.download.update(cx, |dl, cx| dl.close_modrinth_detail(cx));
         })),
         icon_url: detail.hit.icon_url.clone(),
         title: detail.hit.title,
@@ -2902,7 +3730,9 @@ fn build_modrinth_detail_model(
                 format!("加载模组版本列表失败：{err}"),
                 "mod-detail-retry",
                 Box::new(cx.listener(move |this, _, _, cx| {
-                    this.retry_modrinth_project_detail(project_id_retry.clone(), cx);
+                    this.download.update(cx, |dl, cx| {
+                        dl.retry_modrinth_detail(project_id_retry.clone(), cx);
+                    });
                 })) as ClickHandler,
             )
         }),
@@ -2917,7 +3747,6 @@ fn build_modrinth_detail_model(
     })
 }
 
-/// 格式化单条发布文件行上的前置数量小提示。
 fn format_release_dep_hint(req_count: usize, opt_count: usize) -> Option<String> {
     match (req_count, opt_count) {
         (0, 0) => None,
@@ -2927,19 +3756,20 @@ fn format_release_dep_hint(req_count: usize, opt_count: usize) -> Option<String>
     }
 }
 
-/// 构造跨源统一的前置模组可选展示栏模型（Modrinth / CurseForge 共享）。
 fn build_dependencies_section(
-    app: &HatchyApp,
+    page: &DownloadPage,
     source: ModDownloadSource,
-    dep_required: std::collections::HashMap<String, bool>,
-    dep_meta: &std::collections::HashMap<String, crate::state::DetailDependencyMeta>,
-    selected_dep_ids: &std::collections::HashSet<String>,
+    dep_required: HashMap<String, bool>,
+    dep_meta: &HashMap<String, DetailDependencyMeta>,
+    selected_dep_ids: &HashSet<String>,
     loading_meta: bool,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<DownloadPage>,
 ) -> Option<UnifiedDependenciesSection> {
     if dep_required.is_empty() {
         return None;
     }
+
+    let mcmod_db = page.store.read(cx).state.mcmod_db.clone();
 
     struct DepEntry {
         dep_id: String,
@@ -2962,7 +3792,7 @@ fn build_dependencies_section(
                 });
             let icon_url = meta.and_then(|m| m.icon_url.clone());
             let zh_name = meta.and_then(|m| {
-                let db = app.state.mcmod_db.as_deref()?;
+                let db = mcmod_db.as_deref()?;
                 let entry = match source {
                     ModDownloadSource::Modrinth => db.lookup_modrinth_mod(&m.slug, &m.name),
                     ModDownloadSource::CurseForge => db.lookup_curseforge_mod(&m.slug, &m.name),
@@ -2981,7 +3811,6 @@ fn build_dependencies_section(
         })
         .collect();
 
-    // 必需前置排在前、可选前置排在后，同类按名称字母序稳定排序
     entries.sort_by(|a, b| {
         b.required
             .cmp(&a.required)
@@ -3023,7 +3852,9 @@ fn build_dependencies_section(
                 required: entry.required,
                 selected,
                 on_toggle: Box::new(cx.listener(move |this, _, _, cx| {
-                    this.toggle_mod_detail_dep(source, toggle_id.clone(), cx);
+                    this.download.update(cx, |dl, cx| {
+                        dl.toggle_mod_detail_dep(source, toggle_id.clone(), cx);
+                    });
                 })),
             }
         })
@@ -3039,22 +3870,29 @@ fn build_dependencies_section(
         has_required,
         items,
         on_select_required: Box::new(cx.listener(move |this, _, _, cx| {
-            this.set_mod_detail_deps_for_scope(
-                source,
-                scope_for_req.clone(),
-                req_for_btn.clone(),
-                cx,
-            );
+            this.download.update(cx, |dl, cx| {
+                dl.set_mod_detail_deps_for_scope(
+                    source,
+                    scope_for_req.clone(),
+                    req_for_btn.clone(),
+                    cx,
+                );
+            });
         })),
         on_clear_all: Box::new(cx.listener(move |this, _, _, cx| {
-            this.set_mod_detail_deps_for_scope(source, scope_for_clear.clone(), Vec::new(), cx);
+            this.download.update(cx, |dl, cx| {
+                dl.set_mod_detail_deps_for_scope(source, scope_for_clear.clone(), Vec::new(), cx);
+            });
         })),
     })
 }
 
-/// 渲染模组详情页的统一「前置模组」可选展示栏（点击各前置卡片勾选是否随主模组递归下载）。
-fn render_dependencies_section(app: &HatchyApp, section: UnifiedDependenciesSection) -> AnyElement {
-    let colors = app.state.colors();
+fn render_dependencies_section(
+    page: &DownloadPage,
+    section: UnifiedDependenciesSection,
+    cx: &App,
+) -> AnyElement {
+    let colors = page.store.read(cx).state.colors();
     let total_count = section.items.len();
     let summary_hint = if section.selected_count > 0 {
         format!(
@@ -3209,10 +4047,11 @@ fn render_dependencies_section(app: &HatchyApp, section: UnifiedDependenciesSect
                                 .child(if selected { "✓" } else { "" }),
                         )
                         .child(render_remote_mod_icon(
-                            app,
+                            page,
                             chip.icon_url.as_deref(),
                             18.0,
                             4.0,
+                            cx,
                         ))
                         .child(
                             div()
@@ -3246,14 +4085,13 @@ fn render_dependencies_section(app: &HatchyApp, section: UnifiedDependenciesSect
         .into_any_element()
 }
 
-/// 通用项目独立详情页：Modrinth 全品类与 CurseForge 模组共享同一套详情 UI、分组手风琴与动效。
 fn render_project_detail(
-    app: &HatchyApp,
+    page: &DownloadPage,
     vm: UnifiedProjectDetailModel,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<DownloadPage>,
 ) -> AnyElement {
-    let colors = app.state.colors();
+    let colors = page.store.read(cx).state.colors();
 
     let mcmod_btn = vm
         .mcmod_link
@@ -3487,7 +4325,6 @@ fn render_project_detail(
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    // 分组标题栏（点击展开/收起，左侧箭头 0° ↔ 90° 平滑旋转）
                     .child(
                         div()
                             .id(SharedString::from(format!("{group_key}-hdr")))
@@ -3562,13 +4399,13 @@ fn render_project_detail(
                                     ),
                             ),
                     )
-                    // 展开后的该游戏版本发布列表（`MotionReveal` 真实高度平滑伸缩）
                     .when_some(items_panel, |card, panel| card.child(panel)),
             );
         }
 
-        isolated_scroll_y(
-            vm.scroll_id,
+        smooth_scroll_y(
+            (vm.scroll_id, page.page_id),
+            &page.detail_scroll_handle,
             div()
                 .w_full()
                 .flex()
@@ -3603,7 +4440,6 @@ fn render_project_detail(
         .flex()
         .flex_col()
         .gap(px(10.))
-        // 顶部返回栏
         .child(
             div()
                 .flex_shrink_0()
@@ -3635,7 +4471,6 @@ fn render_project_detail(
                         .child(vm.back_label),
                 ),
         )
-        // 项目简介头卡
         .child(
             div()
                 .flex_shrink_0()
@@ -3649,10 +4484,11 @@ fn render_project_detail(
                 .items_start()
                 .gap(px(14.))
                 .child(render_remote_mod_icon(
-                    app,
+                    page,
                     vm.icon_url.as_deref(),
                     52.0,
                     12.0,
+                    cx,
                 ))
                 .child(
                     div()
@@ -3708,13 +4544,13 @@ fn render_project_detail(
                                 .when_some(mcmod_btn, |row, btn| row.child(btn)),
                         )
                         .child(render_detail_description_box(
-                            vm.desc_scroll_id,
+                            SharedString::from(format!("{}-{}", vm.desc_scroll_id, page.page_id)),
+                            &page.detail_desc_scroll_handle,
                             &vm.description,
                             &colors,
                         )),
                 ),
         )
-        // Loader 分组切换栏 + 版本统计 / 刷新操作
         .child(
             div()
                 .flex_shrink_0()
@@ -3813,11 +4649,9 @@ fn render_project_detail(
                     },
                 ),
         )
-        // 可选前置模组展示与勾选栏（仅当前加载器存在前置依赖时展示）
         .when_some(vm.dependencies, |col, deps| {
-            col.child(render_dependencies_section(app, deps))
+            col.child(render_dependencies_section(page, deps, cx))
         })
-        // 按游戏版本折叠分组后的发布文件列表
         .child(
             div()
                 .flex_1()
@@ -3841,16 +4675,16 @@ fn render_project_detail(
 // ============================================================================
 
 fn render_modpacks_tab(
-    app: &HatchyApp,
+    page: &DownloadPage,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<DownloadPage>,
 ) -> AnyElement {
-    if let Some(detail_vm) = build_modrinth_detail_model(app, cx) {
-        return render_project_detail(app, detail_vm, window, cx);
+    if let Some(detail_vm) = build_modrinth_detail_model(page, cx) {
+        return render_project_detail(page, detail_vm, window, cx);
     }
 
-    let colors = app.state.colors();
-    let hits_model = build_modrinth_hits_panel_model(app, ModrinthProjectType::Modpack, cx);
+    let colors = page.store.read(cx).state.colors();
+    let hits_model = build_modrinth_hits_panel_model(page, ModrinthProjectType::Modpack, cx);
 
     div()
         .w_full()
@@ -3871,12 +4705,12 @@ fn render_modpacks_tab(
                 .gap(px(8.))
                 .child(
                     div().flex_1().min_w(px(180.)).child(
-                        Input::new(&app.modpack_search_input)
+                        Input::new(&page.modpack_search_input)
                             .h(px(32.))
                             .text_size(px(12.5)),
                     ),
                 )
-                .child(render_mc_version_select(app))
+                .child(render_mc_version_select(page))
                 .child(
                     div()
                         .id("modrinth-pack-search-btn")
@@ -3915,13 +4749,14 @@ fn render_modpacks_tab(
                         .cursor_pointer()
                         .hover(|s| s.bg(colors.card_hover))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.browse_import_local_mrpack(cx);
+                            this.store
+                                .update(cx, |s, cx| s.browse_import_local_mrpack(cx));
                         }))
                         .child(Icon::new(IconName::FolderOpen).xsmall())
                         .child("导入本地整合包"),
                 ),
         )
-        .child(render_project_hits_panel(app, hits_model))
+        .child(render_project_hits_panel(page, hits_model, cx))
         .into_any_element()
 }
 
@@ -3930,23 +4765,23 @@ fn render_modpacks_tab(
 // ============================================================================
 
 fn render_modrinth_assets_tab(
-    app: &HatchyApp,
+    page: &DownloadPage,
     project_type: ModrinthProjectType,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<DownloadPage>,
 ) -> AnyElement {
-    if let Some(detail_vm) = build_modrinth_detail_model(app, cx) {
-        return render_project_detail(app, detail_vm, window, cx);
+    if let Some(detail_vm) = build_modrinth_detail_model(page, cx) {
+        return render_project_detail(page, detail_vm, window, cx);
     }
 
-    let colors = app.state.colors();
+    let colors = page.store.read(cx).state.colors();
     let kind_zh = project_type.display_zh();
     let search_btn_id = match project_type {
         ModrinthProjectType::ResourcePack => "modrinth-rp-search-btn",
         ModrinthProjectType::Shader => "modrinth-shader-search-btn",
         _ => "modrinth-asset-search-btn",
     };
-    let hits_model = build_modrinth_hits_panel_model(app, project_type, cx);
+    let hits_model = build_modrinth_hits_panel_model(page, project_type, cx);
 
     div()
         .w_full()
@@ -3968,16 +4803,16 @@ fn render_modrinth_assets_tab(
                 .child(
                     div().flex_1().min_w(px(180.)).child(
                         Input::new(match project_type {
-                            ModrinthProjectType::ResourcePack => &app.resourcepack_search_input,
-                            ModrinthProjectType::Shader => &app.shader_search_input,
-                            ModrinthProjectType::Modpack => &app.modpack_search_input,
-                            ModrinthProjectType::Mod => &app.modrinth_search_input,
+                            ModrinthProjectType::ResourcePack => &page.resourcepack_search_input,
+                            ModrinthProjectType::Shader => &page.shader_search_input,
+                            ModrinthProjectType::Modpack => &page.modpack_search_input,
+                            ModrinthProjectType::Mod => &page.modrinth_search_input,
                         })
                         .h(px(32.))
                         .text_size(px(12.5)),
                     ),
                 )
-                .child(render_mc_version_select(app))
+                .child(render_mc_version_select(page))
                 .child(
                     div()
                         .id(search_btn_id)
@@ -3997,18 +4832,17 @@ fn render_modrinth_assets_tab(
                         .child(format!("搜索{kind_zh}")),
                 ),
         )
-        .child(render_project_hits_panel(app, hits_model))
+        .child(render_project_hits_panel(page, hits_model, cx))
         .into_any_element()
 }
 
-/// 渲染模组/资源列表底部无限滚动分页状态栏（自动触底加载的同时也支持手动点击加载下一页）。
 fn render_search_pagination_footer(
     btn_id: &'static str,
     loaded: usize,
     _total: usize,
     loading_more: bool,
     exhausted: bool,
-    colors: crate::theme::HatchyColors,
+    colors: HatchyColors,
     on_load_more: ClickHandler,
 ) -> AnyElement {
     let summary = format!("已加载 {loaded} 项");
@@ -4057,7 +4891,6 @@ fn render_search_pagination_footer(
         .into_any_element()
 }
 
-/// 渲染模组/整合包/资源包首屏检索骨架占位列表（10 张柔和呼吸占位卡，避免首屏空白闪烁）。
 fn render_search_skeleton_list(
     prefix: &'static str,
     colors: &HatchyColors,
@@ -4122,13 +4955,12 @@ fn render_search_skeleton_list(
         .into_any_element()
 }
 
-/// 渲染外部模组/资源列表的游戏版本筛选下拉框（支持搜索与一键清空回「全部版本」，下拉菜单与触发框严格等宽）。
-fn render_mc_version_select(app: &HatchyApp) -> AnyElement {
+fn render_mc_version_select(page: &DownloadPage) -> AnyElement {
     div()
         .w(px(148.))
         .flex_shrink_0()
         .child(
-            Select::new(&app.modrinth_mc_ver_select)
+            Select::new(&page.modrinth_mc_ver_select)
                 .small()
                 .cleanable(true)
                 .placeholder("全部版本")
@@ -4137,7 +4969,6 @@ fn render_mc_version_select(app: &HatchyApp) -> AnyElement {
         .into_any_element()
 }
 
-/// 将任意来源的发布条目按兼容的 Minecraft 游戏版本分组，并按版本语义倒序排列。
 fn group_items_by_mc<T, F>(
     items: &[T],
     preferred_mc: Option<&str>,
@@ -4147,7 +4978,7 @@ where
     T: Clone,
     F: Fn(&T) -> Vec<String>,
 {
-    let mut map: std::collections::HashMap<String, Vec<T>> = std::collections::HashMap::new();
+    let mut map: HashMap<String, Vec<T>> = HashMap::new();
     for item in items {
         let mc_vers = extract_mc_versions(item);
         if mc_vers.is_empty() {
@@ -4155,7 +4986,7 @@ where
                 .or_default()
                 .push(item.clone());
         } else {
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = HashSet::new();
             for gv in mc_vers {
                 let key = gv.trim();
                 if !key.is_empty() && seen.insert(key.to_string()) {
@@ -4169,19 +5000,20 @@ where
     groups
 }
 
-/// 渲染模组/资源远程图标（命中本地缓存立即展示图像，尚未加载或无图标时展示柔和占位块）。
 fn render_remote_mod_icon(
-    app: &HatchyApp,
+    page: &DownloadPage,
     icon_url: Option<&str>,
     size_px: f32,
     radius_px: f32,
+    cx: &App,
 ) -> AnyElement {
-    let colors = app.state.colors();
+    let colors = page.store.read(cx).state.colors();
     let cached_path = icon_url
         .map(str::trim)
         .filter(|u| !u.is_empty())
-        .and_then(|u| app.state.mod_icon_cache.get(u))
-        .filter(|p| p.is_file());
+        .and_then(|u| page.download.read(cx).mod_icon_cache.get(u))
+        .filter(|p| p.is_file())
+        .cloned();
 
     div()
         .flex_shrink_0()
@@ -4196,7 +5028,7 @@ fn render_remote_mod_icon(
         .items_center()
         .justify_center()
         .child(if let Some(path) = cached_path {
-            img(path.clone())
+            img(path)
                 .w(px(size_px))
                 .h(px(size_px))
                 .rounded(px(radius_px))
@@ -4211,9 +5043,8 @@ fn render_remote_mod_icon(
         .into_any_element()
 }
 
-/// 将加载器计数表按常见优先级排序整理（无任何加载器时回退为「全部」分组）。
 fn sort_loader_group_counts(
-    mut counts: std::collections::HashMap<String, usize>,
+    mut counts: HashMap<String, usize>,
     total_fallback: usize,
 ) -> Vec<(String, String, usize)> {
     let preferred_order = ["fabric", "neoforge", "forge", "quilt"];
@@ -4235,27 +5066,24 @@ fn sort_loader_group_counts(
     groups
 }
 
-/// 汇总 CurseForge 模组拉取到的文件与元信息加载器分组（常见加载器优先排前）。
 fn collect_curseforge_loader_groups(
     files: &[CurseForgeFile],
     hit_loaders: &[String],
 ) -> Vec<(String, String, usize)> {
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
     for f in files {
         for l in f.loaders() {
             *counts.entry(l.to_ascii_lowercase()).or_insert(0) += 1;
         }
     }
-    // 纳入模组元信息中标注支持、但当前分页尚未出现的加载器（点击该分组时会自动增量补拉）
     for l in hit_loaders {
         counts.entry(l.to_ascii_lowercase()).or_insert(0);
     }
     sort_loader_group_counts(counts, files.len())
 }
 
-/// 汇总 Modrinth 项目所有发布版本按 Loader 分组的统计列表（常见加载器优先排前）。
 fn collect_loader_groups(versions: &[ModrinthVersion]) -> Vec<(String, String, usize)> {
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
     for v in versions {
         for l in &v.loaders {
             *counts.entry(l.to_ascii_lowercase()).or_insert(0) += 1;
@@ -4294,8 +5122,6 @@ fn format_size_bytes(bytes: u64) -> String {
     }
 }
 
-/// 将包含硬换行符（`\n` / `\r\n`）或多余空白的简介折叠为单行文本，
-/// 避免 GPUI 文本排版器因内置换行符撑高列表卡片高度、导致 `.truncate()` 无法单行省略。
 fn collapse_single_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for part in text.split_whitespace() {
@@ -4307,7 +5133,6 @@ fn collapse_single_line(text: &str) -> String {
     out
 }
 
-/// 规范化详情页多行简介（统一换行符并裁掉首尾空行与空白）。
 fn normalize_detail_description(text: &str) -> String {
     text.replace("\r\n", "\n")
         .replace('\r', "\n")
@@ -4315,7 +5140,6 @@ fn normalize_detail_description(text: &str) -> String {
         .to_string()
 }
 
-/// 按视觉字符宽度估算多行简介在详情头卡中的折行行数（全角字符按 2 列宽计）。
 fn estimate_description_lines(text: &str) -> usize {
     if text.is_empty() {
         return 0;
@@ -4333,12 +5157,11 @@ fn estimate_description_lines(text: &str) -> usize {
     total_lines
 }
 
-/// 渲染详情页标题栏最右侧的「MC 百科」直达按钮（仅在 MC 百科词库命中时显示）。
 fn render_mcmod_link_button(
     id: &'static str,
     url: String,
     colors: &HatchyColors,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<DownloadPage>,
 ) -> impl IntoElement {
     div()
         .id(id)
@@ -4359,15 +5182,16 @@ fn render_mcmod_link_button(
         .cursor_pointer()
         .hover(|s| s.bg(colors.accent_soft).border_color(colors.accent))
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.open_external_url(&url, cx);
+            this.store
+                .update(cx, |s, cx| s.open_external_url(&url, cx));
         }))
         .child(Icon::new(IconName::Globe).xsmall().text_color(colors.muted))
         .child("MC 百科 ↗")
 }
 
-/// 渲染详情页头卡简介：短简介保持紧凑自然高度，多行或超长简介自动启用定高 120fps 平滑滑动框。
 fn render_detail_description_box(
     scroll_id: impl Into<ElementId>,
+    scroll_handle: &ScrollHandle,
     raw_text: &str,
     colors: &HatchyColors,
 ) -> AnyElement {
@@ -4390,7 +5214,6 @@ fn render_detail_description_box(
             .into_any_element();
     }
 
-    // 多行/长简介限制视口高度，采用带原生滚动条与防穿透的平滑滑动框，防止挤压下方版本列表
     let box_h = (estimated_lines as f32 * 18.0 + 6.0).clamp(58.0, 84.0);
     let line_elements: Vec<AnyElement> = normalized
         .split('\n')
@@ -4419,8 +5242,9 @@ fn render_detail_description_box(
         .border_color(colors.border)
         .px(px(10.))
         .py(px(6.))
-        .child(isolated_scroll_y_box(
+        .child(smooth_scroll_y_box(
             scroll_id,
+            scroll_handle,
             move |b| b.w_full().h(px(box_h)),
             div()
                 .w_full()

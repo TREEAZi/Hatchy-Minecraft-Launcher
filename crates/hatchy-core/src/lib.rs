@@ -23,6 +23,8 @@ pub mod logging;
 pub mod meta;
 pub mod multiplayer;
 pub mod platform;
+pub mod server;
+pub mod supervised;
 pub mod system;
 pub mod updater;
 

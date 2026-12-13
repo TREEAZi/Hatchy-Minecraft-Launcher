@@ -28,8 +28,8 @@ use hatchy_core::auth::{
 };
 use hatchy_storage::SkinModelVariant;
 
-use crate::app::HatchyApp;
 use crate::components::motion::{SegmentedItem, SegmentedStyle, sliding_segmented_bar};
+use crate::views::wardrobe::WardrobePage;
 
 /// 3D 预览逻辑显示尺寸（物理输出分辨率将按窗口 DPI 动态倍增，并配合内部 2×2 SSAA 抗锯齿）。
 const DISPLAY_WIDTH: f32 = 280.0;
@@ -359,29 +359,51 @@ impl Skin3dViewerController {
 
 /// 渲染完整 3D 皮肤与披风预览舞台卡片（画布 + 鼠标旋转/缩放 + 底部姿态与视角控制栏）。
 pub fn render_skin_viewer_3d_card(
-    app: &HatchyApp,
+    page: &WardrobePage,
     window: &mut Window,
-    cx: &mut Context<HatchyApp>,
+    cx: &mut Context<WardrobePage>,
 ) -> AnyElement {
-    let colors = app.state.colors();
-    let reduce_motion = app.state.config.reduce_motion;
-    let wardrobe = &app.state.wardrobe;
-    let variant_3d = match wardrobe.selected_variant {
-        SkinModelVariant::Classic => SkinVariant3d::Classic,
-        SkinModelVariant::Slim => SkinVariant3d::Slim,
+    let (colors, reduce_motion) = {
+        let store = page.store.read(cx);
+        (store.state.colors(), store.state.config.reduce_motion)
+    };
+    let (frame_img, selected_variant, active_cape_alias, previewing_local_name) = {
+        let wm = page.wardrobe.read(cx);
+        let wardrobe = &wm.state;
+        let selected_variant = wardrobe.selected_variant;
+        let variant_3d = match selected_variant {
+            SkinModelVariant::Classic => SkinVariant3d::Classic,
+            SkinModelVariant::Slim => SkinVariant3d::Slim,
+        };
+        let frame_img = page.skin_viewer.step_and_render(
+            &wardrobe.skin_texture,
+            wardrobe.texture_epoch,
+            wardrobe.cape_texture.as_deref(),
+            variant_3d,
+            reduce_motion,
+            window,
+        );
+        let active_cape_alias = wardrobe
+            .profile
+            .as_ref()
+            .and_then(|p| p.active_cape())
+            .map(|c| c.alias.clone());
+        let previewing_local_name = wardrobe.previewing_local_skin_id.as_deref().and_then(|id| {
+            wm.saved_skins
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.name.clone())
+        });
+        (
+            frame_img,
+            selected_variant,
+            active_cape_alias,
+            previewing_local_name,
+        )
     };
 
-    let frame_img = app.skin_viewer.step_and_render(
-        &wardrobe.skin_texture,
-        wardrobe.texture_epoch,
-        wardrobe.cape_texture.as_deref(),
-        variant_3d,
-        reduce_motion,
-        window,
-    );
-
-    let anim_mode = app.skin_viewer.anim_mode();
-    let show_outer = app.skin_viewer.show_outer_layer();
+    let anim_mode = page.skin_viewer.anim_mode();
+    let show_outer = page.skin_viewer.show_outer_layer();
     let anim_idx = match anim_mode {
         Skin3dAnimMode::Idle => 0,
         Skin3dAnimMode::Walk => 1,
@@ -426,22 +448,8 @@ pub fn render_skin_viewer_3d_card(
         cx,
     );
 
-    let active_cape_alias = wardrobe
-        .profile
-        .as_ref()
-        .and_then(|p| p.active_cape())
-        .map(|c| c.alias.clone());
-
-    let previewing_local_name = wardrobe.previewing_local_skin_id.as_deref().and_then(|id| {
-        app.state
-            .saved_skins
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| s.name.clone())
-    });
-
     let drag_listener = Skin3dGlobalDragListener {
-        controller: app.skin_viewer.clone(),
+        controller: page.skin_viewer.clone(),
     };
 
     div()
@@ -478,7 +486,7 @@ pub fn render_skin_viewer_3d_card(
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(colors.text)
-                                .child(wardrobe.selected_variant.display_zh()),
+                                .child(selected_variant.display_zh()),
                         )
                         .when_some(active_cape_alias, |el, alias| {
                             el.child(

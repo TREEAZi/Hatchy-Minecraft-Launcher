@@ -99,10 +99,11 @@ pub fn render_account_modal(
     window: &mut Window,
     cx: &mut Context<HatchyApp>,
 ) -> Option<AnyElement> {
-    let colors = app.state.colors();
-    let reduce_motion = app.state.config.reduce_motion;
-    let open = app.state.account_modal_open;
-    let current_tab = app.state.account_modal_tab;
+    let store = app.store.read(cx);
+    let colors = store.state.colors();
+    let reduce_motion = store.state.config.reduce_motion;
+    let open = store.state.account_modal_open;
+    let current_tab = store.state.account_modal_tab;
     let tab_anim_key: usize = match current_tab {
         AccountModalTab::List => 1,
         AccountModalTab::AddMicrosoft => 2,
@@ -143,8 +144,7 @@ pub fn render_account_modal(
         label,
         width_px,
         on_click: Box::new(cx.listener(move |this, _, _, cx| {
-            this.state.account_modal_tab = tab;
-            cx.notify();
+            this.store.update(cx, |s, cx| s.set_account_modal_tab(tab, cx));
         })),
     })
     .collect();
@@ -177,12 +177,10 @@ pub fn render_account_modal(
         AccountModalTab::AddOffline => render_offline_add_tab(app, cx).into_any_element(),
     };
     let on_backdrop_close = cx.listener(|this, _, _, cx| {
-        this.state.account_modal_open = false;
-        cx.notify();
+        this.store.update(cx, |s, cx| s.close_account_modal(cx));
     });
     let on_close_btn = cx.listener(|this, _, _, cx| {
-        this.state.account_modal_open = false;
-        cx.notify();
+        this.store.update(cx, |s, cx| s.close_account_modal(cx));
     });
 
     modal_presence(
@@ -196,7 +194,7 @@ pub fn render_account_modal(
                 .w(px(480.))
                 .p(px(20.))
                 .rounded(px(16.))
-                .bg(colors.card)
+                .bg(colors.modal_surface())
                 .border_1()
                 .border_color(colors.border)
                 .shadow_lg()
@@ -257,11 +255,12 @@ pub fn render_account_modal(
 }
 
 fn render_account_list_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl IntoElement {
-    let colors = app.state.colors();
-    let active_id = app.state.account_store.active_account_id.clone();
-    let total_accounts = app.state.account_store.accounts.len();
+    let store = app.store.read(cx);
+    let colors = store.state.colors();
+    let active_id = store.state.account_store.active_account_id.clone();
+    let total_accounts = store.state.account_store.accounts.len();
 
-    let rows: Vec<_> = app
+    let rows: Vec<_> = store
         .state
         .account_store
         .accounts
@@ -357,7 +356,8 @@ fn render_account_list_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl
                     }
                 })
                 .on_drop(cx.listener(move |this, dragged: &DraggedAccount, _, cx| {
-                    this.reorder_account(&dragged.id, idx, cx);
+                    this.store
+                        .update(cx, |s, cx| s.reorder_account(&dragged.id, idx, cx));
                 }))
                 .when(total_accounts > 1, |row| {
                     row.child(render_drag_handle(colors.muted.opacity(0.65)))
@@ -373,7 +373,7 @@ fn render_account_list_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl
                         .gap(px(10.))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_account(&id_select, cx);
+                            this.store.update(cx, |s, cx| s.select_account(&id_select, cx));
                         }))
                         .child(
                             div()
@@ -450,8 +450,8 @@ fn render_account_list_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl
                             .text_color(colors.text)
                             .cursor_pointer()
                             .hover(|s| s.bg(colors.card_hover))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_wardrobe_for_account(&id_wardrobe, cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_wardrobe_for_account(&id_wardrobe, window, cx);
                             }))
                             .child("皮肤"),
                     )
@@ -470,7 +470,7 @@ fn render_account_list_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl
                         .justify_center()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.remove_account(&id_delete, cx);
+                            this.store.update(cx, |s, cx| s.remove_account(&id_delete, cx));
                         }))
                         .child(
                             Icon::new(IconName::Trash)
@@ -503,7 +503,8 @@ fn render_account_list_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl
 }
 
 fn render_microsoft_login_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl IntoElement {
-    let colors = app.state.colors();
+    let store = app.store.read(cx);
+    let colors = store.state.colors();
 
     div()
         .w_full()
@@ -531,7 +532,7 @@ fn render_microsoft_login_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
                     "点击下方按钮将在系统默认浏览器中打开微软登录页，授权完成后自动返回启动器。",
                 )),
         )
-        .child(match &app.state.ms_login_state {
+        .child(match &store.state.ms_login_state {
             MicrosoftLoginState::Idle => div()
                 .id("ms-start-browser-login")
                 .w_full()
@@ -547,7 +548,7 @@ fn render_microsoft_login_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
                 .cursor_pointer()
                 .hover(|s| s.bg(colors.accent_hover))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.start_microsoft_login(cx);
+                    this.store.update(cx, |s, cx| s.start_microsoft_login(cx));
                 }))
                 .child("使用浏览器登录微软账号")
                 .into_any_element(),
@@ -588,7 +589,7 @@ fn render_microsoft_login_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
                         .cursor_pointer()
                         .hover(|s| s.bg(colors.card_hover).text_color(colors.text))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.cancel_microsoft_login(cx);
+                            this.store.update(cx, |s, cx| s.cancel_microsoft_login(cx));
                         }))
                         .child("取消登录"),
                 )
@@ -644,7 +645,8 @@ fn render_microsoft_login_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
                                     .cursor_pointer()
                                     .hover(|s| s.bg(colors.accent_hover))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_external_url(&url_open, cx);
+                                        this.store
+                                            .update(cx, |s, cx| s.open_external_url(&url_open, cx));
                                     }))
                                     .child("重新打开浏览器"),
                             )
@@ -662,7 +664,8 @@ fn render_microsoft_login_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
                                     .cursor_pointer()
                                     .hover(|s| s.bg(colors.card_hover))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_microsoft_login(cx);
+                                        this.store
+                                            .update(cx, |s, cx| s.cancel_microsoft_login(cx));
                                     }))
                                     .child("取消登录"),
                             ),
@@ -715,7 +718,8 @@ fn render_microsoft_login_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
                         .cursor_pointer()
                         .hover(|s| s.bg(colors.accent_hover))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.start_microsoft_login(cx);
+                            this.store
+                                .update(cx, |s, cx| s.start_microsoft_login(cx));
                         }))
                         .child("重试微软登录"),
                 )
@@ -724,7 +728,8 @@ fn render_microsoft_login_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
 }
 
 fn render_yggdrasil_login_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl IntoElement {
-    let colors = app.state.colors();
+    let store = app.store.read(cx);
+    let colors = store.state.colors();
 
     div()
         .w_full()
@@ -779,7 +784,7 @@ fn render_yggdrasil_login_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
                     "支持自动 ALI 探测与 authlib-injector.jar 注入，令牌安全存入系统钥匙串",
                 )),
         )
-        .child(match &app.state.yggdrasil_login_state {
+        .child(match &store.state.yggdrasil_login_state {
             YggdrasilLoginState::ChooseProfile(session) => {
                 let sess_for_list = session.clone();
                 let server_name = session.server_name.clone();
@@ -909,7 +914,7 @@ fn render_yggdrasil_login_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
 }
 
 fn render_offline_add_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> impl IntoElement {
-    let colors = app.state.colors();
+    let colors = app.store.read(cx).state.colors();
 
     div()
         .w_full()

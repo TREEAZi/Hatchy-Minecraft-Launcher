@@ -4,6 +4,7 @@
 //! 将右侧交互按钮（下载进度胶囊、主题快捷切换按钮）置于独立非拖拽区域，
 //! 避免 Windows 下 `WM_NCHITTEST` 返回 `HTCAPTION` 拦截按钮点击事件。
 
+use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::{
     AnyElement, Context, Decorations, FontWeight, InteractiveElement, IntoElement, MouseButton,
@@ -13,7 +14,7 @@ use gpui_kit::{
 use hatchy_storage::ThemeMode;
 
 use crate::app::HatchyApp;
-use crate::components::motion::animated_theme_icon;
+use crate::components::motion::{animated_theme_icon, animated_toggle_icon};
 use crate::components::pixel_art::pixel_chick_logo;
 use crate::state::{AppRoute, AppUpdateState};
 use crate::theme::hex;
@@ -24,19 +25,41 @@ pub fn render_title_bar(
     window: &mut Window,
     cx: &mut Context<HatchyApp>,
 ) -> AnyElement {
-    let colors = app.state.colors();
-    let is_dark = app.state.effective_theme_mode() == ThemeMode::Dark;
-    let theme_label = app
-        .state
-        .active_custom_theme()
-        .map(|spec| spec.name.clone())
-        .unwrap_or_else(|| {
-            if !is_dark {
-                "蛋壳奶白".to_string()
-            } else {
-                "暖巢碳黑".to_string()
+    let (colors, is_dark, icon_pack, theme_label, update_pill) = {
+        let store = app.store.read(cx);
+        let colors = store.state.colors();
+        let is_dark = store.state.effective_theme_mode() == ThemeMode::Dark;
+        let icon_pack = store.state.config.icon_pack;
+        let theme_label = store
+            .state
+            .active_custom_theme()
+            .map(|spec| spec.name.clone())
+            .unwrap_or_else(|| {
+                if !is_dark {
+                    "蛋壳奶白".to_string()
+                } else {
+                    "暖巢碳黑".to_string()
+                }
+            });
+        let update_pill: Option<(String, bool)> = match &store.state.app_update_state {
+            AppUpdateState::Available(u) => Some((format!("发现新版本 v{}", u.version), false)),
+            AppUpdateState::Downloading {
+                downloaded, total, ..
+            } => {
+                let pct = match total {
+                    Some(t) if *t > 0 => ((*downloaded).saturating_mul(100) / *t).min(100),
+                    _ => 0,
+                };
+                Some((format!("更新下载中 {pct}%"), false))
             }
-        });
+            AppUpdateState::ReadyToInstall { update, .. } => {
+                Some((format!("重启更新 v{}", update.version), true))
+            }
+            _ => None,
+        };
+        (colors, is_dark, icon_pack, theme_label, update_pill)
+    };
+    let is_server_mode = app.server_mode;
     let theme_icon = animated_theme_icon(
         "titlebar-theme-icon",
         is_dark,
@@ -45,27 +68,28 @@ pub fn render_title_bar(
         window,
         cx,
     );
+    let mode_icon = animated_toggle_icon(
+        "titlebar-mode-icon",
+        is_server_mode,
+        AssetIconName::Gamepad2,
+        AssetIconName::Server,
+        colors.beak,
+        colors.mint,
+        window,
+        cx,
+    );
     let download_pill = app
-        .state
+        .download
+        .read(cx)
         .active_download
         .as_ref()
-        .map(|snap| snap.pill_text());
-    let update_pill: Option<(String, bool)> = match &app.state.app_update_state {
-        AppUpdateState::Available(u) => Some((format!("发现新版本 v{}", u.version), false)),
-        AppUpdateState::Downloading {
-            downloaded, total, ..
-        } => {
-            let pct = match total {
-                Some(t) if *t > 0 => ((*downloaded).saturating_mul(100) / *t).min(100),
-                _ => 0,
-            };
-            Some((format!("更新下载中 {pct}%"), false))
-        }
-        AppUpdateState::ReadyToInstall { update, .. } => {
-            Some((format!("重启更新 v{}", update.version), true))
-        }
-        _ => None,
-    };
+        .map(|snap| (snap.pill_text(), snap.paused));
+    let server_download_pill = app
+        .servers
+        .read(cx)
+        .install_progress
+        .as_ref()
+        .map(|snap| (snap.pill_text(), snap.paused, snap.cancelling));
 
     let is_macos = cfg!(target_os = "macos");
     let is_windows = cfg!(target_os = "windows");
@@ -118,7 +142,7 @@ pub fn render_title_bar(
                         }
                     })
                 })
-                .child(pixel_chick_logo(app.state.config.icon_pack, 26.0))
+                .child(pixel_chick_logo(icon_pack, 26.0))
                 .child(
                     div()
                         .text_size(px(14.))
@@ -165,7 +189,7 @@ pub fn render_title_bar(
                             .cursor_pointer()
                             .hover(|s| s.bg(colors.card_hover))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_update_modal(cx);
+                                this.store.update(cx, |s, cx| s.open_update_modal(cx));
                             }))
                             .child(
                                 div()
@@ -183,7 +207,7 @@ pub fn render_title_bar(
                             ),
                     )
                 })
-                .when_some(download_pill, |this, text| {
+                .when_some(download_pill, |this, (text, is_paused)| {
                     this.child(
                         div()
                             .id("titlebar-download-pill")
@@ -199,15 +223,15 @@ pub fn render_title_bar(
                             .border_color(colors.border)
                             .cursor_pointer()
                             .hover(|s| s.bg(colors.card_hover))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.switch_route(AppRoute::Download, cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.switch_route(AppRoute::Download, window, cx);
                             }))
                             .child(
                                 div()
                                     .w(px(7.))
                                     .h(px(7.))
                                     .rounded(px(999.))
-                                    .bg(colors.beak),
+                                    .bg(if is_paused { colors.muted } else { colors.beak }),
                             )
                             .child(
                                 div()
@@ -218,6 +242,71 @@ pub fn render_title_bar(
                             ),
                     )
                 })
+                .when_some(server_download_pill, |this, (text, is_paused, is_cancelling)| {
+                    this.child(
+                        div()
+                            .id("titlebar-server-download-pill")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(10.))
+                            .py(px(3.))
+                            .rounded(px(999.))
+                            .bg(colors.card)
+                            .border_1()
+                            .border_color(colors.border)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(colors.card_hover))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_server_create_page(window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .w(px(7.))
+                                    .h(px(7.))
+                                    .rounded(px(999.))
+                                    .bg(if is_cancelling {
+                                        colors.wattle
+                                    } else if is_paused {
+                                        colors.beak
+                                    } else {
+                                        colors.mint
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.text)
+                                    .child(text),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .id("titlebar-mode-toggle")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.))
+                        .px(px(9.))
+                        .py(px(4.))
+                        .rounded(px(8.))
+                        .bg(colors.card)
+                        .border_1()
+                        .border_color(colors.border)
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.text)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(colors.card_hover))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_server_mode(window, cx);
+                        }))
+                        .child(mode_icon)
+                        .child(if is_server_mode { "开服" } else { "游玩" }),
+                )
                 .child(
                     div()
                         .id("titlebar-theme-toggle")
@@ -237,7 +326,7 @@ pub fn render_title_bar(
                         .cursor_pointer()
                         .hover(|s| s.bg(colors.card_hover))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_theme(window, cx);
+                            this.store.update(cx, |s, cx| s.toggle_theme(window, cx));
                         }))
                         .child(theme_icon)
                         .child(theme_label),
