@@ -23,7 +23,7 @@ pub const WALLPAPER_MAX_HEIGHT: u32 = 1080;
 pub const WALLPAPER_BLUR_SIGMA: f32 = 12.0;
 
 /// 壁纸缓存文件夹名（位于可执行文件同级目录下）。
-const WALLPAPER_CACHE_DIR_NAME: &str = "hatchy";
+const WALLPAPER_CACHE_DIR_NAME: &str = ".hatchy/wallpaper";
 const RAW_PREFIX: &str = "wallpaper_raw_";
 const BLUR_PREFIX: &str = "wallpaper_blur_";
 
