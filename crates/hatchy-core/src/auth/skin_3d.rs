@@ -57,6 +57,18 @@ pub enum Skin3dAnimMode {
     Static,
 }
 
+/// 3D 预览背部装备形态（披风 / 鞘翅 / 隐藏）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackEquipmentMode {
+    /// 传统 3D 披风形态
+    #[default]
+    Cape,
+    /// Minecraft 鞘翅（Elytra）双翼形态（自动读取披风贴图的鞘翅 UV 区，无披风时回退经典灰鞘翅）
+    Elytra,
+    /// 隐藏背部装备，仅展示纯角色皮肤
+    None,
+}
+
 /// 3D 皮肤渲染相机与姿态参数。
 #[derive(Debug, Clone, Copy)]
 pub struct Skin3dCamera {
@@ -68,6 +80,8 @@ pub struct Skin3dCamera {
     pub zoom: f32,
     /// 是否显示皮肤第二层（帽子/外套/袖子/裤腿）
     pub show_outer_layer: bool,
+    /// 背部装备预览形态（披风 / 鞘翅 / 隐藏）
+    pub back_mode: BackEquipmentMode,
     /// 角色动画模式
     pub anim_mode: Skin3dAnimMode,
     /// 动画累计时间（秒）
@@ -82,6 +96,7 @@ impl Default for Skin3dCamera {
             pitch_rad: 0.14,
             zoom: 1.0,
             show_outer_layer: true,
+            back_mode: BackEquipmentMode::Cape,
             anim_mode: Skin3dAnimMode::Idle,
             anim_time_secs: 0.0,
         }
@@ -218,6 +233,90 @@ impl CapeTextureData {
         }
         let scale = (w / 64).max(1);
         Ok(Self { image, scale })
+    }
+
+    /// 检测该披风贴图的鞘翅区域（优先检查 Mojang 官方标准主翼区 `(36..46, 2..22)`，兼顾 `(24..34, 2..22)`）是否包含有效非透明像素。
+    pub fn has_elytra_pixels(&self) -> bool {
+        self.region_has_visible_pixels(36, 2, 10, 20)
+            || self.region_has_visible_pixels(24, 2, 10, 20)
+    }
+
+    /// 检测该披风贴图的指定像素矩形（按 `scale` 倍数换算）是否包含有效非透明像素。
+    fn region_has_visible_pixels(&self, rx: u32, ry: u32, rw: u32, rh: u32) -> bool {
+        let s = self.scale;
+        let x0 = rx * s;
+        let y0 = ry * s;
+        let x1 = ((rx + rw) * s).min(self.image.width());
+        let y1 = ((ry + rh) * s).min(self.image.height());
+        if x0 >= x1 || y0 >= y1 {
+            return false;
+        }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if self.image.get_pixel(x, y)[3] > 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 生成内置程序化原版经典灰鞘翅 `64×32` 贴图（按 Mojang 官方真实布局绘制在 `(36..46, 2..22)` 主翼区，供未佩戴披风时兜底预览）。
+    pub fn default_elytra() -> Self {
+        let mut img = RgbaImage::from_pixel(64, 32, Rgba([0, 0, 0, 0]));
+        let border = Rgba([88, 88, 98, 255]);
+        let mid_dark = Rgba([122, 122, 134, 255]);
+        let mid = Rgba([152, 152, 164, 255]);
+        let highlight = Rgba([180, 180, 192, 255]);
+
+        // 主翼面 `(36..46, 2..22)`：lx = 0 为靠近脊柱中线的直边，lx = 9 为弧形外翼缘，与全部 Mojang 官方披风贴图布局完全一致
+        for ly in 0u32..20 {
+            for lx in 0u32..10 {
+                // 还原官方 64×32 披风贴图右侧鞘翅轮廓：顶部外侧圆弧切角、底端脊柱侧微收
+                let cut_top_outer = (ly == 0 && lx >= 6)
+                    || (ly == 1 && lx >= 7)
+                    || (ly == 2 && lx >= 8)
+                    || (ly == 3 && lx >= 8)
+                    || (ly == 4 && lx >= 9);
+                let cut_bottom_inner = (ly >= 15 && lx == 0) || (ly >= 18 && lx == 1);
+                if cut_top_outer || cut_bottom_inner {
+                    continue;
+                }
+                let is_edge = lx == 0
+                    || lx == 9
+                    || ly == 0
+                    || ly == 19
+                    || (ly <= 4 && lx + 1 >= (6 + ly).min(10))
+                    || (ly >= 15 && lx == 1)
+                    || (ly >= 18 && lx == 2);
+                let px = if is_edge {
+                    border
+                } else if lx >= 7 || ly >= 15 {
+                    mid_dark
+                } else if (2..=5).contains(&lx) && (4..=11).contains(&ly) {
+                    highlight
+                } else {
+                    mid
+                };
+                img.put_pixel(36 + lx, 2 + ly, px);
+            }
+        }
+        // 外弧侧厚度边 `(22..24, 2..22)` 与脊柱侧厚度边 `(34..36, 2..22)`
+        for ly in 5u32..20 {
+            img.put_pixel(22, 2 + ly, border);
+            img.put_pixel(23, 2 + ly, mid_dark);
+        }
+        for ly in 0u32..15 {
+            img.put_pixel(34, 2 + ly, border);
+            img.put_pixel(35, 2 + ly, mid_dark);
+        }
+        // 顶边与底边厚度
+        for lx in 0u32..6 {
+            img.put_pixel(34 + lx, 0, border);
+            img.put_pixel(34 + lx, 1, mid_dark);
+        }
+
+        Self { image: img, scale: 1 }
     }
 
     #[inline]
@@ -745,18 +844,69 @@ impl BoxFaceUvs {
         }
     }
 
-    /// Mojang 标准 64×32 披风展开图（背面 `-Z` 展示正面主图案 `(1,1,10,16)`）。
+    /// Mojang 标准 64×32 披风展开图（严格对应原版 `CapeLayer` 绕 Y 旋转 180° 后的六面映射）。
     fn minecraft_cape(tex_w: f32, tex_h: f32, scale: f32) -> Self {
         let s = scale;
         Self {
-            // 面向玩家背后 (-Z) 显示披风图案
+            // 面向玩家背后 (-Z) 显示披风正面主图案 `(1, 1, 10, 16)`
             back: UvRect::from_px(1.0 * s, 1.0 * s, 10.0 * s, 16.0 * s, tex_w, tex_h),
-            // 贴近后背 (+Z) 显示内衬图案
+            // 贴近后背 (+Z) 显示内衬图案 `(12, 1, 10, 16)`
             front: UvRect::from_px(12.0 * s, 1.0 * s, 10.0 * s, 16.0 * s, tex_w, tex_h),
+            // +X（从背后看为左侧边）对应列 0，-X（从背后看为右侧边）对应列 11
             left: UvRect::from_px(0.0 * s, 1.0 * s, 1.0 * s, 16.0 * s, tex_w, tex_h),
             right: UvRect::from_px(11.0 * s, 1.0 * s, 1.0 * s, 16.0 * s, tex_w, tex_h),
-            top: UvRect::from_px(1.0 * s, 0.0 * s, 10.0 * s, 1.0 * s, tex_w, tex_h),
-            bottom: UvRect::from_px(11.0 * s, 0.0 * s, 10.0 * s, 1.0 * s, tex_w, tex_h),
+            // top/bottom 的 +X 在 u1，需水平翻转以与背面主图案严密对齐
+            top: UvRect::from_px(1.0 * s, 0.0 * s, 10.0 * s, 1.0 * s, tex_w, tex_h).flip_u(),
+            bottom: UvRect::from_px(11.0 * s, 0.0 * s, 10.0 * s, 1.0 * s, tex_w, tex_h).flip_u(),
+        }
+    }
+
+    /// Mojang 标准 64×32 鞘翅（Elytra）展开图（严格对齐官方 `ElytraModel`: `texOffs(22, 0), size(10, 20, 2)`）。
+    ///
+    /// - 全部 Mojang 官方披风贴图的鞘翅主图案位于 `back` 区域 `(36..46, 2..22)`（其中 `x=36` 为脊柱直边，`x=45` 为弧形外翼缘）；
+    /// - `is_left_wing = false` 为右翼（位于 `-X` 侧，`+X` 靠近脊柱，不翻转 `u`）；
+    /// - `is_left_wing = true` 为左翼（位于 `+X` 侧，`-X` 靠近脊柱，水平镜像 `u`）。
+    fn minecraft_elytra(
+        tex_w: f32,
+        tex_h: f32,
+        scale: f32,
+        is_left_wing: bool,
+        use_back_region: bool,
+    ) -> Self {
+        let s = scale;
+        let back_rect = UvRect::from_px(36.0 * s, 2.0 * s, 10.0 * s, 20.0 * s, tex_w, tex_h);
+        let front_rect = UvRect::from_px(24.0 * s, 2.0 * s, 10.0 * s, 20.0 * s, tex_w, tex_h);
+        // 兼容官方披风（主图在 36..46，24..34 全透明，遵循原版 armorCutoutNoCull 双面渲染避免重影）
+        // 以及少数自定义贴图（主图画在 24..34）
+        let (mut back, mut front) = if use_back_region {
+            (back_rect, front_rect)
+        } else {
+            (front_rect.flip_u(), front_rect)
+        };
+
+        // 严格对齐 Mojang 官方 64×32 鞘翅展开（`top` 在 24..34 的右侧 u1 贴近脊柱，不可额外 flip_u）
+        let mut right = UvRect::from_px(22.0 * s, 2.0 * s, 2.0 * s, 20.0 * s, tex_w, tex_h);
+        let mut left = UvRect::from_px(34.0 * s, 2.0 * s, 2.0 * s, 20.0 * s, tex_w, tex_h);
+        let mut top = UvRect::from_px(24.0 * s, 0.0 * s, 10.0 * s, 2.0 * s, tex_w, tex_h);
+        let mut bottom = UvRect::from_px(34.0 * s, 0.0 * s, 10.0 * s, 2.0 * s, tex_w, tex_h);
+
+        if is_left_wing {
+            back = back.flip_u();
+            front = front.flip_u();
+            top = top.flip_u();
+            bottom = bottom.flip_u();
+            std::mem::swap(&mut right, &mut left);
+            right = right.flip_u();
+            left = left.flip_u();
+        }
+
+        Self {
+            front,
+            back,
+            right,
+            left,
+            top,
+            bottom,
         }
     }
 }
@@ -862,7 +1012,8 @@ fn render_skin_3d_raw(
     let t = camera.anim_time_secs;
     let (body_bob, head_yaw, head_pitch, arm_swing, arm_spread, leg_swing, cape_pitch) =
         match camera.anim_mode {
-            Skin3dAnimMode::Static => (0.0, 0.0, 0.0, 0.0, 0.04, 0.0, 0.16),
+            // 原版 Minecraft 站立时披风自然倾角约为 6°（0.105 rad）
+            Skin3dAnimMode::Static => (0.0, 0.0, 0.0, 0.0, 0.04, 0.0, 0.105),
             Skin3dAnimMode::Idle => (
                 (t * 1.9).sin() * 0.18,
                 (t * 0.85).sin() * 0.12,
@@ -870,7 +1021,7 @@ fn render_skin_3d_raw(
                 (t * 1.9).sin() * 0.07,
                 0.055 + (t * 1.9).cos() * 0.025,
                 0.0,
-                0.16 + (t * 1.9 + 0.6).sin() * 0.04,
+                0.115 + (t * 1.9 + 0.6).sin() * 0.025,
             ),
             Skin3dAnimMode::Walk => {
                 let phase = t * 5.2;
@@ -882,7 +1033,7 @@ fn render_skin_3d_raw(
                     swing * 0.62,
                     0.04,
                     swing * 0.68,
-                    0.34 + (phase * 2.0).sin() * 0.08,
+                    0.28 + (phase * 2.0).sin() * 0.06,
                 )
             }
         };
@@ -941,6 +1092,16 @@ fn render_skin_3d_raw(
         offset: Vec3::new(0.0, body_bob, 0.0),
     };
 
+    // 若切到鞘翅模式且当前无披风（或披风贴图鞘翅区为空），使用内置原版经典灰鞘翅兜底
+    let fallback_elytra =
+        (camera.back_mode == BackEquipmentMode::Elytra && !cape.is_some_and(|c| c.has_elytra_pixels()))
+            .then(CapeTextureData::default_elytra);
+    let effective_cape = match camera.back_mode {
+        BackEquipmentMode::Cape => cape,
+        BackEquipmentMode::Elytra => fallback_elytra.as_ref().or(cape),
+        BackEquipmentMode::None => None,
+    };
+
     // 1. 先绘制不透明内层身体部件（写深度，开启背面剔除）
     let mut draw_box = |center: Vec3,
                         size: Vec3,
@@ -956,7 +1117,7 @@ fn render_skin_3d_raw(
             uvs,
             tex,
             skin,
-            cape,
+            effective_cape,
             yaw,
             pitch,
             zoom,
@@ -1092,26 +1253,90 @@ fn render_skin_3d_raw(
         false,
     );
 
-    // 2. 绘制 3D 披风（挂载于后背肩枢轴，带自然倾斜与行走飘动）
-    if let Some(cape_tex) = cape {
-        let cw = cape_tex.image.width() as f32;
-        let ch = cape_tex.image.height() as f32;
-        let cs = cape_tex.scale as f32;
-        let cape_tf = PartTransform {
-            pivot: Vec3::new(0.0, 7.6, -2.35),
-            rot_x: cape_pitch,
-            rot_y: 0.0,
-            rot_z: 0.0,
-            offset: Vec3::new(0.0, body_bob, 0.0),
-        };
-        draw_box(
-            Vec3::new(0.0, -0.4, -2.85),
-            Vec3::new(10.0, 16.0, 1.0),
-            cape_tf,
-            BoxFaceUvs::minecraft_cape(cw, ch, cs),
-            TextureSource::Cape,
-            false,
-        );
+    // 2. 绘制背部装备：3D 披风 或 3D 鞘翅（Elytra），根据是否开启外层外套自动贴合肩背深度
+    let back_attach_z = if camera.show_outer_layer && !skin.is_legacy_64x32 {
+        -2.28
+    } else {
+        -2.02
+    };
+    match camera.back_mode {
+        BackEquipmentMode::Cape => {
+            if let Some(cape_tex) = effective_cape {
+                let cw = cape_tex.image.width() as f32;
+                let ch = cape_tex.image.height() as f32;
+                let cs = cape_tex.scale as f32;
+                // 严格对齐原版 Minecraft `CapeLayer`：顶部齐平肩线 y=8.0，紧贴后背垂落
+                let cape_tf = PartTransform {
+                    pivot: Vec3::new(0.0, 8.0, back_attach_z),
+                    rot_x: cape_pitch,
+                    rot_y: 0.0,
+                    rot_z: 0.0,
+                    offset: Vec3::new(0.0, body_bob, 0.0),
+                };
+                draw_box(
+                    Vec3::new(0.0, 0.0, back_attach_z - 0.5),
+                    Vec3::new(10.0, 16.0, 1.0),
+                    cape_tf,
+                    BoxFaceUvs::minecraft_cape(cw, ch, cs),
+                    TextureSource::Cape,
+                    false,
+                );
+            }
+        }
+        BackEquipmentMode::Elytra => {
+            if let Some(elytra_tex) = effective_cape {
+                let cw = elytra_tex.image.width() as f32;
+                let ch = elytra_tex.image.height() as f32;
+                let cs = elytra_tex.scale as f32;
+                let use_back_region = elytra_tex.region_has_visible_pixels(36, 2, 10, 20);
+                let (wing_pitch, wing_spread) = match camera.anim_mode {
+                    Skin3dAnimMode::Static => (0.24, 0.12),
+                    Skin3dAnimMode::Idle => (
+                        0.24 + (t * 1.9 + 0.4).sin() * 0.025,
+                        0.12 + (t * 1.9).sin() * 0.025,
+                    ),
+                    Skin3dAnimMode::Walk => (
+                        0.34 + (t * 10.4).sin() * 0.05,
+                        0.18 + (t * 5.2).sin().abs() * 0.06,
+                    ),
+                };
+
+                // 左翼（+X 侧，从背面看在左侧）：脊柱顶角紧贴中线 (0, 8.0)，向下优雅微张
+                let left_wing_tf = PartTransform {
+                    pivot: Vec3::new(0.0, 8.0, back_attach_z),
+                    rot_x: wing_pitch,
+                    rot_y: 0.16,
+                    rot_z: wing_spread,
+                    offset: Vec3::new(0.0, body_bob, 0.0),
+                };
+                draw_box(
+                    Vec3::new(5.0, -2.0, back_attach_z - 1.0),
+                    Vec3::new(10.0, 20.0, 2.0),
+                    left_wing_tf,
+                    BoxFaceUvs::minecraft_elytra(cw, ch, cs, true, use_back_region),
+                    TextureSource::Cape,
+                    true,
+                );
+
+                // 右翼（-X 侧，从背面看在右侧）：与左翼完全镜像对称，Z 偏移 0.03 避免脊柱线 Z-fighting
+                let right_wing_tf = PartTransform {
+                    pivot: Vec3::new(0.0, 8.0, back_attach_z - 0.03),
+                    rot_x: wing_pitch,
+                    rot_y: -0.16,
+                    rot_z: -wing_spread,
+                    offset: Vec3::new(0.0, body_bob, 0.0),
+                };
+                draw_box(
+                    Vec3::new(-5.0, -2.0, back_attach_z - 1.03),
+                    Vec3::new(10.0, 20.0, 2.0),
+                    right_wing_tf,
+                    BoxFaceUvs::minecraft_elytra(cw, ch, cs, false, use_back_region),
+                    TextureSource::Cape,
+                    true,
+                );
+            }
+        }
+        BackEquipmentMode::None => {}
     }
 
     // 3. 绘制立体外层装扮（帽层 + 外套 + 双袖 + 双裤腿，支持开关显隐）
@@ -1666,5 +1891,91 @@ mod tests {
             upper_partial_alpha > 40,
             "期望 2×2 SSAA 在人物斜边缘产生平滑抗锯齿像素，实际仅 {upper_partial_alpha} 个"
         );
+    }
+
+    #[test]
+    fn render_3d_back_equipment_modes_support_cape_elytra_and_none() {
+        let skin = SkinTextureData::default_hatchy_skin();
+        // 构造带红色披风区域 `(1..11, 1..17)` 与官方标准蓝色鞘翅区域 `(36..46, 2..22)` 的 64×32 贴图
+        let mut tex_img = RgbaImage::from_pixel(64, 32, Rgba([0, 0, 0, 0]));
+        for y in 1..17 {
+            for x in 1..11 {
+                tex_img.put_pixel(x, y, Rgba([220, 40, 40, 255]));
+            }
+        }
+        for y in 2..22 {
+            for x in 36..46 {
+                tex_img.put_pixel(x, y, Rgba([40, 90, 230, 255]));
+            }
+        }
+        let cape = CapeTextureData::from_png_bytes(&make_png(&tex_img)).unwrap();
+        assert!(cape.has_elytra_pixels());
+
+        let base_back = Skin3dCamera {
+            yaw_rad: std::f32::consts::PI,
+            pitch_rad: 0.0,
+            anim_mode: Skin3dAnimMode::Static,
+            ..Skin3dCamera::default()
+        };
+
+        let img_cape = render_skin_3d_rgba(
+            180,
+            240,
+            &skin,
+            Some(&cape),
+            SkinVariant3d::Classic,
+            &Skin3dCamera {
+                back_mode: BackEquipmentMode::Cape,
+                ..base_back
+            },
+        );
+        let img_elytra = render_skin_3d_rgba(
+            180,
+            240,
+            &skin,
+            Some(&cape),
+            SkinVariant3d::Classic,
+            &Skin3dCamera {
+                back_mode: BackEquipmentMode::Elytra,
+                ..base_back
+            },
+        );
+        let img_none = render_skin_3d_rgba(
+            180,
+            240,
+            &skin,
+            Some(&cape),
+            SkinVariant3d::Classic,
+            &Skin3dCamera {
+                back_mode: BackEquipmentMode::None,
+                ..base_back
+            },
+        );
+
+        // 鞘翅模式下背面应出现大量蓝色鞘翅像素（B 明显大于 R），与披风/隐藏模式区分
+        let blue_elytra_px = img_elytra
+            .pixels()
+            .filter(|p| p[3] == 255 && p[2] > p[0].saturating_add(50))
+            .count();
+        assert!(
+            blue_elytra_px > 200,
+            "鞘翅模式应渲染出明显的蓝色双翼像素，实际仅 {blue_elytra_px} 个"
+        );
+        assert_ne!(img_cape.as_raw(), img_elytra.as_raw());
+        assert_ne!(img_elytra.as_raw(), img_none.as_raw());
+
+        // 无披风贴图时切到鞘翅模式也应使用内置经典灰鞘翅渲染，和隐藏模式有明显差异
+        let img_default_elytra = render_skin_3d_rgba(
+            180,
+            240,
+            &skin,
+            None,
+            SkinVariant3d::Classic,
+            &Skin3dCamera {
+                back_mode: BackEquipmentMode::Elytra,
+                ..base_back
+            },
+        );
+        assert_ne!(img_default_elytra.as_raw(), img_none.as_raw());
     }
 }

@@ -467,9 +467,10 @@ impl HatchyApp {
                     && kind == StoredAccountKind::Microsoft
                 {
                     self.store
-                        .update(cx, |s, cx| s.refresh_wardrobe_profile(cx));
+                        .update(cx, |s, cx| s.refresh_wardrobe_profile(false, cx));
                 }
             }
+            AppStoreSignal::AdoptiumReleasesUpdated => {}
         }
     }
 

@@ -8,7 +8,12 @@
 
 pub mod adoptium;
 
-pub use adoptium::{download_temurin_jre, find_java_binary_in_dir};
+pub use adoptium::{
+    AdoptiumMirrorSource, AdoptiumReleaseCatalog, download_temurin_jre,
+    download_temurin_jre_with_options, fetch_available_adoptium_releases, find_java_binary_in_dir,
+    format_adoptium_release_label, parse_adoptium_major_from_label,
+    pick_latest_zip_from_mirror_index,
+};
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

@@ -276,7 +276,7 @@ pub struct MicrosoftOAuthToken {
     pub scope: Option<String>,
 }
 
-/// 完整微软正版认证会话（包含游戏启动账号、Refresh Token 与皮肤信息）。
+/// 完整微软正版认证会话（包含游戏启动账号、Refresh Token、完整档案与皮肤信息）。
 #[derive(Debug, Clone)]
 pub struct MicrosoftAuthSession {
     /// 可直接用于启动正版 Minecraft 的账号凭据
@@ -287,6 +287,134 @@ pub struct MicrosoftAuthSession {
     pub mc_expires_in: u64,
     /// 玩家当前激活皮肤 URL（如存在）
     pub skin_url: Option<String>,
+    /// 本次认证同步拿到的完整 Mojang 档案（含 skins 与 capes，供衣柜页直接复用，避免重复请求）
+    pub profile: MinecraftProfile,
+}
+
+const TRANSIENT_RETRY_DELAYS_MS: [u64; 2] = [400, 1200];
+
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::TOO_MANY_REQUESTS
+            | reqwest::StatusCode::INTERNAL_SERVER_ERROR
+            | reqwest::StatusCode::BAD_GATEWAY
+            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            | reqwest::StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn parse_retry_after_cap(resp: &reqwest::Response) -> Option<Duration> {
+    let raw = resp.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let secs = raw.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs.clamp(1, 4)))
+}
+
+/// 面向瞬态网络错误、超时与 HTTP 429/5xx 的轻量指数退避重试执行器。
+///
+/// 对 `400/401/403/404` 等明确客户端或鉴权错误立即返回，绝不空转重试。
+async fn send_with_transient_retry<F>(
+    label: &str,
+    max_retries: usize,
+    mut build_req: F,
+) -> std::result::Result<reqwest::Response, reqwest::Error>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    let mut attempt = 0usize;
+    loop {
+        match build_req().send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if is_retryable_status(status) && attempt < max_retries {
+                    let delay = parse_retry_after_cap(&resp).unwrap_or_else(|| {
+                        let ms = TRANSIENT_RETRY_DELAYS_MS
+                            .get(attempt)
+                            .copied()
+                            .unwrap_or(1200);
+                        Duration::from_millis(ms)
+                    });
+                    warn!(
+                        action = label,
+                        status = %status,
+                        attempt = attempt + 1,
+                        delay_ms = delay.as_millis() as u64,
+                        "接口返回临时状态码，退避后自动重试"
+                    );
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Ok(resp);
+            }
+            Err(err) => {
+                if attempt < max_retries {
+                    let ms = TRANSIENT_RETRY_DELAYS_MS
+                        .get(attempt)
+                        .copied()
+                        .unwrap_or(1200);
+                    let delay = Duration::from_millis(ms);
+                    warn!(
+                        action = label,
+                        error = %err,
+                        attempt = attempt + 1,
+                        delay_ms = ms,
+                        "网络请求瞬态失败，退避后自动重试"
+                    );
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+/// 判断错误文本是否属于 HTTP 401 未授权/令牌提前失效（供上层触发单次自动静默续期恢复）。
+pub fn is_http_unauthorized_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("http 401") || lower.contains("401 unauthorized")
+}
+
+/// 根据纹理 URL 生成稳定的 16 位十六进制缓存键（规范化 `http://` 与 `https://` 差异，避免同一贴图重复缓存）。
+pub fn texture_url_cache_key(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    let canonical = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let digest = Sha1::digest(canonical.as_bytes());
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// 原子写入磁盘文件（写入带随机后缀的 `.tmp` 临时文件后再 `rename`，避免中断留下半截损坏缓存）。
+pub async fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let mut rand_buf = [0u8; 4];
+    let _ = getrandom::fill(&mut rand_buf);
+    let suffix: String = rand_buf.iter().map(|b| format!("{b:02x}")).collect();
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cache");
+    let tmp = path.with_file_name(format!("{file_name}.{suffix}.tmp"));
+    tokio::fs::write(&tmp, bytes).await?;
+    if let Err(err) = tokio::fs::rename(&tmp, path).await {
+        // Windows 下目标文件偶发瞬时占用时先尝试删除旧目标再 rename
+        let _ = tokio::fs::remove_file(path).await;
+        if let Err(err2) = tokio::fs::rename(&tmp, path).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(CoreError::Io(if err2.kind() == std::io::ErrorKind::NotFound {
+                err
+            } else {
+                err2
+            }));
+        }
+    }
+    Ok(())
 }
 
 /// 1. 绑定本地回环监听并生成 PKCE + state 参数，准备微软正版浏览器登录会话。
@@ -380,12 +508,13 @@ async fn exchange_microsoft_code_with_base_url(
         "code_verifier": code_verifier,
     });
 
-    let resp = client
-        .post(&url)
-        .json(&payload)
-        .timeout(Duration::from_secs(20))
-        .send()
-        .await?;
+    let resp = send_with_transient_retry("微软授权码换取令牌", 1, || {
+        client
+            .post(&url)
+            .json(&payload)
+            .timeout(Duration::from_secs(18))
+    })
+    .await?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -441,12 +570,13 @@ async fn refresh_microsoft_token_with_base_url(
         "refresh_token": refresh_token,
     });
 
-    let resp = client
-        .post(&url)
-        .json(&payload)
-        .timeout(Duration::from_secs(20))
-        .send()
-        .await?;
+    let resp = send_with_transient_retry("微软刷新令牌", 2, || {
+        client
+            .post(&url)
+            .json(&payload)
+            .timeout(Duration::from_secs(18))
+    })
+    .await?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -742,21 +872,40 @@ pub async fn complete_minecraft_auth(
     client: &reqwest::Client,
     ms_token: MicrosoftOAuthToken,
 ) -> Result<MicrosoftAuthSession> {
+    complete_minecraft_auth_inner(client, ms_token, true).await
+}
+
+/// 4b. 静默续期专用凭据换取链路：跳过冗余 `entitlements` 往返，直连换取 MC Token 与完整 Profile。
+pub async fn complete_minecraft_auth_for_refresh(
+    client: &reqwest::Client,
+    ms_token: MicrosoftOAuthToken,
+) -> Result<MicrosoftAuthSession> {
+    complete_minecraft_auth_inner(client, ms_token, false).await
+}
+
+async fn complete_minecraft_auth_inner(
+    client: &reqwest::Client,
+    ms_token: MicrosoftOAuthToken,
+    check_entitlements: bool,
+) -> Result<MicrosoftAuthSession> {
     let xbl = authenticate_xbl(client, &ms_token.access_token).await?;
     let xsts = authorize_xsts(client, &xbl.token).await?;
     let mc_token = login_minecraft_with_xbox(client, &xsts.uhs, &xsts.token).await?;
-    let profile = verify_ownership_and_fetch_profile(client, &mc_token.access_token).await?;
+    let raw_profile =
+        verify_ownership_and_fetch_profile(client, &mc_token.access_token, check_entitlements)
+            .await?;
 
-    let formatted_uuid = format_dashed_uuid(&profile.id)?;
-    let skin_url = profile
-        .skins
-        .iter()
-        .find(|s| s.state.eq_ignore_ascii_case("ACTIVE"))
-        .or_else(|| profile.skins.first())
-        .map(|s| s.url.clone());
+    let formatted_uuid = format_dashed_uuid(&raw_profile.id)?;
+    let profile = MinecraftProfile {
+        id: formatted_uuid.clone(),
+        name: raw_profile.name,
+        skins: raw_profile.skins,
+        capes: raw_profile.capes,
+    };
+    let skin_url = profile.active_skin().map(|s| s.url.clone());
 
     let account = Account {
-        username: profile.name,
+        username: profile.name.clone(),
         uuid: formatted_uuid,
         access_token: mc_token.access_token,
         account_type: AccountType::Microsoft,
@@ -767,6 +916,7 @@ pub async fn complete_minecraft_auth(
         refresh_token: ms_token.refresh_token,
         mc_expires_in: mc_token.expires_in,
         skin_url,
+        profile,
     })
 }
 
@@ -804,12 +954,14 @@ async fn authenticate_xbl(client: &reqwest::Client, ms_access_token: &str) -> Re
         "TokenType": "JWT"
     });
 
-    let resp = client
-        .post(XBL_AUTH_URL)
-        .header("Accept", "application/json")
-        .json(&payload)
-        .send()
-        .await?;
+    let resp = send_with_transient_retry("Xbox Live 身份认证", 2, || {
+        client
+            .post(XBL_AUTH_URL)
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(15))
+            .json(&payload)
+    })
+    .await?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -852,12 +1004,14 @@ async fn authorize_xsts(client: &reqwest::Client, xbl_token: &str) -> Result<Xbl
         "TokenType": "JWT"
     });
 
-    let resp = client
-        .post(XSTS_AUTH_URL)
-        .header("Accept", "application/json")
-        .json(&payload)
-        .send()
-        .await?;
+    let resp = send_with_transient_retry("XSTS 授权", 2, || {
+        client
+            .post(XSTS_AUTH_URL)
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(15))
+            .json(&payload)
+    })
+    .await?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -920,7 +1074,13 @@ async fn login_minecraft_with_xbox(
         "identityToken": format!("XBL3.0 x={uhs};{xsts_token}")
     });
 
-    let resp = client.post(MC_LOGIN_XBOX_URL).json(&payload).send().await?;
+    let resp = send_with_transient_retry("换取 Minecraft Access Token", 2, || {
+        client
+            .post(MC_LOGIN_XBOX_URL)
+            .timeout(Duration::from_secs(15))
+            .json(&payload)
+    })
+    .await?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -1022,17 +1182,26 @@ impl From<McProfileResponse> for MinecraftProfile {
     }
 }
 
-/// 拉取微软正版玩家最新的完整 Mojang 档案（含当前皮肤模型与全部已拥有披风）。
+/// 拉取微软正版玩家最新的完整 Mojang 档案（含当前皮肤模型与全部已拥有披风，带瞬态重试）。
 pub async fn fetch_minecraft_profile(
     client: &reqwest::Client,
     mc_access_token: &str,
 ) -> Result<MinecraftProfile> {
-    let resp = client
-        .get(MC_PROFILE_URL)
-        .bearer_auth(mc_access_token)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await?;
+    fetch_minecraft_profile_with_url(client, MC_PROFILE_URL, mc_access_token).await
+}
+
+async fn fetch_minecraft_profile_with_url(
+    client: &reqwest::Client,
+    profile_url: &str,
+    mc_access_token: &str,
+) -> Result<MinecraftProfile> {
+    let resp = send_with_transient_retry("拉取 Mojang 玩家档案", 2, || {
+        client
+            .get(profile_url)
+            .bearer_auth(mc_access_token)
+            .timeout(Duration::from_secs(15))
+    })
+    .await?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -1203,7 +1372,17 @@ pub async fn hide_active_minecraft_cape(
     fetch_minecraft_profile(client, mc_access_token).await
 }
 
-/// 下载 Mojang 官方纹理（皮肤或披风 PNG 字节，自动优先将 `http://` 升级为 `https://` 并保留回退）。
+/// 校验字节切片是否为合法 PNG（检查 8 字节头魔数与尾部 `IEND` 块，避免把错误页或半截响应当贴图缓存）。
+pub fn is_valid_png_bytes(bytes: &[u8]) -> bool {
+    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 33 || &bytes[..8] != PNG_MAGIC {
+        return false;
+    }
+    let tail_start = bytes.len().saturating_sub(16);
+    bytes[tail_start..].windows(4).any(|w| w == b"IEND")
+}
+
+/// 下载 Mojang 官方纹理（皮肤或披风 PNG 字节，优先 HTTPS + 轻量退避重试，失败回退原始 HTTP 并记录诊断日志）。
 pub async fn download_mojang_texture_bytes(
     client: &reqwest::Client,
     raw_url: &str,
@@ -1212,50 +1391,94 @@ pub async fn download_mojang_texture_bytes(
     if trimmed.is_empty() {
         return None;
     }
-    let mut urls = Vec::new();
+    let mut urls: Vec<(String, usize)> = Vec::new();
     if let Some(rest) = trimmed.strip_prefix("http://") {
-        urls.push(format!("https://{rest}"));
+        urls.push((format!("https://{rest}"), 1));
+        urls.push((trimmed.to_string(), 1));
+    } else {
+        urls.push((trimmed.to_string(), 2));
     }
-    urls.push(trimmed.to_string());
 
-    for u in urls {
-        if let Ok(resp) = client.get(&u).timeout(Duration::from_secs(12)).send().await
-            && resp.status().is_success()
-            && let Ok(bytes) = resp.bytes().await
+    let mut last_err = String::new();
+    for (u, retries) in urls {
+        match send_with_transient_retry("下载 Mojang 纹理", retries, || {
+            client.get(&u).timeout(Duration::from_secs(8))
+        })
+        .await
         {
-            return Some(bytes.to_vec());
+            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                Ok(bytes) => {
+                    let vec = bytes.to_vec();
+                    if is_valid_png_bytes(&vec) {
+                        return Some(vec);
+                    }
+                    last_err = format!("响应体非有效 PNG（{} 字节）", vec.len());
+                    warn!(url = %u, error = %last_err, "下载 Mojang 纹理校验失败");
+                }
+                Err(err) => {
+                    last_err = err.to_string();
+                    warn!(url = %u, error = %err, "读取 Mojang 纹理响应体失败");
+                }
+            },
+            Ok(resp) => {
+                last_err = format!("HTTP {}", resp.status());
+                warn!(url = %u, status = %resp.status(), "下载 Mojang 纹理返回非成功状态");
+            }
+            Err(err) => {
+                last_err = err.to_string();
+                warn!(url = %u, error = %err, "下载 Mojang 纹理网络失败");
+            }
         }
     }
+    warn!(url = %trimmed, last_error = %last_err, "所有尝试均未能下载 Mojang 纹理");
     None
 }
 
 async fn verify_ownership_and_fetch_profile(
     client: &reqwest::Client,
     mc_access_token: &str,
+    check_entitlements: bool,
 ) -> Result<McProfileResponse> {
-    // 1. 校验游戏所有权（兼容购买版与 Xbox Game Pass）
-    let ent_resp = client
-        .get(MC_ENTITLEMENTS_URL)
-        .bearer_auth(mc_access_token)
-        .send()
-        .await?;
-
-    let has_entitlement = if ent_resp.status().is_success() {
-        ent_resp
-            .json::<EntitlementsResponse>()
+    // 1. 首次登录时校验游戏所有权（兼容购买版与 Xbox Game Pass）；静默续期跳过以减少往返和故障点
+    let mut has_entitlement = !check_entitlements;
+    if check_entitlements {
+        match client
+            .get(MC_ENTITLEMENTS_URL)
+            .bearer_auth(mc_access_token)
+            .timeout(Duration::from_secs(12))
+            .send()
             .await
-            .map(|e| !e.items.is_empty())
-            .unwrap_or(false)
-    } else {
-        false
-    };
+        {
+            Ok(ent_resp) if ent_resp.status().is_success() => {
+                has_entitlement = ent_resp
+                    .json::<EntitlementsResponse>()
+                    .await
+                    .map(|e| !e.items.is_empty())
+                    .unwrap_or(false);
+            }
+            Ok(ent_resp) => {
+                debug!(
+                    status = %ent_resp.status(),
+                    "entitlements 接口返回非成功状态，继续以后续 Profile 校验为准"
+                );
+            }
+            Err(err) => {
+                debug!(
+                    error = %err,
+                    "entitlements 接口请求异常，继续以后续 Profile 校验为准"
+                );
+            }
+        }
+    }
 
-    // 2. 拉取玩家 Profile（含正式游戏名、UUID 与皮肤 URL）
-    let prof_resp = client
-        .get(MC_PROFILE_URL)
-        .bearer_auth(mc_access_token)
-        .send()
-        .await?;
+    // 2. 拉取玩家 Profile（含正式游戏名、UUID、皮肤与全部披风，带瞬态重试）
+    let prof_resp = send_with_transient_retry("认证阶段拉取玩家档案", 2, || {
+        client
+            .get(MC_PROFILE_URL)
+            .bearer_auth(mc_access_token)
+            .timeout(Duration::from_secs(15))
+    })
+    .await?;
 
     if prof_resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(CoreError::Auth(
@@ -1282,21 +1505,33 @@ async fn verify_ownership_and_fetch_profile(
     Ok(profile)
 }
 
-/// 校验本地文件是否为合法的非空 PNG（检查 PNG 8 字节文件头魔数，拦截历史错误页或半成品文件）。
+/// 校验本地文件是否为合法完整的 PNG（检查 8 字节文件头魔数与尾部 `IEND` 结束块，拦截损坏或截断的半成品缓存）。
 pub fn is_valid_png_file(path: &Path) -> bool {
     const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() || meta.len() < 24 {
+    let len = meta.len();
+    if !meta.is_file() || len < 33 {
         return false;
     }
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
     let mut header = [0u8; 8];
-    use std::io::Read as _;
-    file.read_exact(&mut header).is_ok() && &header == PNG_MAGIC
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    if file.read_exact(&mut header).is_err() || &header != PNG_MAGIC {
+        return false;
+    }
+    let tail_len = len.min(16) as usize;
+    if file.seek(SeekFrom::End(-(tail_len as i64))).is_err() {
+        return false;
+    }
+    let mut tail = vec![0u8; tail_len];
+    if file.read_exact(&mut tail).is_err() {
+        return false;
+    }
+    tail.windows(4).any(|w| w == b"IEND")
 }
 
 /// 将 Mojang 官方原始皮肤 PNG（支持 `64×64`、`64×32` 及高清倍数皮肤）在本地绘制为 `64×64` 像素头像 PNG。
@@ -1496,11 +1731,10 @@ async fn fetch_official_skin_url_from_session_server(
     }
 
     let url = format!("https://sessionserver.mojang.com/session/minecraft/profile/{clean_uuid}");
-    let resp = client
-        .get(&url)
-        .timeout(Duration::from_secs(12))
-        .send()
-        .await?;
+    let resp = send_with_transient_retry("查询 Mojang Session 皮肤档案", 2, || {
+        client.get(&url).timeout(Duration::from_secs(12))
+    })
+    .await?;
     if !resp.status().is_success() {
         return Err(CoreError::Auth(format!(
             "查询 Mojang 官方皮肤档案失败 (HTTP {})",
@@ -1931,5 +2165,77 @@ mod tests {
         assert_eq!(refreshed.refresh_token.as_deref(), Some("ms_rt_2"));
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_profile_retries_transient_503_and_does_not_retry_401() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/minecraft/profile");
+
+        let server = tokio::spawn(async move {
+            // 前两次返回 503，第三次返回 200；第四次返回 401（不应重试）
+            let responses = [
+                ("503 Service Unavailable", r#"{"error":"temporary"}"#),
+                ("429 Too Many Requests", r#"{"error":"rate_limit"}"#),
+                (
+                    "200 OK",
+                    r#"{"id":"0123456789abcdef0123456789abcdef","name":"HatchyPlayer","skins":[],"capes":[]}"#,
+                ),
+                ("401 Unauthorized", r#"{"error":"unauthorized"}"#),
+            ];
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                write_http_response(&mut stream, status, "application/json", body)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let profile = fetch_minecraft_profile_with_url(&client, &url, "token_ok")
+            .await
+            .expect("503/429 瞬态失败后应自动重试成功");
+        assert_eq!(profile.name, "HatchyPlayer");
+
+        let err = fetch_minecraft_profile_with_url(&client, &url, "token_expired")
+            .await
+            .expect_err("401 应直接报错且不重试");
+        assert!(is_http_unauthorized_error(&err.to_string()));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn atomic_write_and_png_integrity_reject_truncated_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "hatchy_png_integrity_test_{}",
+            std::process::id()
+        ));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+
+        let valid_img = RgbaImage::from_pixel(64, 64, Rgba([10, 20, 30, 255]));
+        let valid_png = encode_rgba_as_png(&valid_img).unwrap();
+        let good_path = dir.join("good.png");
+        write_file_atomic(&good_path, &valid_png).await.unwrap();
+        assert!(is_valid_png_bytes(&valid_png));
+        assert!(is_valid_png_file(&good_path));
+
+        // 截断末尾 IEND 块后应被严格拒绝，防止坏缓存永久复用
+        let truncated = &valid_png[..valid_png.len().saturating_sub(16)];
+        let bad_path = dir.join("truncated.png");
+        write_file_atomic(&bad_path, truncated).await.unwrap();
+        assert!(!is_valid_png_bytes(truncated));
+        assert!(!is_valid_png_file(&bad_path));
+
+        // URL 缓存键应归一化 http 与 https
+        assert_eq!(
+            texture_url_cache_key("http://textures.minecraft.net/texture/abc123"),
+            texture_url_cache_key("https://textures.minecraft.net/texture/abc123")
+        );
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

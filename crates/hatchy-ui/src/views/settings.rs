@@ -7,24 +7,28 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
+    InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, Window, div,
     prelude::FluentBuilder as _, px, relative,
 };
 use hatchy_core::instance::SharedResourceKind;
+use hatchy_core::java::{
+    AdoptiumMirrorSource, format_adoptium_release_label, parse_adoptium_major_from_label,
+};
 use hatchy_storage::{DownloadMirror, IconPack, ThemeMode};
 
 use crate::components::motion::{
-    SegmentedItem, SegmentedStyle, animated_ratio, animated_switch_pill, loading_spinner,
-    sliding_segmented_bar,
+    SegmentedItem, SegmentedStyle, animated_chevron, animated_ratio, animated_switch_pill,
+    loading_spinner, sliding_segmented_bar,
 };
 use crate::components::pixel_art::pixel_chick_logo;
 use crate::components::scroll_box::smooth_scroll_y;
-use crate::managers::{AppStore, NavAction, next_page_instance_id};
+use crate::managers::{AppStore, AppStoreSignal, NavAction, next_page_instance_id};
 use crate::state::AppUpdateState;
 use crate::theme::{HatchyColors, hex};
 
@@ -35,6 +39,12 @@ pub struct SettingsPage {
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
     proxy_url_input: Entity<InputState>,
+    jre_version_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    selected_jre_major: u32,
+    jre_mirror_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    selected_jre_mirror: AdoptiumMirrorSource,
+    /// 已安装 Java 超过 5 个时抽屉展开状态（默认收起）
+    java_list_expanded: bool,
     memory_slider: Entity<SliderState>,
     _memory_slider_sub: Subscription,
     wallpaper_blur_slider: Entity<SliderState>,
@@ -49,15 +59,31 @@ impl EventEmitter<NavAction> for SettingsPage {}
 
 impl SettingsPage {
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        // 进入设置页时刷新自定义主题列表与实时物理内存
+        // 进入设置页时刷新自定义主题列表、实时物理内存与 Adoptium 全版本清单
         store.update(cx, |s, cx| {
             s.refresh_custom_themes_on_settings_enter(window, cx);
             s.refresh_system_memory_now(false, cx);
+            s.ensure_adoptium_releases_loaded();
         });
 
-        let (init_proxy, alloc_max_mb, init_mem_mb, init_mem_epoch, init_wp_blur, init_wp_overlay) = {
+        let (
+            init_proxy,
+            alloc_max_mb,
+            init_mem_mb,
+            init_mem_epoch,
+            init_wp_blur,
+            init_wp_overlay,
+            init_jre_items,
+        ) = {
             let s = store.read(cx);
             let max_mb = s.state.system_memory.allocatable_max_mb();
+            let jre_items: Vec<SharedString> = s
+                .state
+                .adoptium_releases
+                .display_labels()
+                .into_iter()
+                .map(SharedString::from)
+                .collect();
             (
                 s.state.config.proxy_url.clone().unwrap_or_default(),
                 max_mb,
@@ -65,8 +91,87 @@ impl SettingsPage {
                 s.memory_refresh_epoch,
                 s.state.config.wallpaper.blur_intensity.clamp(0.0, 1.0),
                 s.state.config.wallpaper.overlay_opacity.clamp(0.0, 0.85),
+                jre_items,
             )
         };
+
+        let selected_jre_major = 21u32;
+        let init_selected_label = {
+            let catalog = &store.read(cx).state.adoptium_releases;
+            SharedString::from(format_adoptium_release_label(
+                selected_jre_major,
+                catalog.is_lts(selected_jre_major),
+            ))
+        };
+        let jre_version_select = cx.new(|cx| {
+            let mut state = SelectState::new(SearchableVec::new(init_jre_items), None, window, cx)
+                .searchable(true);
+            state.set_selected_value(&init_selected_label, window, cx);
+            state
+        });
+        let sub_jre_select = cx.subscribe(
+            &jre_version_select,
+            |this, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                let SelectEvent::Confirm(opt_val) = event;
+                if let Some(label) = opt_val.as_deref()
+                    && let Some(major) = parse_adoptium_major_from_label(label)
+                {
+                    this.selected_jre_major = major;
+                    cx.notify();
+                }
+            },
+        );
+        let sub_store_signals = cx.subscribe_in(
+            &store,
+            window,
+            |this, store, sig: &AppStoreSignal, window, cx| {
+                if matches!(sig, AppStoreSignal::AdoptiumReleasesUpdated) {
+                    let (items, target_label) = {
+                        let catalog = &store.read(cx).state.adoptium_releases;
+                        let list: Vec<SharedString> = catalog
+                            .display_labels()
+                            .into_iter()
+                            .map(SharedString::from)
+                            .collect();
+                        let label = SharedString::from(format_adoptium_release_label(
+                            this.selected_jre_major,
+                            catalog.is_lts(this.selected_jre_major),
+                        ));
+                        (list, label)
+                    };
+                    this.jre_version_select.update(cx, |sel, cx| {
+                        sel.set_items(SearchableVec::new(items), window, cx);
+                        sel.set_selected_value(&target_label, window, cx);
+                    });
+                    cx.notify();
+                }
+            },
+        );
+
+        let selected_jre_mirror = AdoptiumMirrorSource::Official;
+        let init_mirror_items: Vec<SharedString> = AdoptiumMirrorSource::ALL
+            .iter()
+            .map(|src| SharedString::from(src.display_name()))
+            .collect();
+        let init_mirror_label = SharedString::from(selected_jre_mirror.display_name());
+        let jre_mirror_select = cx.new(|cx| {
+            let mut state =
+                SelectState::new(SearchableVec::new(init_mirror_items), None, window, cx);
+            state.set_selected_value(&init_mirror_label, window, cx);
+            state
+        });
+        let sub_jre_mirror_select = cx.subscribe(
+            &jre_mirror_select,
+            |this, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                let SelectEvent::Confirm(opt_val) = event;
+                if let Some(name) = opt_val.as_deref()
+                    && let Some(src) = AdoptiumMirrorSource::from_display_name(name)
+                {
+                    this.selected_jre_mirror = src;
+                    cx.notify();
+                }
+            },
+        );
 
         let proxy_url_input = cx.new(|cx| {
             let mut input =
@@ -159,6 +264,11 @@ impl SettingsPage {
             focus_handle: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
             proxy_url_input,
+            jre_version_select,
+            selected_jre_major,
+            jre_mirror_select,
+            selected_jre_mirror,
+            java_list_expanded: false,
             memory_slider,
             _memory_slider_sub: memory_slider_sub,
             wallpaper_blur_slider,
@@ -166,7 +276,14 @@ impl SettingsPage {
             dragging_memory_slider: false,
             last_slider_max_mb: alloc_max_mb,
             last_mem_epoch: init_mem_epoch,
-            _subscriptions: vec![sub_store, sub_wp_blur, sub_wp_overlay],
+            _subscriptions: vec![
+                sub_store,
+                sub_store_signals,
+                sub_jre_select,
+                sub_jre_mirror_select,
+                sub_wp_blur,
+                sub_wp_overlay,
+            ],
         }
     }
 
@@ -222,6 +339,19 @@ impl SettingsPage {
         self.memory_slider.update(cx, |slider, cx| {
             slider.set_value(clamped as f32, window, cx);
         });
+    }
+
+    /// 快捷切换当前待下载的 Adoptium JRE 主版本，并同步更新下方全版本下拉选择器的选中项（不直接触发下载）。
+    fn select_jre_major(&mut self, major: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_jre_major = major;
+        let target_label = {
+            let catalog = &self.store.read(cx).state.adoptium_releases;
+            SharedString::from(format_adoptium_release_label(major, catalog.is_lts(major)))
+        };
+        self.jre_version_select.update(cx, |sel, cx| {
+            sel.set_selected_value(&target_label, window, cx);
+        });
+        cx.notify();
     }
 
     fn save_proxy_url(&mut self, cx: &mut Context<Self>) {
@@ -1338,6 +1468,21 @@ fn render_java_settings_card(
     let manual_java = store.state.config.default_java_path.clone();
     let java_download = store.state.java_download.clone();
     let java_installations = store.state.java_installations.clone();
+    let selected_major = page.selected_jre_major;
+    let selected_label = format_adoptium_release_label(
+        selected_major,
+        store.state.adoptium_releases.is_lts(selected_major),
+    );
+    let selected_mirror = page.selected_jre_mirror;
+    let java_list_expanded = page.java_list_expanded;
+    let java_count = java_installations.len();
+    let use_java_drawer = java_count > 5;
+    let selected_java_summary = manual_java.as_ref().and_then(|p| {
+        java_installations
+            .iter()
+            .find(|j| &j.path == p)
+            .map(|j| format!("当前已指定 Java {} ({})", j.major_version, j.version_raw))
+    });
     let smooth_java_dl_ratio = animated_ratio(
         "settings-java-dl-ratio",
         java_download
@@ -1421,8 +1566,11 @@ fn render_java_settings_card(
                         ),
                 ),
         )
-        // 自动下载缺失的 Adoptium Temurin 官方 JRE
-        .child(
+        // 自动下载缺失的 Adoptium Temurin 官方 JRE（常用 LTS 快捷 + 全版本一键获取）
+        .child({
+            let busy = java_download.is_some();
+            let quick_majors: [u32; 4] = [25, 21, 17, 8];
+
             div()
                 .w_full()
                 .p(px(10.))
@@ -1446,43 +1594,104 @@ fn render_java_settings_card(
                                 .text_size(px(12.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(colors.text)
-                                .child("一键自动下载缺失的 Adoptium 官方 JRE"),
+                                .child("一键获取 Adoptium 官方 JRE（支持全版本）"),
                         )
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .gap(px(6.))
-                                .children([21u32, 17u32, 8u32].into_iter().map(|major| {
-                                    let busy = java_download.is_some();
+                                .children(quick_majors.into_iter().map(|major| {
+                                    let active = major == selected_major;
                                     div()
                                         .id(("settings-dl-jre", major as usize))
-                                        .px(px(10.))
+                                        .px(px(9.))
                                         .py(px(4.))
                                         .rounded(px(7.))
-                                        .bg(if busy {
-                                            colors.card
+                                        .bg(if active {
+                                            colors.accent
                                         } else {
-                                            colors.accent_soft
+                                            colors.card
                                         })
                                         .border_1()
-                                        .border_color(colors.border)
+                                        .border_color(if active {
+                                            colors.accent
+                                        } else {
+                                            colors.border
+                                        })
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if busy { colors.muted } else { colors.text })
-                                        .when(!busy, |el| {
-                                            el.cursor_pointer()
-                                                .hover(|s| {
-                                                    s.bg(colors.accent).text_color(colors.accent_fg)
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.store.update(cx, |s, cx| {
-                                                        s.download_auto_java(major, cx);
-                                                    });
-                                                }))
+                                        .text_color(if active {
+                                            colors.accent_fg
+                                        } else {
+                                            colors.text
                                         })
-                                        .child(format!("下载 Java {major}"))
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            if active {
+                                                s.bg(colors.accent_hover)
+                                            } else {
+                                                s.bg(colors.accent_soft)
+                                            }
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.select_jre_major(major, window, cx);
+                                        }))
+                                        .child(format!("Java {major}"))
                                 })),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div().flex_1().min_w(px(195.)).child(
+                                Select::new(&page.jre_version_select)
+                                    .small()
+                                    .placeholder(selected_label)
+                                    .search_placeholder("搜索 Java 版本（如 25、21、17、16、11、8）..."),
+                            ),
+                        )
+                        .child(
+                            div().w(px(190.)).flex_shrink_0().child(
+                                Select::new(&page.jre_mirror_select)
+                                    .small()
+                                    .placeholder(selected_mirror.display_name()),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-dl-jre-selected")
+                                .flex_shrink_0()
+                                .px(px(12.))
+                                .py(px(5.))
+                                .rounded(px(8.))
+                                .bg(if busy { colors.card } else { colors.accent })
+                                .text_color(if busy {
+                                    colors.muted
+                                } else {
+                                    colors.accent_fg
+                                })
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::BOLD)
+                                .when(!busy, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|s| s.bg(colors.accent_hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let major = this.selected_jre_major;
+                                            let mirror = this.selected_jre_mirror;
+                                            this.store.update(cx, |s, cx| {
+                                                s.download_auto_java(major, mirror, cx);
+                                            });
+                                        }))
+                                })
+                                .child(format!("下载 Java {selected_major}")),
                         ),
                 )
                 .when_some(java_download, |this, prog| {
@@ -1497,18 +1706,52 @@ fn render_java_settings_card(
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(8.))
                                     .text_size(px(11.))
                                     .text_color(colors.muted)
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(px(0.))
                                             .flex()
                                             .flex_row()
                                             .items_center()
                                             .gap(px(5.))
                                             .child(loading_spinner(colors.accent))
-                                            .child(prog.stage),
+                                            .child(
+                                                div().truncate().child(prog.stage),
+                                            ),
                                     )
-                                    .child(format!("{}%", prog.percent)),
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(format!("{}%", prog.percent))
+                                            .child(
+                                                div()
+                                                    .id("settings-dl-jre-cancel")
+                                                    .px(px(8.))
+                                                    .py(px(2.))
+                                                    .rounded(px(6.))
+                                                    .bg(colors.card)
+                                                    .border_1()
+                                                    .border_color(colors.border)
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(colors.wattle)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(colors.card_hover))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.store.update(cx, |s, cx| {
+                                                            s.cancel_auto_java_download(cx);
+                                                        });
+                                                    }))
+                                                    .child("取消下载"),
+                                            ),
+                                    ),
                             )
                             .child(
                                 div()
@@ -1526,8 +1769,8 @@ fn render_java_settings_card(
                                     ),
                             ),
                     )
-                }),
-        )
+                })
+        })
         // 自动匹配选项
         .child(
             div()
@@ -1574,75 +1817,249 @@ fn render_java_settings_card(
                         }),
                 ),
         )
-        // 扫描到的本机 Java 列表
-        .children(java_installations.into_iter().enumerate().map(|(i, java)| {
-            let is_selected = manual_java.as_deref() == Some(java.path.as_path());
-            let path_for_click = java.path.clone();
-            div()
-                .id(("settings-java-item", i))
-                .w_full()
-                .px(px(10.))
-                .py(px(7.))
-                .rounded(px(9.))
-                .bg(if is_selected {
-                    colors.accent_soft
-                } else {
-                    colors.sidebar
-                })
-                .border_1()
-                .border_color(if is_selected {
-                    colors.accent
-                } else {
-                    colors.border
-                })
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.store.update(cx, |s, cx| {
-                        s.set_default_java(Some(path_for_click.clone()), cx);
-                    });
-                }))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.))
-                        .child(
+        // 扫描到的本机 Java 列表（超过 5 个时收纳入抽屉，避免设置页过长）
+        .when(!use_java_drawer, |el| {
+            el.children(java_installations.iter().enumerate().map(|(i, java)| {
+                let is_selected = manual_java.as_deref() == Some(java.path.as_path());
+                let path_for_click = java.path.clone();
+                div()
+                    .id(("settings-java-item", i))
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(9.))
+                    .bg(if is_selected {
+                        colors.accent_soft
+                    } else {
+                        colors.sidebar
+                    })
+                    .border_1()
+                    .border_color(if is_selected {
+                        colors.accent
+                    } else {
+                        colors.border
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.store.update(cx, |s, cx| {
+                            s.set_default_java(Some(path_for_click.clone()), cx);
+                        });
+                    }))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors.text)
+                                    .child(format!(
+                                        "Java {} · {}",
+                                        java.major_version,
+                                        java.display_label()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(colors.muted)
+                                    .truncate()
+                                    .child(java.path.display().to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(if is_selected {
+                                colors.text
+                            } else {
+                                colors.muted
+                            })
+                            .child(if is_selected { "已指定" } else { "选用" }),
+                    )
+            }))
+        })
+        .when(use_java_drawer, |el| {
+            let chevron = animated_chevron(
+                ("settings-java-drawer-chevron", page.page_id),
+                IconName::ChevronRight,
+                java_list_expanded,
+                0.25,
+                colors.muted,
+                window,
+                cx,
+            );
+            el.child(
+                div()
+                    .w_full()
+                    .rounded(px(10.))
+                    .bg(colors.sidebar)
+                    .border_1()
+                    .border_color(colors.border)
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("settings-java-drawer-toggle")
+                            .w_full()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(colors.card_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.java_list_expanded = !this.java_list_expanded;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(colors.text)
+                                            .child(format!("已安装的 Java 列表（共 {java_count} 个）")),
+                                    )
+                                    .when_some(selected_java_summary, |col, summary| {
+                                        col.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(colors.muted)
+                                                .truncate()
+                                                .child(summary),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_size(px(11.))
+                                    .text_color(colors.muted)
+                                    .child(if java_list_expanded {
+                                        "收起列表"
+                                    } else {
+                                        "展开列表"
+                                    })
+                                    .child(chevron),
+                            ),
+                    )
+                    .when(java_list_expanded, |drawer| {
+                        drawer.child(
                             div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(colors.text)
-                                .child(format!(
-                                    "Java {} · {}",
-                                    java.major_version,
-                                    java.display_label()
+                                .w_full()
+                                .px(px(8.))
+                                .pb(px(8.))
+                                .pt(px(4.))
+                                .border_t_1()
+                                .border_color(colors.border)
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .children(java_installations.into_iter().enumerate().map(
+                                    |(i, java)| {
+                                        let is_selected =
+                                            manual_java.as_deref() == Some(java.path.as_path());
+                                        let path_for_click = java.path.clone();
+                                        div()
+                                            .id(("settings-java-drawer-item", i))
+                                            .w_full()
+                                            .px(px(10.))
+                                            .py(px(7.))
+                                            .rounded(px(8.))
+                                            .bg(if is_selected {
+                                                colors.accent_soft
+                                            } else {
+                                                colors.card
+                                            })
+                                            .border_1()
+                                            .border_color(if is_selected {
+                                                colors.accent
+                                            } else {
+                                                colors.border
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.store.update(cx, |s, cx| {
+                                                    s.set_default_java(
+                                                        Some(path_for_click.clone()),
+                                                        cx,
+                                                    );
+                                                });
+                                            }))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(1.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(colors.text)
+                                                            .child(format!(
+                                                                "Java {} · {}",
+                                                                java.major_version,
+                                                                java.display_label()
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(colors.muted)
+                                                            .truncate()
+                                                            .child(java.path.display().to_string()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(if is_selected {
+                                                        colors.text
+                                                    } else {
+                                                        colors.muted
+                                                    })
+                                                    .child(if is_selected {
+                                                        "已指定"
+                                                    } else {
+                                                        "选用"
+                                                    }),
+                                            )
+                                    },
                                 )),
                         )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(colors.muted)
-                                .truncate()
-                                .child(java.path.display().to_string()),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(if is_selected {
-                            colors.text
-                        } else {
-                            colors.muted
-                        })
-                        .child(if is_selected { "已指定" } else { "选用" }),
-                )
-        }))
+                    }),
+            )
+        })
         .into_any_element()
 }
 

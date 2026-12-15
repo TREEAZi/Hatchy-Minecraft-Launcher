@@ -27,8 +27,8 @@ smallvec = "1"
 gpui-kit = "=0.9.1"
 tray-icon = "0.21"
 
-# 网络请求（启用 rustls-tls，避免跨平台 OpenSSL 依赖）
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+# 网络请求（启用 rustls-tls、HTTP/2 与 gzip/brotli 压缩，避免跨平台 OpenSSL 依赖）
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "brotli", "json", "stream"] }
 socket2 = "0.5"
 
 # 序列化与配置

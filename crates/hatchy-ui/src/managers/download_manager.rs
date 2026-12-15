@@ -17,7 +17,7 @@ use hatchy_core::loader::{LoaderKind, LoaderVersionOption};
 use hatchy_core::meta::{VersionManifest, VersionSummary, VersionType};
 use hatchy_core::platform::{
     CurseForgeFile, CurseForgeModHit, ModrinthProjectType, ModrinthSearchHit, ModrinthVersion,
-    RestrictedModInfo, builtin_curseforge_api_key, cached_icon_path,
+    RestrictedModInfo, default_icon_cache_dir, runtime_curseforge_fallback_api_key,
 };
 use hatchy_storage::DownloadMirror;
 
@@ -114,7 +114,6 @@ pub enum DownloadSignal {
 /// 下载中心长期业务状态管理器。
 pub struct DownloadManager {
     bridge: CoreBridge,
-    data_dir: PathBuf,
     /// 标题栏胶囊与后台实时下载进度快照
     pub active_download: Option<DownloadTaskSnapshot>,
     /// 当前或最近一次安装任务的长期状态（运行中/暂停/含受限 Mod 清单跨切页保留）
@@ -145,7 +144,9 @@ pub struct DownloadManager {
     pub curseforge_loading: bool,
     pub curseforge_error: Option<String>,
     pub curseforge_mod_detail: Option<CurseForgeModDetailState>,
-    /// 详情页流式拉取递增请求序号（丢弃旧回包）
+    /// 搜索与详情页递增请求序号（丢弃旧回包，避免新旧检索竞态覆盖）
+    mr_search_req_seq: HashMap<ModrinthProjectType, u64>,
+    cf_search_req_seq: u64,
     mr_detail_req_seq: u64,
     cf_detail_req_seq: u64,
     /// 远程模组/资源图标本地磁盘缓存（`url -> 本地图片路径`）
@@ -156,10 +157,9 @@ pub struct DownloadManager {
 impl EventEmitter<DownloadSignal> for DownloadManager {}
 
 impl DownloadManager {
-    pub fn new(bridge: CoreBridge, data_dir: PathBuf) -> Self {
+    pub fn new(bridge: CoreBridge) -> Self {
         Self {
             bridge,
-            data_dir,
             active_download: None,
             install_task: None,
             version_manifest: None,
@@ -183,6 +183,8 @@ impl DownloadManager {
             curseforge_loading: false,
             curseforge_error: None,
             curseforge_mod_detail: None,
+            mr_search_req_seq: HashMap::new(),
+            cf_search_req_seq: 0,
             mr_detail_req_seq: 0,
             cf_detail_req_seq: 0,
             mod_icon_cache: HashMap::new(),
@@ -224,6 +226,8 @@ impl DownloadManager {
         }
         self.install_task = None;
         self.cancel_and_clear_browsing_state();
+        // 后台静默预热 Modrinth 模组/整合包/资源包/光影包热门首页至内存 TTL 缓存（已缓存自动零开销跳过）
+        self.bridge.send(CoreCommand::PrewarmModSearchLists);
         if (self.version_manifest.is_none() && !self.manifest_loading)
             || self.manifest_error.is_some()
         {
@@ -558,7 +562,7 @@ impl DownloadManager {
         }
     }
 
-    /// 发起 Modrinth 首页检索。
+    /// 发起 Modrinth 首页检索（自动递增序号，由后台中止上一次未完成的同类型检索任务）。
     pub fn search_modrinth(
         &mut self,
         project_type: ModrinthProjectType,
@@ -571,6 +575,14 @@ impl DownloadManager {
             ModrinthProjectType::Mod | ModrinthProjectType::Modpack => loader,
             ModrinthProjectType::ResourcePack | ModrinthProjectType::Shader => None,
         };
+        let next_seq = self
+            .mr_search_req_seq
+            .get(&project_type)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1)
+            .max(1);
+        self.mr_search_req_seq.insert(project_type, next_seq);
         let next_epoch = self
             .modrinth_page(project_type)
             .scroll_reset_epoch
@@ -587,6 +599,7 @@ impl DownloadManager {
         self.modrinth_loading = true;
         self.modrinth_error = None;
         self.bridge.send(CoreCommand::SearchModrinth {
+            request_id: next_seq,
             query,
             project_type,
             mc_version,
@@ -615,7 +628,13 @@ impl DownloadManager {
             page.loading_more = true;
             (page.query.clone(), page.mc_version.clone(), page.loader)
         };
+        let request_id = self
+            .mr_search_req_seq
+            .get(&project_type)
+            .copied()
+            .unwrap_or(1);
         self.bridge.send(CoreCommand::SearchModrinth {
+            request_id,
             query,
             project_type,
             mc_version,
@@ -626,7 +645,7 @@ impl DownloadManager {
         cx.notify();
     }
 
-    /// 发起 CurseForge 模组首页检索。
+    /// 发起 CurseForge 模组首页检索（走 MCIM 免 Key 国内高速镜像，无需硬编码 API Key）。
     pub fn search_curseforge(
         &mut self,
         query: String,
@@ -634,15 +653,8 @@ impl DownloadManager {
         loader: Option<LoaderKind>,
         cx: &mut Context<Self>,
     ) {
-        let Some(api_key) = builtin_curseforge_api_key().map(str::to_string) else {
-            self.curseforge_loading = false;
-            self.curseforge_error = Some(
-                "当前构建未配置内置 CurseForge API Key，请切换为 Modrinth 源或联系开发者重新构建"
-                    .to_string(),
-            );
-            cx.notify();
-            return;
-        };
+        self.cf_search_req_seq = self.cf_search_req_seq.wrapping_add(1).max(1);
+        let request_id = self.cf_search_req_seq;
         let next_epoch = self.curseforge_mod_page.scroll_reset_epoch.wrapping_add(1);
         self.curseforge_mod_page = SearchPagination {
             total_hits: 0,
@@ -656,7 +668,8 @@ impl DownloadManager {
         self.curseforge_loading = true;
         self.curseforge_error = None;
         self.bridge.send(CoreCommand::SearchCurseForge {
-            api_key,
+            request_id,
+            api_key: runtime_curseforge_fallback_api_key(),
             query,
             mc_version,
             loader,
@@ -671,9 +684,6 @@ impl DownloadManager {
         if self.curseforge_loading {
             return;
         }
-        let Some(api_key) = builtin_curseforge_api_key().map(str::to_string) else {
-            return;
-        };
         let current_len = self.curseforge_mod_hits.len();
         if self.curseforge_mod_page.loading_more
             || self.curseforge_mod_page.exhausted
@@ -686,7 +696,8 @@ impl DownloadManager {
         let mc_version = self.curseforge_mod_page.mc_version.clone();
         let loader = self.curseforge_mod_page.loader;
         self.bridge.send(CoreCommand::SearchCurseForge {
-            api_key,
+            request_id: self.cf_search_req_seq.max(1),
+            api_key: runtime_curseforge_fallback_api_key(),
             query,
             mc_version,
             loader,
@@ -820,7 +831,7 @@ impl DownloadManager {
         cx.notify();
     }
 
-    /// 打开 CurseForge 模组详情页并启动流式分页拉取。
+    /// 打开 CurseForge 模组详情页并启动流式分页拉取（MCIM 免 Key 主镜像 + 按需官方降级）。
     pub fn open_curseforge_detail(
         &mut self,
         hit: CurseForgeModHit,
@@ -828,9 +839,7 @@ impl DownloadManager {
         preferred_mc_version: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(api_key) = builtin_curseforge_api_key().map(str::to_string) else {
-            return;
-        };
+        let api_key = runtime_curseforge_fallback_api_key().unwrap_or_default();
         let mod_id = hit.id;
         let icon_url = hit.icon_url.clone();
         self.cf_detail_req_seq = self.cf_detail_req_seq.wrapping_add(1);
@@ -902,9 +911,7 @@ impl DownloadManager {
     }
 
     pub fn reload_curseforge_detail(&mut self, cx: &mut Context<Self>) {
-        let Some(api_key) = builtin_curseforge_api_key().map(str::to_string) else {
-            return;
-        };
+        let api_key = runtime_curseforge_fallback_api_key().unwrap_or_default();
         let Some(detail) = &mut self.curseforge_mod_detail else {
             return;
         };
@@ -987,9 +994,9 @@ impl DownloadManager {
         cx.notify();
     }
 
-    /// 将尚未缓存的远程图标 URL 批量排入后台下载队列。
+    /// 将尚未进入内存缓存的远程图标 URL 批量排入后台异步下载与磁盘缓存队列（UI 线程零文件 I/O）。
     pub fn enqueue_remote_icons(&mut self, urls: impl IntoIterator<Item = String>) {
-        let cache_dir = self.data_dir.join("icon-cache");
+        let cache_dir = default_icon_cache_dir();
         let mut to_fetch = Vec::new();
         for url in urls {
             let trimmed = url.trim();
@@ -997,11 +1004,6 @@ impl DownloadManager {
                 || self.mod_icon_cache.contains_key(trimmed)
                 || self.mod_icon_inflight.contains(trimmed)
             {
-                continue;
-            }
-            let existing = cached_icon_path(&cache_dir, trimmed);
-            if existing.is_file() {
-                self.mod_icon_cache.insert(trimmed.to_string(), existing);
                 continue;
             }
             self.mod_icon_inflight.insert(trimmed.to_string());
@@ -1152,12 +1154,21 @@ impl DownloadManager {
 
     pub fn on_modrinth_search_loaded(
         &mut self,
+        request_id: u64,
         project_type: ModrinthProjectType,
         hits: Vec<ModrinthSearchHit>,
         total_hits: usize,
         append: bool,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .mr_search_req_seq
+            .get(&project_type)
+            .copied()
+            .is_some_and(|latest| latest != request_id)
+        {
+            return;
+        }
         if !append {
             self.modrinth_loading = false;
             self.modrinth_error = None;
@@ -1198,11 +1209,20 @@ impl DownloadManager {
 
     pub fn on_modrinth_search_failed(
         &mut self,
+        request_id: u64,
         project_type: ModrinthProjectType,
         error: &str,
         append: bool,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .mr_search_req_seq
+            .get(&project_type)
+            .copied()
+            .is_some_and(|latest| latest != request_id)
+        {
+            return;
+        }
         if append {
             self.modrinth_page_mut(project_type).loading_more = false;
         } else {
@@ -1342,11 +1362,15 @@ impl DownloadManager {
 
     pub fn on_curseforge_search_loaded(
         &mut self,
+        request_id: u64,
         hits: Vec<CurseForgeModHit>,
         total_count: usize,
         append: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.cf_search_req_seq != 0 && self.cf_search_req_seq != request_id {
+            return;
+        }
         if !append {
             self.curseforge_loading = false;
             self.curseforge_error = None;
@@ -1382,10 +1406,14 @@ impl DownloadManager {
 
     pub fn on_curseforge_search_failed(
         &mut self,
+        request_id: u64,
         error: &str,
         append: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.cf_search_req_seq != 0 && self.cf_search_req_seq != request_id {
+            return;
+        }
         if append {
             self.curseforge_mod_page.loading_more = false;
         } else {
@@ -1620,9 +1648,7 @@ impl DownloadManager {
     }
 
     fn sync_curseforge_detail_dependencies(&mut self) {
-        let Some(api_key) = builtin_curseforge_api_key().map(str::to_string) else {
-            return;
-        };
+        let api_key = runtime_curseforge_fallback_api_key();
         let Some(detail) = &mut self.curseforge_mod_detail else {
             return;
         };
@@ -1659,7 +1685,7 @@ impl DownloadManager {
             self.bridge.send(CoreCommand::FetchModDependenciesMeta {
                 source: ModDownloadSource::CurseForge,
                 request_id,
-                api_key: Some(api_key),
+                api_key,
                 dep_ids: missing_ids,
             });
         }

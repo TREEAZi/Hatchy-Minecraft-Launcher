@@ -14,15 +14,16 @@ pub use microsoft::{
     AUTH_CALLBACK_TIMEOUT, AUTH_WORKER_BASE_URL, MicrosoftAuthSession, MicrosoftLocalAuthSession,
     MicrosoftOAuthStartInfo, MicrosoftOAuthToken, MinecraftCapeInfo, MinecraftProfile,
     MinecraftSkinInfo, begin_microsoft_oauth, build_skin_multipart_body, complete_minecraft_auth,
-    download_mojang_texture_bytes, exchange_microsoft_code, explain_xsts_error,
-    fetch_minecraft_profile, fetch_player_avatar_png, format_dashed_uuid,
-    hide_active_minecraft_cape, is_valid_png_file, refresh_microsoft_token,
-    render_avatar_from_skin_png, reset_minecraft_skin, save_avatar_from_skin_bytes,
-    set_active_minecraft_cape, upload_minecraft_skin,
+    complete_minecraft_auth_for_refresh, download_mojang_texture_bytes, exchange_microsoft_code,
+    explain_xsts_error, fetch_minecraft_profile, fetch_player_avatar_png, format_dashed_uuid,
+    hide_active_minecraft_cape, is_http_unauthorized_error, is_valid_png_bytes, is_valid_png_file,
+    refresh_microsoft_token, render_avatar_from_skin_png, reset_minecraft_skin,
+    save_avatar_from_skin_bytes, set_active_minecraft_cape, texture_url_cache_key,
+    upload_minecraft_skin, write_file_atomic,
 };
 pub use skin_3d::{
-    CapeTextureData, MOJANG_MAX_SKIN_BYTES, Skin3dAnimMode, Skin3dCamera, SkinTextureData,
-    SkinVariant3d, convert_rgba_to_bgra_in_place, ensure_official_default_skins,
+    BackEquipmentMode, CapeTextureData, MOJANG_MAX_SKIN_BYTES, Skin3dAnimMode, Skin3dCamera,
+    SkinTextureData, SkinVariant3d, convert_rgba_to_bgra_in_place, ensure_official_default_skins,
     generate_official_default_skin_png, normalize_mojang_upload_skin_png,
     render_cape_card_preview_png, render_skin_3d_rgba, validate_mojang_upload_skin_png,
 };

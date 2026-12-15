@@ -69,6 +69,8 @@ pub enum AppStoreSignal {
     ManagingVersionInvalidated,
     /// 切换到了微软正版账号且当前正在皮肤页时触发刷新
     ActiveAccountChanged { kind: StoredAccountKind },
+    /// Adoptium 全量可下载 Java 主版本清单已更新（供设置页同步全版本下拉选项）
+    AdoptiumReleasesUpdated,
 }
 
 /// 全局核心业务状态与后台任务中枢。
@@ -115,7 +117,7 @@ impl AppStore {
         let (bridge, event_rx) = CoreBridge::start();
         let (state, init_wardrobe, saved_skins) = AppState::load_from_disk();
 
-        let download = cx.new(|_| DownloadManager::new(bridge.clone(), state.data_dir.clone()));
+        let download = cx.new(|_| DownloadManager::new(bridge.clone()));
         let multiplayer = cx.new(|_| MultiplayerManager::new(bridge.clone()));
         let wardrobe = cx.new(|_| WardrobeManager::new(init_wardrobe, saved_skins));
         let servers = cx.new(|_| ServerManager::new(bridge.clone()));
@@ -790,16 +792,25 @@ impl AppStore {
                 self.show_toast(format!("安装「{instance_name}」失败：{ui_err}"), cx);
             }
             CoreEvent::ModrinthSearchLoaded {
+                request_id,
                 project_type,
                 hits,
                 total_hits,
                 append,
             } => {
                 self.download.update(cx, |dl, cx| {
-                    dl.on_modrinth_search_loaded(project_type, hits, total_hits, append, cx);
+                    dl.on_modrinth_search_loaded(
+                        request_id,
+                        project_type,
+                        hits,
+                        total_hits,
+                        append,
+                        cx,
+                    );
                 });
             }
             CoreEvent::ModrinthSearchFailed {
+                request_id,
                 project_type,
                 error,
                 append,
@@ -813,7 +824,7 @@ impl AppStore {
                     },
                 );
                 self.download.update(cx, |dl, cx| {
-                    dl.on_modrinth_search_failed(project_type, &error, append, cx);
+                    dl.on_modrinth_search_failed(request_id, project_type, &error, append, cx);
                 });
             }
             CoreEvent::ModrinthProjectVersionsLoaded {
@@ -890,6 +901,19 @@ impl AppStore {
                         );
                         self.show_toast(brief_ui_error(&err, "自动下载 Java 失败，请稍后重试"), cx);
                     }
+                }
+            }
+            CoreEvent::JavaDownloadCancelled => {
+                self.state.java_download = None;
+                self.state
+                    .push_log(false, "[Java/INFO] 已取消 Adoptium JRE 下载任务".to_string());
+                self.show_toast("已取消 Java 下载", cx);
+            }
+            CoreEvent::AdoptiumReleasesLoaded(catalog) => {
+                if self.state.adoptium_releases != catalog {
+                    self.state.adoptium_releases = catalog;
+                    cx.emit(AppStoreSignal::AdoptiumReleasesUpdated);
+                    cx.notify();
                 }
             }
             CoreEvent::ModrinthModInstalled { title, files } => {
@@ -1010,6 +1034,7 @@ impl AppStore {
                 account,
                 expires_at,
                 skin_url,
+                profile,
                 silent,
             } => {
                 let username = account.username.clone();
@@ -1028,6 +1053,8 @@ impl AppStore {
                     LiveMicrosoftSession {
                         account,
                         expires_at,
+                        cached_profile: Some(profile),
+                        profile_fetched_at: unix_now_secs(),
                     },
                 );
 
@@ -1035,7 +1062,7 @@ impl AppStore {
                     StoredAccount {
                         id: uuid.clone(),
                         username: username.clone(),
-                        uuid,
+                        uuid: uuid.clone(),
                         kind: StoredAccountKind::Microsoft,
                         skin_url,
                         avatar_path: prev_avatar,
@@ -1047,7 +1074,17 @@ impl AppStore {
                 self.state.save_accounts();
                 self.state.ms_login_state = MicrosoftLoginState::Idle;
 
-                let pending_wardrobe = self.wardrobe.update(cx, |w, _| w.pending_action.take());
+                // 仅当挂起的衣柜操作属于刚刚续期成功的这个微软账号时才消费并继续执行（避免多账号串号）
+                let pending_wardrobe = self.wardrobe.update(cx, |w, _| {
+                    if w.pending_action
+                        .as_ref()
+                        .is_some_and(|act| act.uuid() == uuid)
+                    {
+                        w.pending_action.take()
+                    } else {
+                        None
+                    }
+                });
                 if let Some(pending) = pending_wardrobe {
                     self.dispatch_wardrobe_action(pending, cx);
                 }
@@ -1105,16 +1142,29 @@ impl AppStore {
                 );
                 cx.notify();
             }
-            CoreEvent::MsAuthFailed { silent, error } => {
-                self.state.ms_refresh_inflight.clear();
+            CoreEvent::MsAuthFailed {
+                account_uuid,
+                silent,
+                error,
+            } => {
+                if let Some(ref failed_uuid) = account_uuid {
+                    self.state.ms_refresh_inflight.remove(failed_uuid);
+                } else {
+                    self.state.ms_refresh_inflight.clear();
+                }
                 let ui_err = brief_ui_error(&error, "正版登录状态已过期，请重新登录微软账号");
                 if silent {
                     self.state
                         .push_log(true, format!("[Auth/WARN] 微软自动静默续期失败：{error}"));
                     self.wardrobe.update(cx, |w, cx| {
-                        w.on_silent_refresh_failed(ui_err.clone(), cx);
+                        w.on_silent_refresh_failed(account_uuid.as_deref(), ui_err.clone(), cx);
                     });
-                    if self.state.pending_launch_after_refresh {
+                    let matches_active = account_uuid.as_deref().is_none_or(|u| {
+                        self.state
+                            .active_account()
+                            .is_some_and(|acc| acc.uuid == u)
+                    });
+                    if self.state.pending_launch_after_refresh && matches_active {
                         self.state.pending_launch_after_refresh = false;
                         self.state.launch_state = HatchLaunchState::Idle;
                         self.show_toast(ui_err, cx);
@@ -1229,15 +1279,20 @@ impl AppStore {
                 }
             }
             CoreEvent::CurseForgeSearchLoaded {
+                request_id,
                 hits,
                 total_count,
                 append,
             } => {
                 self.download.update(cx, |dl, cx| {
-                    dl.on_curseforge_search_loaded(hits, total_count, append, cx);
+                    dl.on_curseforge_search_loaded(request_id, hits, total_count, append, cx);
                 });
             }
-            CoreEvent::CurseForgeSearchFailed { error, append } => {
+            CoreEvent::CurseForgeSearchFailed {
+                request_id,
+                error,
+                append,
+            } => {
                 self.state.push_log(
                     true,
                     if append {
@@ -1247,7 +1302,7 @@ impl AppStore {
                     },
                 );
                 self.download.update(cx, |dl, cx| {
-                    dl.on_curseforge_search_failed(&error, append, cx);
+                    dl.on_curseforge_search_failed(request_id, &error, append, cx);
                 });
             }
             CoreEvent::CurseForgeFilesLoaded {
@@ -1500,6 +1555,7 @@ impl AppStore {
                 );
             }
             CoreEvent::WardrobeProfileLoaded {
+                request_id,
                 uuid,
                 profile,
                 skin_texture,
@@ -1507,6 +1563,7 @@ impl AppStore {
                 cape_texture,
                 cape_previews,
                 notice,
+                texture_warning,
             } => {
                 if let Some(active_skin) = profile.active_skin()
                     && let Some(acc) = self
@@ -1519,17 +1576,37 @@ impl AppStore {
                     acc.skin_url = Some(active_skin.url.clone());
                     self.state.save_accounts();
                 }
-                self.wardrobe.update(cx, |w, cx| {
+                if let Some(live) = self.state.live_microsoft_sessions.get_mut(&uuid) {
+                    live.cached_profile = Some(profile.clone());
+                    live.profile_fetched_at = unix_now_secs();
+                }
+                let is_active_account = self
+                    .state
+                    .active_account()
+                    .is_some_and(|acc| acc.uuid == uuid);
+                if !is_active_account {
+                    return;
+                }
+                let accepted = self.wardrobe.update(cx, |w, cx| {
                     w.on_profile_loaded(
+                        request_id,
                         uuid,
                         profile,
                         skin_texture,
                         skin_png_bytes,
                         cape_texture,
                         cape_previews,
+                        texture_warning.clone(),
                         cx,
-                    );
+                    )
                 });
+                if !accepted {
+                    return;
+                }
+                if let Some(warn_msg) = texture_warning {
+                    self.state
+                        .push_log(true, format!("[Wardrobe/WARN] {warn_msg}"));
+                }
                 if let Some(msg) = notice {
                     self.state.push_log(false, format!("[Wardrobe/INFO] {msg}"));
                     self.show_toast(msg, cx);
@@ -1537,10 +1614,75 @@ impl AppStore {
                     cx.notify();
                 }
             }
-            CoreEvent::WardrobeActionFailed { uuid: _, error } => {
+            CoreEvent::WardrobeCapePreviewsUpdated {
+                request_id,
+                uuid,
+                cape_previews,
+                failed_count,
+            } => {
+                if self
+                    .state
+                    .active_account()
+                    .is_none_or(|acc| acc.uuid != uuid)
+                {
+                    return;
+                }
+                self.wardrobe.update(cx, |w, cx| {
+                    w.on_cape_previews_updated(request_id, &uuid, cape_previews, failed_count, cx);
+                });
+                if failed_count > 0 {
+                    self.state.push_log(
+                        true,
+                        format!(
+                            "[Wardrobe/WARN] 后台有 {failed_count} 款披风预览图拉取失败，可刷新重试"
+                        ),
+                    );
+                }
+            }
+            CoreEvent::WardrobeActionFailed {
+                request_id,
+                uuid,
+                error,
+                is_unauthorized,
+            } => {
+                if self
+                    .state
+                    .active_account()
+                    .is_none_or(|acc| acc.uuid != uuid)
+                {
+                    return;
+                }
+                // 收到 HTTP 401 且本次操作尚未自动续期重试过时：清除失效会话，触发一次静默续期并自动重放
+                if is_unauthorized {
+                    let retry_action = self.wardrobe.update(cx, |w, _| {
+                        if request_id != w.active_request_id {
+                            return None;
+                        }
+                        if let Some(act) = w.inflight_action.take()
+                            && !act.retried_after_401()
+                            && act.uuid() == uuid
+                        {
+                            return Some(act.into_retried_after_401());
+                        }
+                        None
+                    });
+                    if let Some(action) = retry_action {
+                        self.state.live_microsoft_sessions.remove(&uuid);
+                        self.state.push_log(
+                            true,
+                            "[Wardrobe/WARN] 正版访问令牌已提前失效 (HTTP 401)，正在自动静默续期并重试...".to_string(),
+                        );
+                        self.dispatch_wardrobe_action(action, cx);
+                        return;
+                    }
+                }
                 let ui_err = brief_ui_error(&error, "皮肤或披风同步失败，请稍后重试");
-                self.wardrobe
-                    .update(cx, |w, cx| w.on_action_failed(ui_err.clone(), cx));
+                let accepted = self.wardrobe.update(cx, |w, cx| {
+                    w.on_action_failed(request_id, ui_err.clone(), cx)
+                });
+                if !accepted {
+                    return;
+                }
                 self.state
                     .push_log(true, format!("[Wardrobe/ERROR] 皮肤/披风操作失败：{error}"));
                 self.show_toast(ui_err, cx);
@@ -2905,11 +3047,8 @@ impl AppStore {
         selected_dep_mod_ids: HashSet<u64>,
         cx: &mut Context<Self>,
     ) {
-        let Some(api_key) = hatchy_core::platform::builtin_curseforge_api_key().map(str::to_string)
-        else {
-            self.show_toast("当前构建未配置内置 CurseForge API Key，无法下载", cx);
-            return;
-        };
+        let api_key =
+            hatchy_core::platform::runtime_curseforge_fallback_api_key().unwrap_or_default();
         let mc_hint = group_mc_version
             .filter(|s| !s.trim().is_empty() && s != UNKNOWN_MC_VERSION_GROUP)
             .or(filter_mc_version);
@@ -2995,7 +3134,20 @@ impl AppStore {
         }));
     }
 
-    pub fn download_auto_java(&mut self, major_version: u32, cx: &mut Context<Self>) {
+    /// 后台按需刷新一次 Adoptium 全量可下载 Java 主版本清单。
+    pub fn ensure_adoptium_releases_loaded(&mut self) {
+        if !self.state.adoptium_releases_fetched {
+            self.state.adoptium_releases_fetched = true;
+            self.bridge.send(CoreCommand::FetchAdoptiumReleases);
+        }
+    }
+
+    pub fn download_auto_java(
+        &mut self,
+        major_version: u32,
+        mirror: hatchy_core::java::AdoptiumMirrorSource,
+        cx: &mut Context<Self>,
+    ) {
         if self.state.java_download.is_some() {
             self.show_toast("当前已有 Java 下载任务进行中，请稍候", cx);
             return;
@@ -3003,17 +3155,36 @@ impl AppStore {
         let runtimes_dir = self.state.data_dir.join("runtimes");
         self.state.java_download = Some(JavaDownloadProgress {
             major: major_version,
-            stage: format!("正在准备下载 Adoptium Java {major_version}..."),
+            stage: format!(
+                "正在准备从{}下载 Java {major_version}...",
+                mirror.display_name()
+            ),
             percent: 2,
         });
         self.bridge.send(CoreCommand::DownloadAutoJava {
             major_version,
+            mirror,
             runtimes_dir,
         });
         self.show_toast(
-            format!("开始自动下载 Adoptium Temurin Java {major_version} JRE"),
+            format!(
+                "开始从{}下载 Java {major_version}",
+                mirror.display_name()
+            ),
             cx,
         );
+    }
+
+    /// 取消当前正在进行的 Adoptium JRE 下载任务。
+    pub fn cancel_auto_java_download(&mut self, cx: &mut Context<Self>) {
+        if self.state.java_download.is_none() {
+            return;
+        }
+        self.bridge.send(CoreCommand::CancelAutoJavaDownload);
+        if let Some(prog) = &mut self.state.java_download {
+            prog.stage = "正在取消下载...".to_string();
+        }
+        self.show_toast("正在取消 Java 下载...", cx);
     }
 
     pub fn modpack_install_blocker(&self, cx: &gpui_kit::App) -> Option<String> {
@@ -3902,17 +4073,19 @@ impl AppStore {
         action: PendingWardrobeAction,
         cx: &mut Context<Self>,
     ) {
-        let uuid = match &action {
-            PendingWardrobeAction::FetchProfile { uuid }
-            | PendingWardrobeAction::UploadSkin { uuid, .. }
-            | PendingWardrobeAction::SetCape { uuid, .. } => uuid.clone(),
-        };
-        let access_token = self
+        let uuid = action.uuid().to_string();
+        let (access_token, fresh_profile) = match self
             .state
             .live_microsoft_sessions
             .get(&uuid)
             .filter(|s| !s.needs_refresh())
-            .map(|s| s.account.access_token.clone());
+        {
+            Some(session) => (
+                Some(session.account.access_token.clone()),
+                session.fresh_profile(),
+            ),
+            None => (None, None),
+        };
 
         let Some(token) = access_token else {
             self.wardrobe.update(cx, |w, cx| {
@@ -3922,6 +4095,7 @@ impl AppStore {
                 }
                 w.state.error = None;
                 w.pending_action = Some(action);
+                w.inflight_action = None;
                 cx.notify();
             });
             self.request_ms_silent_refresh(uuid);
@@ -3930,20 +4104,28 @@ impl AppStore {
 
         let cache_dir = self.state.wardrobe_cache_dir();
         let avatars_dir = self.state.avatars_dir();
-        self.wardrobe.update(cx, |w, cx| {
+        let request_id = self.wardrobe.update(cx, |w, cx| {
+            let rid = w.next_request_id();
             w.state.error = None;
+            w.inflight_action = Some(action.clone());
             match &action {
                 PendingWardrobeAction::FetchProfile { .. } => w.state.loading = true,
                 _ => w.state.busy = true,
             }
             cx.notify();
+            rid
         });
 
         match action {
-            PendingWardrobeAction::FetchProfile { uuid } => {
+            PendingWardrobeAction::FetchProfile {
+                uuid, force_remote, ..
+            } => {
+                let prefetched_profile = if force_remote { None } else { fresh_profile };
                 self.bridge.send(CoreCommand::FetchWardrobeProfile {
+                    request_id,
                     uuid,
                     access_token: token,
+                    prefetched_profile,
                     avatars_dir,
                     cache_dir,
                 });
@@ -3953,8 +4135,10 @@ impl AppStore {
                 variant,
                 png_bytes,
                 filename,
+                ..
             } => {
                 self.bridge.send(CoreCommand::UploadMinecraftSkin {
+                    request_id,
                     uuid,
                     access_token: token,
                     variant: variant.as_api_str().to_string(),
@@ -3964,8 +4148,9 @@ impl AppStore {
                     cache_dir,
                 });
             }
-            PendingWardrobeAction::SetCape { uuid, cape_id } => {
+            PendingWardrobeAction::SetCape { uuid, cape_id, .. } => {
                 self.bridge.send(CoreCommand::SetMinecraftCape {
+                    request_id,
                     uuid,
                     access_token: token,
                     cape_id,
@@ -3975,7 +4160,14 @@ impl AppStore {
         }
     }
 
-    pub fn refresh_wardrobe_profile(&mut self, cx: &mut Context<Self>) {
+    /// 拉取或刷新当前微软正版账号的皮肤与披风档案。
+    ///
+    /// - `force_remote = false`（自动进入/切号）：允许复用 30 秒内刚在静默续期拿到的官方档案，省去重复请求；
+    /// - `force_remote = true`（用户手动点击刷新）：忽略缓存，强制向 Mojang 拉取最新档案。
+    pub fn refresh_wardrobe_profile(&mut self, force_remote: bool, cx: &mut Context<Self>) {
+        if self.wardrobe.read(cx).is_busy() {
+            return;
+        }
         let Some(acc) = self.state.active_account() else {
             return;
         };
@@ -3983,7 +4175,14 @@ impl AppStore {
             return;
         }
         let uuid = acc.uuid.clone();
-        self.dispatch_wardrobe_action(PendingWardrobeAction::FetchProfile { uuid }, cx);
+        self.dispatch_wardrobe_action(
+            PendingWardrobeAction::FetchProfile {
+                uuid,
+                force_remote,
+                retried_after_401: false,
+            },
+            cx,
+        );
     }
 
     pub fn sync_current_wardrobe_to_cloud(&mut self, cx: &mut Context<Self>) {
@@ -4028,6 +4227,7 @@ impl AppStore {
                 variant,
                 png_bytes: normalized,
                 filename,
+                retried_after_401: false,
             },
             cx,
         );
@@ -4041,7 +4241,14 @@ impl AppStore {
             return;
         }
         let uuid = acc.uuid.clone();
-        self.dispatch_wardrobe_action(PendingWardrobeAction::SetCape { uuid, cape_id }, cx);
+        self.dispatch_wardrobe_action(
+            PendingWardrobeAction::SetCape {
+                uuid,
+                cape_id,
+                retried_after_401: false,
+            },
+            cx,
+        );
     }
 
     pub fn import_skin_to_library(&mut self, cx: &mut Context<Self>) {

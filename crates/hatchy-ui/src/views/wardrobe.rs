@@ -39,18 +39,19 @@ impl WardrobePage {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // 初始化分流：若正在同步云端档案或上传皮肤则仅绑定展示；若空闲且账号变化则自动拉取云端档案
+        // 初始化分流：若正在同步云端档案或上传皮肤则仅绑定展示；若空闲且账号变化或上次纹理不完整则自动拉取
         let should_fetch = {
             let wm = wardrobe.read(cx);
             let s = store.read(cx);
             !wm.is_busy()
                 && s.state.active_account().is_some_and(|acc| {
                     acc.kind == StoredAccountKind::Microsoft
-                        && wm.state.account_uuid.as_deref() != Some(acc.uuid.as_str())
+                        && (wm.state.account_uuid.as_deref() != Some(acc.uuid.as_str())
+                            || !wm.state.profile_complete)
                 })
         };
         if should_fetch {
-            store.update(cx, |s, cx| s.refresh_wardrobe_profile(cx));
+            store.update(cx, |s, cx| s.refresh_wardrobe_profile(false, cx));
         }
 
         let s1 = cx.observe(&store, |_, _, cx| cx.notify());
@@ -166,43 +167,49 @@ fn render_wardrobe_view(
 
     // 顶部右侧主快捷动作按钮
     let header_action: AnyElement = match acc_kind {
-        StoredAccountKind::Microsoft => div()
-            .id("wardrobe-refresh-btn")
-            .px(px(12.))
-            .h(px(34.))
-            .rounded(px(9.))
-            .bg(colors.card)
-            .border_1()
-            .border_color(colors.border)
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.))
-            .text_size(px(12.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(colors.text)
-            .cursor_pointer()
-            .hover(|s| s.bg(colors.card_hover))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.store
-                    .update(cx, |s, cx| s.refresh_wardrobe_profile(cx));
-            }))
-            .child(if wardrobe_loading || wardrobe_busy {
-                loading_spinner(colors.beak)
-            } else {
-                Icon::new(IconName::RefreshCw)
-                    .xsmall()
-                    .text_color(colors.muted)
-                    .into_any_element()
-            })
-            .child(if wardrobe_loading {
-                "正在同步档案..."
-            } else if wardrobe_busy {
-                "正在同步云端..."
-            } else {
-                "刷新云端档案"
-            })
-            .into_any_element(),
+        StoredAccountKind::Microsoft => {
+            let refresh_busy = wardrobe_loading || wardrobe_busy;
+            div()
+                .id("wardrobe-refresh-btn")
+                .px(px(12.))
+                .h(px(34.))
+                .rounded(px(9.))
+                .bg(colors.card)
+                .border_1()
+                .border_color(colors.border)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(colors.text)
+                .when(!refresh_busy, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(colors.card_hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.store
+                                .update(cx, |s, cx| s.refresh_wardrobe_profile(true, cx));
+                        }))
+                })
+                .when(refresh_busy, |el| el.opacity(0.65))
+                .child(if refresh_busy {
+                    loading_spinner(colors.beak)
+                } else {
+                    Icon::new(IconName::RefreshCw)
+                        .xsmall()
+                        .text_color(colors.muted)
+                        .into_any_element()
+                })
+                .child(if wardrobe_loading {
+                    "正在同步档案..."
+                } else if wardrobe_busy {
+                    "正在同步云端..."
+                } else {
+                    "刷新云端档案"
+                })
+                .into_any_element()
+        }
         StoredAccountKind::AuthlibInjector => {
             let web_url = active_acc
                 .as_ref()
@@ -609,7 +616,8 @@ fn render_skin_manage_card(
                             .cursor_pointer()
                             .hover(|s| s.bg(colors.card_hover))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.store.update(cx, |s, cx| s.refresh_wardrobe_profile(cx));
+                                this.store
+                                    .update(cx, |s, cx| s.refresh_wardrobe_profile(true, cx));
                             }))
                             .child("恢复云端皮肤"),
                     )

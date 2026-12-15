@@ -13,7 +13,9 @@ use hatchy_core::instance::{
     ResourceLinkStatus, ScannedVersion, SharedResourceKind, VersionSettings, default_minecraft_dir,
     detect_default_minecraft_dirs, inspect_resource_link, scan_game_dir_versions,
 };
-use hatchy_core::java::{JavaInstallation, required_java_major, select_best_java};
+use hatchy_core::java::{
+    AdoptiumReleaseCatalog, JavaInstallation, required_java_major, select_best_java,
+};
 use hatchy_core::launch::CrashDiagnosis;
 use hatchy_core::loader::{LoaderKind, LoaderVersionOption};
 use hatchy_core::platform::{
@@ -78,22 +80,82 @@ pub enum MultiplayerSetupTab {
     Join,
 }
 
-/// 当用户在「皮肤与披风」页触发云端操作但正版令牌待续期时，暂存挂起动作以便续期后自动执行。
+/// 当用户在「皮肤与披风」页触发云端操作但正版令牌待续期（或 401 自动恢复）时，暂存挂起动作以便续期后自动执行。
 #[derive(Debug, Clone)]
 pub enum PendingWardrobeAction {
     FetchProfile {
         uuid: String,
+        /// `true` 表示强制联网刷新 Mojang 档案；`false` 允许复用刚续期拉回的新鲜档案
+        force_remote: bool,
+        /// 是否已因 HTTP 401 触发过一次静默续期重试（防死循环）
+        retried_after_401: bool,
     },
     UploadSkin {
         uuid: String,
         variant: SkinModelVariant,
         png_bytes: Vec<u8>,
         filename: String,
+        retried_after_401: bool,
     },
     SetCape {
         uuid: String,
         cape_id: Option<String>,
+        retried_after_401: bool,
     },
+}
+
+impl PendingWardrobeAction {
+    pub fn uuid(&self) -> &str {
+        match self {
+            Self::FetchProfile { uuid, .. }
+            | Self::UploadSkin { uuid, .. }
+            | Self::SetCape { uuid, .. } => uuid.as_str(),
+        }
+    }
+
+    pub fn retried_after_401(&self) -> bool {
+        match self {
+            Self::FetchProfile {
+                retried_after_401, ..
+            }
+            | Self::UploadSkin {
+                retried_after_401, ..
+            }
+            | Self::SetCape {
+                retried_after_401, ..
+            } => *retried_after_401,
+        }
+    }
+
+    pub fn into_retried_after_401(self) -> Self {
+        match self {
+            Self::FetchProfile {
+                uuid, force_remote, ..
+            } => Self::FetchProfile {
+                uuid,
+                force_remote,
+                retried_after_401: true,
+            },
+            Self::UploadSkin {
+                uuid,
+                variant,
+                png_bytes,
+                filename,
+                ..
+            } => Self::UploadSkin {
+                uuid,
+                variant,
+                png_bytes,
+                filename,
+                retried_after_401: true,
+            },
+            Self::SetCape { uuid, cape_id, .. } => Self::SetCape {
+                uuid,
+                cape_id,
+                retried_after_401: true,
+            },
+        }
+    }
 }
 
 /// 3D 皮肤与披风管理页运行时状态。
@@ -101,13 +163,15 @@ pub enum PendingWardrobeAction {
 pub struct WardrobeState {
     /// 当前已加载云端档案对应的微软账号 UUID
     pub account_uuid: Option<String>,
+    /// 本次档案及关键纹理（当前皮肤与激活披风）是否已完整就绪；部分纹理下载失败时为 `false` 以便切页自动补拉
+    pub profile_complete: bool,
     /// Mojang 官方档案（包含当前激活皮肤与所有已拥有披风）
     pub profile: Option<MinecraftProfile>,
     /// 是否正在拉取云端档案
     pub loading: bool,
     /// 是否正在执行皮肤同步或披风切换
     pub busy: bool,
-    /// 最近一次拉取或修改的错误信息
+    /// 最近一次拉取或修改的错误/告警提示
     pub error: Option<String>,
     /// 当前在 3D 舞台中展示的皮肤纹理
     pub skin_texture: Arc<SkinTextureData>,
@@ -133,6 +197,7 @@ impl Default for WardrobeState {
         let default_png = default_tex.to_png_bytes().ok();
         Self {
             account_uuid: None,
+            profile_complete: false,
             profile: None,
             loading: false,
             busy: false,
@@ -390,17 +455,30 @@ pub enum MicrosoftLoginState {
     Error(String),
 }
 
-/// 内存中已续期的微软正版会话（带过期时间戳，到期自动静默续期）。
+/// 内存中已续期的微软正版会话（带过期时间戳与最近一次认证同步拉回的官方档案）。
 #[derive(Debug, Clone)]
 pub struct LiveMicrosoftSession {
     pub account: Account,
     pub expires_at: i64,
+    /// 登录或静默续期同步拉回的完整 Mojang 档案（供衣柜页首次进入直接复用，避免连续双打 Profile 接口）
+    pub cached_profile: Option<MinecraftProfile>,
+    /// `cached_profile` 拉取时的 Unix 秒时间戳
+    pub profile_fetched_at: i64,
 }
 
 impl LiveMicrosoftSession {
     /// 距离过期不足 5 分钟则视为需要自动静默续期。
     pub fn needs_refresh(&self) -> bool {
         unix_now_secs().saturating_add(300) >= self.expires_at
+    }
+
+    /// 若 `cached_profile` 是在最近 30 秒内新鲜拉取的，则返回其克隆供衣柜页复用。
+    pub fn fresh_profile(&self) -> Option<MinecraftProfile> {
+        if unix_now_secs().saturating_sub(self.profile_fetched_at) <= 30 {
+            self.cached_profile.clone()
+        } else {
+            None
+        }
     }
 }
 
@@ -548,6 +626,10 @@ pub struct AppState {
     pub testing_proxy: bool,
     /// Adoptium 自动下载 JRE 实时进度
     pub java_download: Option<JavaDownloadProgress>,
+    /// Adoptium 全量可下载 Java 主版本清单（冷启动内置全版本兜底，进设置页后联网自动刷新）
+    pub adoptium_releases: AdoptiumReleaseCatalog,
+    /// 是否已发起过 Adoptium 全版本清单联网刷新
+    pub adoptium_releases_fetched: bool,
     /// 最近一次游戏异常退出的自动崩溃诊断结论
     pub last_crash_diagnosis: Option<CrashDiagnosis>,
     /// 当前破壳启动状态
@@ -796,6 +878,8 @@ impl AppState {
             pending_launch_after_refresh: false,
             testing_proxy: false,
             java_download: None,
+            adoptium_releases: AdoptiumReleaseCatalog::builtin_default(),
+            adoptium_releases_fetched: false,
             last_crash_diagnosis: None,
             launch_state: HatchLaunchState::Idle,
             java_installations: Vec::new(),

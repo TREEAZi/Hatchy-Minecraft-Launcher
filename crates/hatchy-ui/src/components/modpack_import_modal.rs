@@ -14,7 +14,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use hatchy_core::loader::LoaderKind;
-use hatchy_core::platform::{ModpackFormat, builtin_curseforge_api_key};
+use hatchy_core::platform::ModpackFormat;
 
 use crate::app::HatchyApp;
 use crate::components::motion::{loading_spinner, modal_presence};
@@ -90,9 +90,7 @@ pub fn render_modpack_import_modal(
             .as_deref()
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
-    let missing_cf_key =
-        preview.curseforge_files_count > 0 && builtin_curseforge_api_key().is_none();
-    let can_confirm = mc_ver_ready && loader_ver_ready && !missing_cf_key;
+    let can_confirm = mc_ver_ready && loader_ver_ready;
 
     let runtime_summary = {
         let mc_text = modal.selected_mc_version.as_deref().unwrap_or("未自动识别");
@@ -593,19 +591,6 @@ pub fn render_modpack_import_modal(
                                         }),
                                 )
                                 // 2c. 警告与关键提示区
-                                .when(missing_cf_key, |el| {
-                                    el.child(
-                                        div()
-                                            .p(px(10.))
-                                            .rounded(px(10.))
-                                            .bg(colors.sidebar)
-                                            .border_1()
-                                            .border_color(colors.wattle)
-                                            .text_size(px(11.5))
-                                            .text_color(colors.wattle)
-                                            .child("当前构建未内置 CurseForge API Key，无法自动解析该 CurseForge 整合包中的远程 Mod。"),
-                                    )
-                                })
                                 .when(!warnings.is_empty(), |el| {
                                     el.child(
                                         div()
@@ -648,8 +633,6 @@ pub fn render_modpack_import_modal(
                                     "请先选择目标 Minecraft 版本"
                                 } else if !loader_ver_ready {
                                     "请先选择 Mod 加载器版本号"
-                                } else if missing_cf_key {
-                                    "缺少内置 CurseForge API Key"
                                 } else {
                                     "确认后将自动安装核心、下载 Mod 并解压配置"
                                 }),

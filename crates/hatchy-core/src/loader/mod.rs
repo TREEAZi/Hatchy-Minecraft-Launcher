@@ -16,7 +16,7 @@ use crate::download::source::DownloadSource;
 use crate::error::{CoreError, Result};
 
 /// 支持的模组加载器类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoaderKind {
     /// 纯净原版

@@ -23,8 +23,8 @@ use gpui_kit::{
     StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use hatchy_core::auth::{
-    CapeTextureData, Skin3dAnimMode, Skin3dCamera, SkinTextureData, SkinVariant3d,
-    convert_rgba_to_bgra_in_place, render_skin_3d_rgba,
+    BackEquipmentMode, CapeTextureData, Skin3dAnimMode, Skin3dCamera, SkinTextureData,
+    SkinVariant3d, convert_rgba_to_bgra_in_place, render_skin_3d_rgba,
 };
 use hatchy_storage::SkinModelVariant;
 
@@ -41,6 +41,7 @@ struct Skin3dFrameKey {
     out_h: u32,
     texture_epoch: u64,
     has_cape: bool,
+    back_mode: BackEquipmentMode,
     variant: SkinVariant3d,
     show_outer_layer: bool,
     anim_mode: Skin3dAnimMode,
@@ -61,6 +62,8 @@ struct Skin3dViewerInner {
     /// 拖拽松手后的角速度惯性（rad/s）
     vel_yaw: f32,
     show_outer_layer: bool,
+    /// 背部装备形态预览（披风 / 鞘翅 / 隐藏）
+    back_mode: BackEquipmentMode,
     anim_mode: Skin3dAnimMode,
     anim_time_secs: f32,
     last_frame: Option<Instant>,
@@ -82,6 +85,7 @@ impl Default for Skin3dViewerInner {
             target_zoom: None,
             vel_yaw: 0.0,
             show_outer_layer: cam.show_outer_layer,
+            back_mode: cam.back_mode,
             anim_mode: cam.anim_mode,
             anim_time_secs: 0.0,
             last_frame: None,
@@ -114,6 +118,23 @@ impl Skin3dViewerController {
     pub fn toggle_outer_layer(&self) {
         let mut s = self.inner.borrow_mut();
         s.show_outer_layer = !s.show_outer_layer;
+    }
+
+    /// 切换背部装备预览形态（披风 / 鞘翅 / 隐藏）；切至披风或鞘翅且正处于正面视角时自动转至背面预览。
+    pub fn set_back_mode(&self, mode: BackEquipmentMode) {
+        let mut s = self.inner.borrow_mut();
+        let changed = s.back_mode != mode;
+        s.back_mode = mode;
+        if changed && mode != BackEquipmentMode::None && s.yaw_rad.abs() < PI * 0.5 {
+            s.vel_yaw = 0.0;
+            s.target_yaw = Some(shortest_angle_target(s.yaw_rad, PI - 0.30));
+            s.target_pitch = Some(0.14);
+            s.last_frame = Some(Instant::now());
+        }
+    }
+
+    pub fn back_mode(&self) -> BackEquipmentMode {
+        self.inner.borrow().back_mode
     }
 
     /// 平滑旋转至正面微侧视角（最佳展示皮肤正面）。
@@ -316,6 +337,7 @@ impl Skin3dViewerController {
             out_h,
             texture_epoch,
             has_cape: cape.is_some(),
+            back_mode: s.back_mode,
             variant,
             show_outer_layer: s.show_outer_layer,
             anim_mode: active_anim_mode,
@@ -340,6 +362,7 @@ impl Skin3dViewerController {
             pitch_rad: s.pitch_rad,
             zoom: s.zoom,
             show_outer_layer: s.show_outer_layer,
+            back_mode: s.back_mode,
             anim_mode: active_anim_mode,
             anim_time_secs: s.anim_time_secs,
         };
@@ -404,6 +427,7 @@ pub fn render_skin_viewer_3d_card(
 
     let anim_mode = page.skin_viewer.anim_mode();
     let show_outer = page.skin_viewer.show_outer_layer();
+    let back_mode = page.skin_viewer.back_mode();
     let anim_idx = match anim_mode {
         Skin3dAnimMode::Idle => 0,
         Skin3dAnimMode::Walk => 1,
@@ -426,27 +450,69 @@ pub fn render_skin_viewer_3d_card(
     })
     .collect();
 
+    let seg_style = SegmentedStyle {
+        pad_px: 3.0,
+        gap_px: 3.0,
+        item_height_px: 26.0,
+        text_size_px: 11.5,
+        outer_radius_px: 9.0,
+        pill_radius_px: 7.0,
+        track_bg: colors.sidebar,
+        border_color: colors.border,
+        pill_bg: colors.accent,
+        active_text: colors.accent_fg,
+        inactive_text: colors.muted,
+        hover_text: colors.text,
+    };
+
     let anim_bar = sliding_segmented_bar(
         "skin3d-anim-seg",
         anim_idx,
         anim_items,
-        SegmentedStyle {
-            pad_px: 3.0,
-            gap_px: 3.0,
-            item_height_px: 26.0,
-            text_size_px: 11.5,
-            outer_radius_px: 9.0,
-            pill_radius_px: 7.0,
-            track_bg: colors.sidebar,
-            border_color: colors.border,
-            pill_bg: colors.accent,
-            active_text: colors.accent_fg,
-            inactive_text: colors.muted,
-            hover_text: colors.text,
-        },
+        seg_style,
         window,
         cx,
     );
+
+    let back_idx = match back_mode {
+        BackEquipmentMode::Cape => 0,
+        BackEquipmentMode::Elytra => 1,
+        BackEquipmentMode::None => 2,
+    };
+    let back_items = [
+        ("skin3d-back-cape", "披风", 62.0, BackEquipmentMode::Cape),
+        ("skin3d-back-elytra", "鞘翅", 62.0, BackEquipmentMode::Elytra),
+        ("skin3d-back-none", "隐藏", 56.0, BackEquipmentMode::None),
+    ]
+    .into_iter()
+    .map(|(id, label, width_px, mode)| SegmentedItem {
+        id,
+        label,
+        width_px,
+        on_click: Box::new(cx.listener(move |this, _, _, cx| {
+            this.skin_viewer.set_back_mode(mode);
+            cx.notify();
+        })),
+    })
+    .collect();
+
+    let back_mode_bar = sliding_segmented_bar(
+        "skin3d-back-mode-seg",
+        back_idx,
+        back_items,
+        seg_style,
+        window,
+        cx,
+    );
+
+    let back_badge: Option<String> = match back_mode {
+        BackEquipmentMode::Cape => active_cape_alias.map(|alias| format!("披风 · {alias}")),
+        BackEquipmentMode::Elytra => Some(match active_cape_alias {
+            Some(alias) => format!("鞘翅 · {alias}"),
+            None => "鞘翅 · 默认".to_string(),
+        }),
+        BackEquipmentMode::None => None,
+    };
 
     let drag_listener = Skin3dGlobalDragListener {
         controller: page.skin_viewer.clone(),
@@ -488,7 +554,7 @@ pub fn render_skin_viewer_3d_card(
                                 .text_color(colors.text)
                                 .child(selected_variant.display_zh()),
                         )
-                        .when_some(active_cape_alias, |el, alias| {
+                        .when_some(back_badge, |el, badge| {
                             el.child(
                                 div()
                                     .px(px(8.))
@@ -499,7 +565,7 @@ pub fn render_skin_viewer_3d_card(
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(colors.mint)
                                     .truncate()
-                                    .child(format!("披风 · {alias}")),
+                                    .child(badge),
                             )
                         }),
                 )
@@ -625,6 +691,23 @@ pub fn render_skin_viewer_3d_card(
                                 .child("外层装饰"),
                         ),
                 ),
+        )
+        // 背部形态切换行：披风 / 鞘翅 / 隐藏
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.muted)
+                        .child("背部形态"),
+                )
+                .child(back_mode_bar),
         )
         // 视角快捷按钮行：正面 / 背面（看披风） / 重置视角
         .child(

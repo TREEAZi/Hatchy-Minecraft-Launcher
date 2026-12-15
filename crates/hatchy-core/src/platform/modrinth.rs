@@ -13,11 +13,15 @@ use crate::error::{CoreError, Result};
 use crate::instance::ModFileEntry;
 use crate::loader::LoaderKind;
 use crate::platform::mcmod::{McmodDatabase, extract_zh_prefix, format_mod_filename_with_zh};
+use crate::platform::mod_search::{
+    ModSearchPlatform, execute_hedged_request, fetch_json_get, global_mod_search_service,
+};
+use crate::platform::rewrite_asset_url_to_mcim;
 
 const MODRINTH_API_BASE: &str = "https://api.modrinth.com/v2";
 
 /// Modrinth 资源项目类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModrinthProjectType {
     Mod,
     Modpack,
@@ -63,14 +67,6 @@ pub struct ModrinthSearchHit {
     pub versions: Vec<String>,
     #[serde(default)]
     pub icon_url: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SearchResponse {
-    #[serde(default)]
-    hits: Vec<ModrinthSearchHit>,
-    #[serde(default)]
-    total_hits: usize,
 }
 
 /// Modrinth 单个版本发布条目。
@@ -125,7 +121,8 @@ impl ModrinthVersion {
     }
 }
 
-/// 在 Modrinth 分页搜索模组或资源（支持按 Minecraft 版本、加载器与偏移量分页），返回 `(本页条目, 总匹配数)`。
+/// 在 Modrinth 分页搜索模组或资源（经由 `ModSearchService` 优先走 MCIM 国内高速镜像 + 800ms 阶梯竞速官方源 + 内存 TTL 缓存），
+/// 返回 `(本页条目, 总匹配数)`。
 #[allow(clippy::too_many_arguments)]
 pub async fn search_modrinth_page(
     client: &reqwest::Client,
@@ -136,38 +133,11 @@ pub async fn search_modrinth_page(
     offset: usize,
     limit: usize,
 ) -> Result<(Vec<ModrinthSearchHit>, usize)> {
-    let mut facets: Vec<Vec<String>> =
-        vec![vec![format!("project_type:{}", project_type.as_str())]];
-
-    if let Some(ver) = mc_version.map(str::trim).filter(|s| !s.is_empty()) {
-        facets.push(vec![format!("versions:{ver}")]);
-    }
-    if let Some(l) = loader
-        && l != LoaderKind::Vanilla
-    {
-        facets.push(vec![format!("categories:{}", l.slug())]);
-    }
-
-    let facets_json = serde_json::to_string(&facets)?;
-    let offset_str = offset.to_string();
-    let limit_str = limit.clamp(1, 50).to_string();
-    let url = format!("{MODRINTH_API_BASE}/search");
-    debug!(query, offset, facets = %facets_json, "正在请求 Modrinth 分页搜索接口");
-
-    let resp = client
-        .get(&url)
-        .query(&[
-            ("query", query.trim()),
-            ("facets", facets_json.as_str()),
-            ("offset", offset_str.as_str()),
-            ("limit", limit_str.as_str()),
-        ])
-        .send()
-        .await?
-        .error_for_status()?;
-
-    let parsed: SearchResponse = resp.json().await?;
-    Ok((parsed.hits, parsed.total_hits))
+    let (hits, total_hits, origin) = global_mod_search_service()
+        .search_modrinth_page(client, query, project_type, mc_version, loader, offset, limit)
+        .await?;
+    debug!(query, offset, total_hits, ?origin, "Modrinth 分页搜索完成");
+    Ok((hits, total_hits))
 }
 
 /// 在 Modrinth 搜索模组或整合包（支持按 Minecraft 版本与加载器自动过滤）。
@@ -184,15 +154,18 @@ pub async fn search_modrinth(
     Ok(hits)
 }
 
-/// 查询指定 Modrinth 项目适配多个游戏版本（可选）与加载器（可选）的发布版本列表。
+/// 查询指定 Modrinth 项目适配多个游戏版本（可选）与加载器（可选）的发布版本列表（MCIM 主镜像 + 800ms 阶梯竞速官方源）。
 pub async fn list_project_versions_filtered(
     client: &reqwest::Client,
     project_id: &str,
     game_versions: &[String],
     loader: Option<LoaderKind>,
 ) -> Result<Vec<ModrinthVersion>> {
-    let url = format!("{MODRINTH_API_BASE}/project/{project_id}/version");
-    let mut query_pairs: Vec<(&str, String)> = Vec::new();
+    let svc = global_mod_search_service();
+    let path = format!("project/{project_id}/version");
+    let primary_url = svc.endpoints().modrinth_url(true, &path);
+    let fallback_url = svc.endpoints().modrinth_url(false, &path);
+    let mut query_pairs: Vec<(String, String)> = Vec::new();
 
     let clean_vers: Vec<&str> = game_versions
         .iter()
@@ -200,22 +173,25 @@ pub async fn list_project_versions_filtered(
         .filter(|s| !s.is_empty())
         .collect();
     if !clean_vers.is_empty() {
-        query_pairs.push(("game_versions", serde_json::to_string(&clean_vers)?));
+        query_pairs.push((
+            "game_versions".to_string(),
+            serde_json::to_string(&clean_vers)?,
+        ));
     }
     if let Some(l) = loader
         && l != LoaderKind::Vanilla
     {
-        query_pairs.push(("loaders", serde_json::to_string(&[l.slug()])?));
+        query_pairs.push(("loaders".to_string(), serde_json::to_string(&[l.slug()])?));
     }
 
-    let resp = client
-        .get(&url)
-        .query(&query_pairs)
-        .send()
-        .await?
-        .error_for_status()?;
-
-    let versions: Vec<ModrinthVersion> = resp.json().await?;
+    let delay = svc.effective_hedge_delay(ModSearchPlatform::Modrinth);
+    let (versions, winner) = execute_hedged_request(
+        fetch_json_get::<Vec<ModrinthVersion>>(client, &primary_url, &query_pairs, None),
+        Some(|| fetch_json_get::<Vec<ModrinthVersion>>(client, &fallback_url, &query_pairs, None)),
+        delay,
+    )
+    .await?;
+    svc.record_hedge_winner(ModSearchPlatform::Modrinth, winner);
     Ok(versions)
 }
 
@@ -234,14 +210,25 @@ pub async fn list_project_versions(
     list_project_versions_filtered(client, project_id, &vers, loader).await
 }
 
-/// 拉取单个 Modrinth 精确版本详情。
+/// 拉取单个 Modrinth 精确版本详情（MCIM 主镜像 + 800ms 阶梯竞速官方源）。
 pub async fn get_version_by_id(
     client: &reqwest::Client,
     version_id: &str,
 ) -> Result<ModrinthVersion> {
-    let url = format!("{MODRINTH_API_BASE}/version/{version_id}");
-    let resp = client.get(&url).send().await?.error_for_status()?;
-    Ok(resp.json().await?)
+    let svc = global_mod_search_service();
+    let path = format!("version/{version_id}");
+    let primary_url = svc.endpoints().modrinth_url(true, &path);
+    let fallback_url = svc.endpoints().modrinth_url(false, &path);
+    let empty: [(String, String); 0] = [];
+    let delay = svc.effective_hedge_delay(ModSearchPlatform::Modrinth);
+    let (ver, winner) = execute_hedged_request(
+        fetch_json_get::<ModrinthVersion>(client, &primary_url, &empty, None),
+        Some(|| fetch_json_get::<ModrinthVersion>(client, &fallback_url, &empty, None)),
+        delay,
+    )
+    .await?;
+    svc.record_hedge_winner(ModSearchPlatform::Modrinth, winner);
+    Ok(ver)
 }
 
 /// 下载指定的 Modrinth 模组 Release 版本至目标目录，按用户勾选的前置项目集合递归下载对应前置依赖。
@@ -304,10 +291,14 @@ pub async fn install_mod_version_with_dependencies(
             .unwrap_or_else(|| format_mod_filename_with_zh(root_zh_name, &file.filename));
         let dest = mods_dir.join(&saved_name);
         installed_names.push(saved_name.clone());
+        let (dl_url, fb_url) = match rewrite_asset_url_to_mcim(&file.url) {
+            Some(mcim) => (mcim, Some(file.url.clone())),
+            None => (file.url.clone(), None),
+        };
         tasks.push(DownloadTask {
             name: format!("mod/{saved_name}"),
-            url: file.url.clone(),
-            fallback_url: None,
+            url: dl_url,
+            fallback_url: fb_url,
             dest,
             sha1: file.hashes.get("sha1").cloned(),
             size: (file.size > 0).then_some(file.size),
@@ -398,10 +389,14 @@ pub async fn install_mod_version_with_dependencies(
             let dest = mods_dir.join(&saved_name);
             if !installed_names.contains(&saved_name) {
                 installed_names.push(saved_name.clone());
+                let (dl_url, fb_url) = match rewrite_asset_url_to_mcim(&file.url) {
+                    Some(mcim) => (mcim, Some(file.url.clone())),
+                    None => (file.url.clone(), None),
+                };
                 tasks.push(DownloadTask {
                     name: format!("mod/{saved_name}"),
-                    url: file.url.clone(),
-                    fallback_url: None,
+                    url: dl_url,
+                    fallback_url: fb_url,
                     dest,
                     sha1: file.hashes.get("sha1").cloned(),
                     size: (file.size > 0).then_some(file.size),
@@ -629,22 +624,24 @@ pub async fn fetch_project_meta_map(
         }
     }
 
+    let svc = global_mod_search_service();
+    let primary_url = svc.endpoints().modrinth_url(true, "projects");
+    let fallback_url = svc.endpoints().modrinth_url(false, "projects");
+
     for chunk in unique_ids.chunks(50) {
         let Ok(ids_json) = serde_json::to_string(chunk) else {
             continue;
         };
-        let Ok(resp) = client
-            .get(format!("{MODRINTH_API_BASE}/projects"))
-            .query(&[("ids", ids_json)])
-            .send()
-            .await
-        else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        if let Ok(metas) = resp.json::<Vec<ModrinthProjectMeta>>().await {
+        let query = vec![("ids".to_string(), ids_json)];
+        let delay = svc.effective_hedge_delay(ModSearchPlatform::Modrinth);
+        if let Ok((metas, winner)) = execute_hedged_request(
+            fetch_json_get::<Vec<ModrinthProjectMeta>>(client, &primary_url, &query, None),
+            Some(|| fetch_json_get::<Vec<ModrinthProjectMeta>>(client, &fallback_url, &query, None)),
+            delay,
+        )
+        .await
+        {
+            svc.record_hedge_winner(ModSearchPlatform::Modrinth, winner);
             for m in metas {
                 map.insert(m.id.clone(), m);
             }

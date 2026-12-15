@@ -41,6 +41,10 @@ pub struct McmodEntry {
     pub en_name: String,
     /// 常见缩写/简称（如 `JEI`、`IC2`）
     pub abbr: String,
+    /// Modrinth 侧 slug（可能为空）
+    pub modrinth_slug: String,
+    /// CurseForge 侧 slug（可能为空）
+    pub curseforge_slug: String,
 }
 
 impl McmodEntry {
@@ -146,6 +150,8 @@ impl McmodDatabase {
                 zh_name: zh_name.clone(),
                 en_name: en_name.clone(),
                 abbr,
+                modrinth_slug: mr_slug.clone(),
+                curseforge_slug: cf_slug.clone(),
             });
             if is_modpack {
                 self.modpack_count += 1;
@@ -261,6 +267,126 @@ impl McmodDatabase {
             .get(&key)
             .and_then(|&idx| self.entries.get(idx))
     }
+
+    /// 中文关键词转英文 `slug` / 英文原名前置匹配（纯英文或未命中时原样透传）。
+    ///
+    /// 匹配优先级：
+    /// 1. 中文译名精确匹配（如 `"钠"` → `"sodium"`、`"机械动力"` → `"create"`）
+    /// 2. 中文译名前缀匹配（如 `"JEI物品"` → `"jei"`）
+    /// 3. 中文译名子串包含匹配（优先较短的词条标题，减少长译名误匹配）
+    pub fn resolve_search_query(
+        &self,
+        raw_query: &str,
+        prefer_curseforge: bool,
+        is_modpack: bool,
+    ) -> String {
+        let trimmed = raw_query.trim();
+        if trimmed.is_empty() || !contains_cjk(trimmed) || self.entries.is_empty() {
+            return trimmed.to_string();
+        }
+        let needle = normalize_name_key(trimmed);
+        if needle.is_empty() {
+            return trimmed.to_string();
+        }
+
+        let mut best: Option<(u8, usize, &McmodEntry)> = None;
+        for entry in &self.entries {
+            if entry.is_modpack != is_modpack {
+                continue;
+            }
+            let target_key = if prefer_curseforge {
+                pick_entry_search_term(
+                    &entry.curseforge_slug,
+                    &entry.modrinth_slug,
+                    &entry.en_name,
+                    &entry.abbr,
+                )
+            } else {
+                pick_entry_search_term(
+                    &entry.modrinth_slug,
+                    &entry.curseforge_slug,
+                    &entry.en_name,
+                    &entry.abbr,
+                )
+            };
+            if target_key.is_none() {
+                continue;
+            }
+
+            let zh_key = normalize_name_key(&entry.zh_name);
+            if zh_key.is_empty() {
+                continue;
+            }
+
+            let rank = if zh_key == needle {
+                0u8
+            } else if zh_key.starts_with(&needle) {
+                1u8
+            } else if zh_key.contains(&needle) {
+                2u8
+            } else {
+                continue;
+            };
+            let len_penalty = zh_key.len();
+
+            let is_better = match best {
+                None => true,
+                Some((best_rank, best_len, _)) => {
+                    rank < best_rank || (rank == best_rank && len_penalty < best_len)
+                }
+            };
+            if is_better {
+                best = Some((rank, len_penalty, entry));
+                if rank == 0 {
+                    break;
+                }
+            }
+        }
+
+        best.and_then(|(_, _, entry)| {
+            if prefer_curseforge {
+                pick_entry_search_term(
+                    &entry.curseforge_slug,
+                    &entry.modrinth_slug,
+                    &entry.en_name,
+                    &entry.abbr,
+                )
+            } else {
+                pick_entry_search_term(
+                    &entry.modrinth_slug,
+                    &entry.curseforge_slug,
+                    &entry.en_name,
+                    &entry.abbr,
+                )
+            }
+        })
+        .unwrap_or_else(|| trimmed.to_string())
+    }
+}
+
+fn pick_entry_search_term(
+    primary_slug: &str,
+    secondary_slug: &str,
+    en_name: &str,
+    abbr: &str,
+) -> Option<String> {
+    let en = en_name.trim();
+    if !en.is_empty() && !contains_cjk(en) {
+        return Some(en.to_string());
+    }
+    let p_slug = primary_slug.trim();
+    if !p_slug.is_empty() {
+        return Some(p_slug.to_string());
+    }
+    let s_slug = secondary_slug.trim();
+    if !s_slug.is_empty() {
+        return Some(s_slug.to_string());
+    }
+    let ab = abbr.trim();
+    if !ab.is_empty() && !contains_cjk(ab) {
+        return Some(ab.to_string());
+    }
+    None
 }
 
 /// 将模组原文件名按 `"[中文名]原文件名"` 规则重命名（自动过滤非法路径字符并避免重复前缀）。
@@ -585,6 +711,27 @@ mod tests {
         assert_eq!(
             extract_zh_prefix("[机械动力]create-1.21.jar.disabled"),
             Some("机械动力")
+        );
+    }
+
+    #[test]
+    fn resolve_search_query_maps_chinese_to_english_or_slug_and_keeps_english() {
+        let db = McmodDatabase::parse_from_csv(SAMPLE_MOD_CSV, SAMPLE_MODPACK_CSV);
+        assert_eq!(db.resolve_search_query("钠", false, false), "Sodium");
+        assert_eq!(db.resolve_search_query("机械动力", true, false), "Create");
+        assert_eq!(
+            db.resolve_search_query("JEI物品", false, false),
+            "Just Enough Items"
+        );
+        assert_eq!(
+            db.resolve_search_query("难以置信的优化", false, true),
+            "Fabulously Optimized"
+        );
+        // 纯英文与未命中词条保持原样透传
+        assert_eq!(db.resolve_search_query("sodium", false, false), "sodium");
+        assert_eq!(
+            db.resolve_search_query("未收录的模组名", false, false),
+            "未收录的模组名"
         );
     }
 }

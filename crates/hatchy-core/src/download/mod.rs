@@ -20,5 +20,7 @@ pub use scheduler::{
     build_http_client_with_proxy, get_global_http_proxy, set_global_http_proxy, test_http_proxy,
     validate_proxy_url,
 };
+/// 统一复用的共享 HTTP 客户端类型别名（避免上层 UI 直接依赖 `reqwest`）。
+pub type HttpClient = reqwest::Client;
 pub use source::{BmclapiSource, DownloadSource, MirrorSource, OfficialSource};
 pub use verify::{compute_file_sha1, is_file_valid};

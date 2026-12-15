@@ -1,7 +1,10 @@
-//! CurseForge v1 REST API 封装（模组检索、版本文件列表与 Edge CDN 兜底下载）。
+//! CurseForge v1 REST API 封装（MCIM 国内免 Key 镜像优先、800ms 阶梯竞速与 Edge CDN 兜底下载）。
 //!
-//! 说明：CurseForge 官方 API 要求通过请求头 `x-api-key` 携带开发者 API Key，
-//! 请在本地 `.cargo/config.toml` 或 CI 构建环境中通过 `HATCHY_CURSEFORGE_API_KEY` 注入。
+//! 安全说明：
+//! - 默认优先请求 MCIM 镜像（`https://mod.mcimirror.top/curseforge/v1`），**无需且不发送 `x-api-key`**；
+//! - 客户端严禁硬编码或编译期静态内嵌 CurseForge API Key；
+//! - 仅当运行时显式配置了环境变量 `HATCHY_CURSEFORGE_API_KEY`（或自建备用代理 `HATCHY_CURSEFORGE_FALLBACK_URL`）时，
+//!   才在 MCIM 超时或异常时自动降级/竞速备用节点并按需附加 `x-api-key`。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -13,19 +16,25 @@ use crate::download::scheduler::{DownloadScheduler, DownloadTask};
 use crate::error::{CoreError, Result};
 use crate::loader::LoaderKind;
 use crate::platform::mcmod::{McmodDatabase, format_mod_filename_with_zh};
+use crate::platform::mod_search::{
+    ModSearchPlatform, execute_hedged_request, fetch_json_get, fetch_json_post,
+    global_mod_search_service,
+};
 
-const CURSEFORGE_API_BASE: &str = "https://api.curseforge.com/v1";
-const MINECRAFT_GAME_ID: u32 = 432;
-const MODS_CLASS_ID: u32 = 6;
+/// 保留向后兼容常量（客户端严禁硬编码或静态内嵌 CurseForge API Key，恒为 `None`）。
+pub const BUILTIN_CURSEFORGE_API_KEY: Option<&str> = None;
 
-/// CurseForge v1 API Key（编译期通过环境变量 `HATCHY_CURSEFORGE_API_KEY` 注入，避免明文提交仓库）。
-pub const BUILTIN_CURSEFORGE_API_KEY: Option<&str> = option_env!("HATCHY_CURSEFORGE_API_KEY");
-
-/// 返回编译期注入的有效 CurseForge API Key；若未配置或为空则返回 `None`。
+/// 保留向后兼容导出：客户端不再内置硬编码 CurseForge API Key（恒返回 `None`）。
 pub fn builtin_curseforge_api_key() -> Option<&'static str> {
     BUILTIN_CURSEFORGE_API_KEY
-        .map(str::trim)
-        .filter(|key| !key.is_empty())
+}
+
+/// 仅在运行时按需从环境变量 `HATCHY_CURSEFORGE_API_KEY` 读取可选的官方备用兜底 Key（绝不硬编码进源码或发行二进制）。
+pub fn runtime_curseforge_fallback_api_key() -> Option<String> {
+    std::env::var("HATCHY_CURSEFORGE_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// CurseForge 模组搜索结果条目。
@@ -400,76 +409,11 @@ struct CfFileHash {
     algo: u32,
 }
 
-/// 在 CurseForge 分页检索 Minecraft 模组（支持偏移量 `offset` 与总条目数返回）。
-#[allow(clippy::too_many_arguments)]
-pub async fn search_curseforge_mods_page(
-    client: &reqwest::Client,
-    api_key: &str,
-    query: &str,
-    mc_version: Option<&str>,
-    loader: Option<LoaderKind>,
-    offset: usize,
-    limit: usize,
+/// 将 CurseForge `/mods/search` 原始 JSON 响应解析为归一化 `CurseForgeModHit` 列表与总条目数。
+pub(crate) fn parse_curseforge_search_response(
+    raw: serde_json::Value,
 ) -> Result<(Vec<CurseForgeModHit>, usize)> {
-    let key = api_key.trim();
-    if key.is_empty() {
-        return Err(CoreError::Loader(
-            "尚未配置 CurseForge API Key，请前往「设置」页填写".into(),
-        ));
-    }
-    // CurseForge API 限制 index + pageSize <= 10000
-    if offset >= 10_000 {
-        return Ok((Vec::new(), 10_000));
-    }
-    let page_size = limit.clamp(1, 50).min(10_000 - offset);
-
-    let mut params: Vec<(&str, String)> = vec![
-        ("gameId", MINECRAFT_GAME_ID.to_string()),
-        ("classId", MODS_CLASS_ID.to_string()),
-        ("sortField", "2".to_string()), // 按热门度排序
-        ("sortOrder", "desc".to_string()),
-        ("index", offset.to_string()),
-        ("pageSize", page_size.to_string()),
-    ];
-    let q = query.trim();
-    if !q.is_empty() {
-        params.push(("searchFilter", q.to_string()));
-    }
-    if let Some(mc) = mc_version.map(str::trim).filter(|s| !s.is_empty()) {
-        params.push(("gameVersion", mc.to_string()));
-    }
-    if let Some(lt) = loader.and_then(loader_to_curseforge_type) {
-        params.push(("modLoaderType", lt.to_string()));
-    }
-
-    let url = format!("{CURSEFORGE_API_BASE}/mods/search");
-    debug!(query = q, offset, "正在请求 CurseForge 分页模组检索接口");
-
-    let resp = client
-        .get(&url)
-        .header("x-api-key", key)
-        .header("Accept", "application/json")
-        .query(&params)
-        .send()
-        .await?;
-
-    if resp.status() == reqwest::StatusCode::FORBIDDEN
-        || resp.status() == reqwest::StatusCode::UNAUTHORIZED
-    {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        let detail = body.trim();
-        let suffix = if detail.is_empty() {
-            format!("HTTP {status}")
-        } else {
-            format!("HTTP {status}: {detail}")
-        };
-        return Err(CoreError::Loader(format!(
-            "CurseForge API 鉴权未通过（{suffix}）。请检查「设置」页中的 API Key；若是刚新建或重置的 Key，CurseForge 搜索节点通常需等待约 5~10 分钟同步生效，请稍后重试"
-        )));
-    }
-
-    let parsed: CfSearchResp = resp.error_for_status()?.json().await?;
+    let parsed: CfSearchResp = serde_json::from_value(raw)?;
     let total_count = parsed.pagination.total_count.min(10_000);
     let hits = parsed
         .data
@@ -519,6 +463,35 @@ pub async fn search_curseforge_mods_page(
     Ok((hits, total_count))
 }
 
+/// 在 CurseForge 分页检索 Minecraft 模组（优先走 MCIM 免 Key 国内高速镜像 + 800ms 阶梯竞速 + 内存 TTL 缓存）。
+///
+/// `api_key` 可传空字符串 `""`：仅在触发官方源兜底时按需附加，走 MCIM 主镜像时绝不携带 `x-api-key`。
+#[allow(clippy::too_many_arguments)]
+pub async fn search_curseforge_mods_page(
+    client: &reqwest::Client,
+    api_key: &str,
+    query: &str,
+    mc_version: Option<&str>,
+    loader: Option<LoaderKind>,
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<CurseForgeModHit>, usize)> {
+    let key_override = (!api_key.trim().is_empty()).then_some(api_key.trim());
+    let (hits, total_count, origin) = global_mod_search_service()
+        .search_curseforge_page(
+            client,
+            key_override,
+            query,
+            mc_version,
+            loader,
+            offset,
+            limit,
+        )
+        .await?;
+    debug!(query, offset, total_count, ?origin, "CurseForge 分页模组检索完成");
+    Ok((hits, total_count))
+}
+
 /// 在 CurseForge 检索 Minecraft 模组（支持按关键字、MC 版本与加载器筛选）。
 pub async fn search_curseforge_mods(
     client: &reqwest::Client,
@@ -533,7 +506,7 @@ pub async fn search_curseforge_mods(
     Ok(hits)
 }
 
-/// 分页拉取指定 CurseForge 模组的发布文件列表，返回 `(本页文件, 总文件数)`。
+/// 分页拉取指定 CurseForge 模组的发布文件列表（MCIM 免 Key 主镜像 + 800ms 按需官方降级竞速），返回 `(本页文件, 总文件数)`。
 #[allow(clippy::too_many_arguments)]
 pub async fn list_curseforge_mod_files_page(
     client: &reqwest::Client,
@@ -544,86 +517,53 @@ pub async fn list_curseforge_mod_files_page(
     index: usize,
     page_size: usize,
 ) -> Result<(Vec<CurseForgeFile>, usize)> {
-    let key = api_key.trim();
-    if key.is_empty() {
-        return Err(CoreError::Loader("尚未配置 CurseForge API Key".into()));
-    }
     if index >= 10_000 {
         return Ok((Vec::new(), 10_000));
     }
     let clamped_size = page_size.clamp(1, 50).min(10_000 - index);
 
-    let mut params: Vec<(&str, String)> = vec![
-        ("index", index.to_string()),
-        ("pageSize", clamped_size.to_string()),
+    let mut params: Vec<(String, String)> = vec![
+        ("index".to_string(), index.to_string()),
+        ("pageSize".to_string(), clamped_size.to_string()),
     ];
     if let Some(mc) = mc_version.map(str::trim).filter(|s| !s.is_empty()) {
-        params.push(("gameVersion", mc.to_string()));
+        params.push(("gameVersion".to_string(), mc.to_string()));
     }
     if let Some(lt) = loader.and_then(loader_to_curseforge_type) {
-        params.push(("modLoaderType", lt.to_string()));
+        params.push(("modLoaderType".to_string(), lt.to_string()));
     }
 
-    let url = format!("{CURSEFORGE_API_BASE}/mods/{mod_id}/files");
-    let resp = client
-        .get(&url)
-        .header("x-api-key", key)
-        .header("Accept", "application/json")
-        .query(&params)
-        .send()
-        .await?;
+    let svc = global_mod_search_service();
+    let path = format!("mods/{mod_id}/files");
+    let primary_url = svc.endpoints().curseforge_url(true, &path);
+    let fallback_url = svc.endpoints().curseforge_url(false, &path);
+    let key_override = (!api_key.trim().is_empty()).then_some(api_key.trim());
+    let fallback_auth = svc.endpoints().resolve_curseforge_fallback_auth(key_override);
 
-    if resp.status() == reqwest::StatusCode::FORBIDDEN
-        || resp.status() == reqwest::StatusCode::UNAUTHORIZED
-    {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        let detail = body.trim();
-        let suffix = if detail.is_empty() {
-            format!("HTTP {status}")
-        } else {
-            format!("HTTP {status}: {detail}")
-        };
-        return Err(CoreError::Loader(format!(
-            "CurseForge API 鉴权未通过（{suffix}）。若刚新建或重置 API Key，请等待约 5~10 分钟同步生效后重试"
-        )));
+    let params_ref: &[(String, String)] = &params;
+    let fallback_url_ref = fallback_url.as_str();
+    let primary_fut = fetch_json_get::<CfFilesResp>(client, &primary_url, params_ref, None);
+    let fallback_factory = fallback_auth.map(|opt_key| {
+        let key_owned = opt_key.map(str::to_string);
+        move || async move {
+            fetch_json_get::<CfFilesResp>(
+                client,
+                fallback_url_ref,
+                params_ref,
+                key_owned.as_deref(),
+            )
+            .await
+        }
+    });
+
+    let has_fallback = fallback_factory.is_some();
+    let delay = svc.effective_hedge_delay(ModSearchPlatform::CurseForge);
+    let (parsed, winner) = execute_hedged_request(primary_fut, fallback_factory, delay).await?;
+    if has_fallback {
+        svc.record_hedge_winner(ModSearchPlatform::CurseForge, winner);
     }
-
-    let parsed: CfFilesResp = resp.error_for_status()?.json().await?;
     let total_count = parsed.pagination.total_count.min(10_000);
-    let files = parsed
-        .data
-        .into_iter()
-        .map(|f| {
-            let sha1 = f
-                .hashes
-                .into_iter()
-                .find(|h| h.algo == 1 && !h.value.is_empty())
-                .map(|h| h.value);
-            let dependencies = f
-                .dependencies
-                .into_iter()
-                .filter(|d| d.mod_id > 0)
-                .map(|d| CurseForgeDependency {
-                    mod_id: d.mod_id,
-                    relation_type: d.relation_type,
-                })
-                .collect();
-            CurseForgeFile {
-                id: f.id,
-                mod_id: f.mod_id,
-                display_name: f.display_name,
-                file_name: f.file_name,
-                file_length: f.file_length,
-                release_type: f.release_type,
-                file_date: f.file_date,
-                download_url: f.download_url,
-                game_versions: f.game_versions,
-                sha1,
-                dependencies,
-            }
-        })
-        .collect();
+    let files = parsed.data.into_iter().map(raw_file_to_cf_file).collect();
     Ok((files, total_count))
 }
 
@@ -640,7 +580,7 @@ pub async fn list_curseforge_mod_files(
     Ok(files)
 }
 
-/// 批量按 CurseForge `mod_id` 查询对应模组的名称、slug 与图标（用于详情页展示前置模组与中文重命名）。
+/// 批量按 CurseForge `mod_id` 查询对应模组的名称、slug 与图标（MCIM 免 Key 主镜像 + 按需官方降级）。
 /// 请求失败时静默跳过失败批次，不阻断主流程。
 pub async fn fetch_curseforge_mods_by_ids(
     client: &reqwest::Client,
@@ -648,8 +588,7 @@ pub async fn fetch_curseforge_mods_by_ids(
     mod_ids: &[u64],
 ) -> HashMap<u64, CurseForgeModSummary> {
     let mut map = HashMap::new();
-    let key = api_key.trim();
-    if key.is_empty() || mod_ids.is_empty() {
+    if mod_ids.is_empty() {
         return map;
     }
 
@@ -661,22 +600,31 @@ pub async fn fetch_curseforge_mods_by_ids(
         }
     }
 
-    let url = format!("{CURSEFORGE_API_BASE}/mods");
+    let svc = global_mod_search_service();
+    let primary_url = svc.endpoints().curseforge_url(true, "mods");
+    let fallback_url = svc.endpoints().curseforge_url(false, "mods");
+    let key_override = (!api_key.trim().is_empty()).then_some(api_key.trim());
+    let fallback_auth = svc.endpoints().resolve_curseforge_fallback_auth(key_override);
+
     for chunk in unique_ids.chunks(50) {
-        let Ok(resp) = client
-            .post(&url)
-            .header("x-api-key", key)
-            .header("Accept", "application/json")
-            .json(&CfGetModsReq { mod_ids: chunk })
-            .send()
-            .await
-        else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        if let Ok(parsed) = resp.json::<CfModsResp>().await {
+        let req_body = CfGetModsReq { mod_ids: chunk };
+        let primary_fut = fetch_json_post::<_, CfModsResp>(client, &primary_url, &req_body, None);
+        let fallback_factory = fallback_auth.map(|opt_key| {
+            let key_owned = opt_key.map(str::to_string);
+            let url = fallback_url.clone();
+            move || async move {
+                fetch_json_post::<_, CfModsResp>(
+                    client,
+                    &url,
+                    &CfGetModsReq { mod_ids: chunk },
+                    key_owned.as_deref(),
+                )
+                .await
+            }
+        });
+        if let Ok((parsed, _)) =
+            execute_hedged_request(primary_fut, fallback_factory, svc.hedge_delay()).await
+        {
             for m in parsed.data {
                 let icon_url = m.logo.and_then(|logo| {
                     logo.thumbnail_url
@@ -705,8 +653,7 @@ pub async fn fetch_curseforge_mod_details_by_ids(
     mod_ids: &[u64],
 ) -> HashMap<u64, CurseForgeModDetail> {
     let mut map = HashMap::new();
-    let key = api_key.trim();
-    if key.is_empty() || mod_ids.is_empty() {
+    if mod_ids.is_empty() {
         return map;
     }
 
@@ -718,22 +665,31 @@ pub async fn fetch_curseforge_mod_details_by_ids(
         }
     }
 
-    let url = format!("{CURSEFORGE_API_BASE}/mods");
+    let svc = global_mod_search_service();
+    let primary_url = svc.endpoints().curseforge_url(true, "mods");
+    let fallback_url = svc.endpoints().curseforge_url(false, "mods");
+    let key_override = (!api_key.trim().is_empty()).then_some(api_key.trim());
+    let fallback_auth = svc.endpoints().resolve_curseforge_fallback_auth(key_override);
+
     for chunk in unique_ids.chunks(50) {
-        let Ok(resp) = client
-            .post(&url)
-            .header("x-api-key", key)
-            .header("Accept", "application/json")
-            .json(&CfGetModsReq { mod_ids: chunk })
-            .send()
-            .await
-        else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        if let Ok(parsed) = resp.json::<CfModsResp>().await {
+        let req_body = CfGetModsReq { mod_ids: chunk };
+        let primary_fut = fetch_json_post::<_, CfModsResp>(client, &primary_url, &req_body, None);
+        let fallback_factory = fallback_auth.map(|opt_key| {
+            let key_owned = opt_key.map(str::to_string);
+            let url = fallback_url.clone();
+            move || async move {
+                fetch_json_post::<_, CfModsResp>(
+                    client,
+                    &url,
+                    &CfGetModsReq { mod_ids: chunk },
+                    key_owned.as_deref(),
+                )
+                .await
+            }
+        });
+        if let Ok((parsed, _)) =
+            execute_hedged_request(primary_fut, fallback_factory, svc.hedge_delay()).await
+        {
             for m in parsed.data {
                 let icon_url = m.logo.and_then(|logo| {
                     logo.thumbnail_url
@@ -762,19 +718,13 @@ pub async fn fetch_curseforge_mod_details_by_ids(
     map
 }
 
-/// 批量按 `file_id` 查询 CurseForge 文件元数据（`POST /v1/mods/files`），供 CurseForge 整合包解析下载链接与校验信息。
+/// 批量按 `file_id` 查询 CurseForge 文件元数据（`POST /v1/mods/files`，MCIM 免 Key 主镜像 + 按需官方降级），
+/// 供 CurseForge 整合包解析下载链接与校验信息。
 pub async fn fetch_curseforge_files_by_ids(
     client: &reqwest::Client,
     api_key: &str,
     file_ids: &[u64],
 ) -> Result<HashMap<u64, CurseForgeFile>> {
-    let key = api_key.trim();
-    if key.is_empty() {
-        return Err(CoreError::Loader(
-            "当前构建未内置 CurseForge API Key，无法自动解析 CurseForge 整合包中的远程 Mod".into(),
-        ));
-    }
-
     let mut map = HashMap::new();
     if file_ids.is_empty() {
         return Ok(map);
@@ -788,26 +738,31 @@ pub async fn fetch_curseforge_files_by_ids(
         }
     }
 
-    let url = format!("{CURSEFORGE_API_BASE}/mods/files");
+    let svc = global_mod_search_service();
+    let primary_url = svc.endpoints().curseforge_url(true, "mods/files");
+    let fallback_url = svc.endpoints().curseforge_url(false, "mods/files");
+    let key_override = (!api_key.trim().is_empty()).then_some(api_key.trim());
+    let fallback_auth = svc.endpoints().resolve_curseforge_fallback_auth(key_override);
+
     for chunk in unique_ids.chunks(50) {
-        let resp = client
-            .post(&url)
-            .header("x-api-key", key)
-            .header("Accept", "application/json")
-            .json(&CfGetFilesReq { file_ids: chunk })
-            .send()
-            .await?;
-
-        if resp.status() == reqwest::StatusCode::FORBIDDEN
-            || resp.status() == reqwest::StatusCode::UNAUTHORIZED
-        {
-            let status = resp.status();
-            return Err(CoreError::Loader(format!(
-                "CurseForge API 鉴权未通过（HTTP {status}），无法查询整合包文件清单"
-            )));
-        }
-
-        let parsed: CfFilesBatchResp = resp.error_for_status()?.json().await?;
+        let req_body = CfGetFilesReq { file_ids: chunk };
+        let primary_fut =
+            fetch_json_post::<_, CfFilesBatchResp>(client, &primary_url, &req_body, None);
+        let fallback_factory = fallback_auth.map(|opt_key| {
+            let key_owned = opt_key.map(str::to_string);
+            let url = fallback_url.clone();
+            move || async move {
+                fetch_json_post::<_, CfFilesBatchResp>(
+                    client,
+                    &url,
+                    &CfGetFilesReq { file_ids: chunk },
+                    key_owned.as_deref(),
+                )
+                .await
+            }
+        });
+        let (parsed, _) =
+            execute_hedged_request(primary_fut, fallback_factory, svc.hedge_delay()).await?;
         for raw in parsed.data {
             let cf_file = raw_file_to_cf_file(raw);
             map.insert(cf_file.id, cf_file);
@@ -817,29 +772,41 @@ pub async fn fetch_curseforge_files_by_ids(
     Ok(map)
 }
 
-/// 单个按 `(mod_id, file_id)` 补查 CurseForge 文件元数据（用于批量接口漏返的归档文件兜底）。
+/// 单个按 `(mod_id, file_id)` 补查 CurseForge 文件元数据（MCIM 免 Key 主镜像 + 按需官方降级）。
 pub async fn fetch_curseforge_single_file(
     client: &reqwest::Client,
     api_key: &str,
     mod_id: u64,
     file_id: u64,
 ) -> Option<CurseForgeFile> {
-    let key = api_key.trim();
-    if key.is_empty() || mod_id == 0 || file_id == 0 {
+    if mod_id == 0 || file_id == 0 {
         return None;
     }
-    let url = format!("{CURSEFORGE_API_BASE}/mods/{mod_id}/files/{file_id}");
-    let resp = client
-        .get(&url)
-        .header("x-api-key", key)
-        .header("Accept", "application/json")
-        .send()
+    let svc = global_mod_search_service();
+    let path = format!("mods/{mod_id}/files/{file_id}");
+    let primary_url = svc.endpoints().curseforge_url(true, &path);
+    let fallback_url = svc.endpoints().curseforge_url(false, &path);
+    let key_override = (!api_key.trim().is_empty()).then_some(api_key.trim());
+    let fallback_auth = svc.endpoints().resolve_curseforge_fallback_auth(key_override);
+    let empty: &[(String, String)] = &[];
+    let fallback_url_ref = fallback_url.as_str();
+
+    let primary_fut = fetch_json_get::<CfSingleFileResp>(client, &primary_url, empty, None);
+    let fallback_factory = fallback_auth.map(|opt_key| {
+        let key_owned = opt_key.map(str::to_string);
+        move || async move {
+            fetch_json_get::<CfSingleFileResp>(
+                client,
+                fallback_url_ref,
+                empty,
+                key_owned.as_deref(),
+            )
+            .await
+        }
+    });
+    let (parsed, _) = execute_hedged_request(primary_fut, fallback_factory, svc.hedge_delay())
         .await
         .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let parsed: CfSingleFileResp = resp.json().await.ok()?;
     Some(raw_file_to_cf_file(parsed.data))
 }
 

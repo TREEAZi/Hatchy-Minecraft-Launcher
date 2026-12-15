@@ -10,6 +10,7 @@
 //!   - 后台空闲（含常规完成 / 失败 / 已取消） → 自动清理历史结果并重置回 Step 1 初始界面，同时按需刷新版本清单。
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -19,14 +20,13 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, FocusHandle,
     FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit, ParentElement, Render,
     ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled,
-    StyledImage as _, Subscription, UniformListScrollHandle, Window, div, img, linear_color_stop,
-    linear_gradient, prelude::FluentBuilder as _, px, relative, uniform_list,
+    StyledImage as _, Subscription, Task, UniformListScrollHandle, Window, div, img,
+    linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative, uniform_list,
 };
 use hatchy_core::loader::{LoaderKind, sanitize_instance_dir_name};
 use hatchy_core::meta::VersionType;
 use hatchy_core::platform::{
     CurseForgeFile, CurseForgeModHit, ModrinthProjectType, ModrinthSearchHit, ModrinthVersion,
-    builtin_curseforge_api_key,
 };
 use hatchy_storage::DownloadMirror;
 
@@ -45,8 +45,8 @@ use crate::managers::{
 use crate::runtime::format_speed;
 use crate::state::{
     ALL_MC_VERSIONS_LABEL, AppRoute, DetailDependencyMeta, DownloadCoreStep, DownloadTab,
-    ModDownloadSource, PendingGameDirAction, UNKNOWN_MC_VERSION_GROUP, VersionFilter,
-    build_mc_version_dropdown_items, compare_mc_version_desc,
+    ModDownloadSource, PendingGameDirAction, SearchPagination, UNKNOWN_MC_VERSION_GROUP,
+    VersionFilter, build_mc_version_dropdown_items, compare_mc_version_desc,
 };
 use crate::theme::{HatchyColors, hex};
 
@@ -79,6 +79,8 @@ pub struct DownloadPage {
     modrinth_filter_loader: Option<LoaderKind>,
     modrinth_filter_mc_version: Option<String>,
     suppress_name_edit_flag: bool,
+    /// 搜索框输入防抖定时任务（280ms），新输入到达自动 Drop 取消前一次定时
+    search_debounce_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -118,7 +120,7 @@ impl DownloadPage {
             InputState::new(window, cx).placeholder("搜索 Modrinth 模组（支持中文/英文）...")
         });
         let curseforge_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索 CurseForge 模组（支持英文关键词）...")
+            InputState::new(window, cx).placeholder("搜索 CurseForge 模组（支持中文/英文）...")
         });
         let modpack_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索 Modrinth 整合包..."));
@@ -181,42 +183,62 @@ impl DownloadPage {
 
         subscriptions.push(cx.subscribe(
             &modrinth_search_input,
-            |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    this.schedule_debounced_modrinth_search(ModrinthProjectType::Mod, cx);
+                }
+                InputEvent::PressEnter { .. } => {
                     this.search_modrinth_current(ModrinthProjectType::Mod, cx);
                 }
+                _ => {}
             },
         ));
         subscriptions.push(cx.subscribe(
             &curseforge_search_input,
-            |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    this.schedule_debounced_curseforge_search(cx);
+                }
+                InputEvent::PressEnter { .. } => {
                     this.search_curseforge_current(cx);
                 }
+                _ => {}
             },
         ));
         subscriptions.push(cx.subscribe(
             &modpack_search_input,
-            |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    this.schedule_debounced_modrinth_search(ModrinthProjectType::Modpack, cx);
+                }
+                InputEvent::PressEnter { .. } => {
                     this.search_modrinth_current(ModrinthProjectType::Modpack, cx);
                 }
+                _ => {}
             },
         ));
         subscriptions.push(cx.subscribe(
             &resourcepack_search_input,
-            |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    this.schedule_debounced_modrinth_search(ModrinthProjectType::ResourcePack, cx);
+                }
+                InputEvent::PressEnter { .. } => {
                     this.search_modrinth_current(ModrinthProjectType::ResourcePack, cx);
                 }
+                _ => {}
             },
         ));
         subscriptions.push(cx.subscribe(
             &shader_search_input,
-            |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    this.schedule_debounced_modrinth_search(ModrinthProjectType::Shader, cx);
+                }
+                InputEvent::PressEnter { .. } => {
                     this.search_modrinth_current(ModrinthProjectType::Shader, cx);
                 }
+                _ => {}
             },
         ));
 
@@ -268,6 +290,7 @@ impl DownloadPage {
             modrinth_filter_loader: None,
             modrinth_filter_mc_version: None,
             suppress_name_edit_flag: false,
+            search_debounce_task: None,
             _subscriptions: subscriptions,
         };
 
@@ -358,6 +381,7 @@ impl DownloadPage {
         if self.active_tab == tab {
             return;
         }
+        self.search_debounce_task = None;
         self.download.update(cx, |dl, cx| {
             if dl.modrinth_project_detail.is_some() {
                 dl.close_modrinth_detail(cx);
@@ -370,30 +394,28 @@ impl DownloadPage {
         match tab {
             DownloadTab::Core => {}
             DownloadTab::ModrinthMod => {
-                let empty = match self.mod_download_source {
+                let needs_refresh = match self.mod_download_source {
                     ModDownloadSource::Modrinth => {
-                        self.download.read(cx).modrinth_mod_hits.is_empty()
+                        self.modrinth_hits_need_refresh(ModrinthProjectType::Mod, cx)
                     }
-                    ModDownloadSource::CurseForge => {
-                        self.download.read(cx).curseforge_mod_hits.is_empty()
-                    }
+                    ModDownloadSource::CurseForge => self.curseforge_hits_need_refresh(cx),
                 };
-                if empty {
+                if needs_refresh {
                     self.trigger_search_for_current_tab(cx);
                 }
             }
             DownloadTab::Modpack => {
-                if self.download.read(cx).modrinth_pack_hits.is_empty() {
+                if self.modrinth_hits_need_refresh(ModrinthProjectType::Modpack, cx) {
                     self.search_modrinth_current(ModrinthProjectType::Modpack, cx);
                 }
             }
             DownloadTab::ResourcePack => {
-                if self.download.read(cx).modrinth_rp_hits.is_empty() {
+                if self.modrinth_hits_need_refresh(ModrinthProjectType::ResourcePack, cx) {
                     self.search_modrinth_current(ModrinthProjectType::ResourcePack, cx);
                 }
             }
             DownloadTab::Shader => {
-                if self.download.read(cx).modrinth_shader_hits.is_empty() {
+                if self.modrinth_hits_need_refresh(ModrinthProjectType::Shader, cx) {
                     self.search_modrinth_current(ModrinthProjectType::Shader, cx);
                 }
             }
@@ -405,20 +427,89 @@ impl DownloadPage {
         if self.mod_download_source == source {
             return;
         }
+        self.search_debounce_task = None;
         self.mod_download_source = source;
         match source {
             ModDownloadSource::Modrinth => {
-                if self.download.read(cx).modrinth_mod_hits.is_empty() {
+                if self.modrinth_hits_need_refresh(ModrinthProjectType::Mod, cx) {
                     self.search_modrinth_current(ModrinthProjectType::Mod, cx);
                 }
             }
             ModDownloadSource::CurseForge => {
-                if self.download.read(cx).curseforge_mod_hits.is_empty() {
+                if self.curseforge_hits_need_refresh(cx) {
                     self.search_curseforge_current(cx);
                 }
             }
         }
         cx.notify();
+    }
+
+    fn resolved_modrinth_query(
+        &self,
+        project_type: ModrinthProjectType,
+        cx: &Context<Self>,
+    ) -> String {
+        let raw_query = match project_type {
+            ModrinthProjectType::Mod => self.modrinth_search_input.read(cx).value().to_string(),
+            ModrinthProjectType::Modpack => self.modpack_search_input.read(cx).value().to_string(),
+            ModrinthProjectType::ResourcePack => {
+                self.resourcepack_search_input.read(cx).value().to_string()
+            }
+            ModrinthProjectType::Shader => self.shader_search_input.read(cx).value().to_string(),
+        };
+        let is_modpack = project_type == ModrinthProjectType::Modpack;
+        self.store
+            .read(cx)
+            .state
+            .mcmod_db
+            .as_deref()
+            .map(|db| db.resolve_search_query(&raw_query, false, is_modpack))
+            .unwrap_or(raw_query)
+    }
+
+    fn resolved_curseforge_query(&self, cx: &Context<Self>) -> String {
+        let raw_query = self.curseforge_search_input.read(cx).value().to_string();
+        self.store
+            .read(cx)
+            .state
+            .mcmod_db
+            .as_deref()
+            .map(|db| db.resolve_search_query(&raw_query, true, false))
+            .unwrap_or(raw_query)
+    }
+
+    /// 判断当前 Modrinth 分类列表是否为空，或上次检索条件（关键词 / MC 版本 / 加载器）已与当前顶栏筛选状态不一致。
+    fn modrinth_hits_need_refresh(
+        &self,
+        project_type: ModrinthProjectType,
+        cx: &Context<Self>,
+    ) -> bool {
+        let expected_query = self.resolved_modrinth_query(project_type, cx);
+        let expected_loader = match project_type {
+            ModrinthProjectType::Mod | ModrinthProjectType::Modpack => self.modrinth_filter_loader,
+            ModrinthProjectType::ResourcePack | ModrinthProjectType::Shader => None,
+        };
+        let dl = self.download.read(cx);
+        dl.modrinth_hits(project_type).is_empty()
+            || !pagination_matches_filters(
+                dl.modrinth_page(project_type),
+                &expected_query,
+                self.modrinth_filter_mc_version.as_deref(),
+                expected_loader,
+            )
+    }
+
+    /// 判断当前 CurseForge 模组列表是否为空，或上次检索条件已与当前顶栏筛选状态不一致。
+    fn curseforge_hits_need_refresh(&self, cx: &Context<Self>) -> bool {
+        let expected_query = self.resolved_curseforge_query(cx);
+        let dl = self.download.read(cx);
+        dl.curseforge_mod_hits.is_empty()
+            || !pagination_matches_filters(
+                &dl.curseforge_mod_page,
+                &expected_query,
+                self.modrinth_filter_mc_version.as_deref(),
+                self.modrinth_filter_loader,
+            )
     }
 
     fn trigger_search_for_current_tab(&mut self, cx: &mut Context<Self>) {
@@ -616,19 +707,41 @@ impl DownloadPage {
         cx.emit(NavAction::SwitchRoute(AppRoute::Home));
     }
 
+    /// 搜索输入 280ms 防抖触发 Modrinth 检索（新输入到来自动取消上一次未触发的防抖计时）。
+    fn schedule_debounced_modrinth_search(
+        &mut self,
+        project_type: ModrinthProjectType,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_debounce_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(280))
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                page.search_modrinth_current(project_type, cx);
+            });
+        }));
+    }
+
+    /// 搜索输入 280ms 防抖触发 CurseForge 检索。
+    fn schedule_debounced_curseforge_search(&mut self, cx: &mut Context<Self>) {
+        self.search_debounce_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(280))
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                page.search_curseforge_current(cx);
+            });
+        }));
+    }
+
     fn search_modrinth_current(
         &mut self,
         project_type: ModrinthProjectType,
         cx: &mut Context<Self>,
     ) {
-        let query = match project_type {
-            ModrinthProjectType::Mod => self.modrinth_search_input.read(cx).value().to_string(),
-            ModrinthProjectType::Modpack => self.modpack_search_input.read(cx).value().to_string(),
-            ModrinthProjectType::ResourcePack => {
-                self.resourcepack_search_input.read(cx).value().to_string()
-            }
-            ModrinthProjectType::Shader => self.shader_search_input.read(cx).value().to_string(),
-        };
+        self.search_debounce_task = None;
+        let query = self.resolved_modrinth_query(project_type, cx);
         let mc_version = self.modrinth_filter_mc_version.clone();
         let loader = self.modrinth_filter_loader;
         self.download.update(cx, |dl, cx| {
@@ -637,7 +750,8 @@ impl DownloadPage {
     }
 
     fn search_curseforge_current(&mut self, cx: &mut Context<Self>) {
-        let query = self.curseforge_search_input.read(cx).value().to_string();
+        self.search_debounce_task = None;
+        let query = self.resolved_curseforge_query(cx);
         let mc_version = self.modrinth_filter_mc_version.clone();
         let loader = self.modrinth_filter_loader;
         self.download.update(cx, |dl, cx| {
@@ -2922,7 +3036,6 @@ fn build_curseforge_hits_panel_model(
     page: &DownloadPage,
     cx: &mut Context<DownloadPage>,
 ) -> UnifiedHitsPanelModel {
-    let has_key = builtin_curseforge_api_key().is_some();
     let dl = page.download.read(cx);
     let page_meta = dl.curseforge_mod_page.clone();
     let loading = dl.curseforge_loading;
@@ -2930,11 +3043,7 @@ fn build_curseforge_hits_panel_model(
         .curseforge_error
         .as_ref()
         .map(|err| format!("CurseForge 检索失败：{err}"));
-    let cf_hits = if has_key {
-        dl.curseforge_mod_hits.clone()
-    } else {
-        Vec::new()
-    };
+    let cf_hits = dl.curseforge_mod_hits.clone();
     let entity = cx.entity().clone();
 
     let items = cf_hits
@@ -2965,10 +3074,7 @@ fn build_curseforge_hits_panel_model(
         scroll_reset_epoch: page_meta.scroll_reset_epoch,
         skeleton_prefix: "cf-skel",
         footer_btn_id: "cf-load-more-btn",
-        notice: (!has_key).then_some((
-            "当前构建未内置 CurseForge API Key",
-            "请在本地 .cargo/config.toml 或构建环境中配置 HATCHY_CURSEFORGE_API_KEY 后重新编译",
-        )),
+        notice: None,
         loading,
         error,
         empty_hint: "点击「搜索 CurseForge」浏览热门模组或输入关键词搜索",
@@ -5262,9 +5368,64 @@ fn render_detail_description_box(
         .into_any_element()
 }
 
+/// 校验已加载列表对应的分页条件是否与当前顶栏筛选条件（关键词 / MC 版本 / 加载器）完全一致。
+fn pagination_matches_filters(
+    page: &SearchPagination,
+    query: &str,
+    mc_version: Option<&str>,
+    loader: Option<LoaderKind>,
+) -> bool {
+    let norm_loader = |l: Option<LoaderKind>| l.filter(|k| *k != LoaderKind::Vanilla);
+    page.query.trim().eq_ignore_ascii_case(query.trim())
+        && page.mc_version.as_deref() == mc_version
+        && norm_loader(page.loader) == norm_loader(loader)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{collapse_single_line, estimate_description_lines, normalize_detail_description};
+    use hatchy_core::loader::LoaderKind;
+
+    use super::{
+        SearchPagination, collapse_single_line, estimate_description_lines,
+        normalize_detail_description, pagination_matches_filters,
+    };
+
+    #[test]
+    fn pagination_matches_filters_detects_loader_and_version_drift() {
+        let fabric_page = SearchPagination {
+            query: "sodium".to_string(),
+            mc_version: Some("1.21.4".to_string()),
+            loader: Some(LoaderKind::Fabric),
+            ..SearchPagination::default()
+        };
+        assert!(pagination_matches_filters(
+            &fabric_page,
+            "sodium",
+            Some("1.21.4"),
+            Some(LoaderKind::Fabric),
+        ));
+        // 在 CurseForge 切换为 NeoForge 后切回 Modrinth，应识别出已缓存的 Fabric 列表已过期
+        assert!(!pagination_matches_filters(
+            &fabric_page,
+            "sodium",
+            Some("1.21.4"),
+            Some(LoaderKind::NeoForge),
+        ));
+        // MC 版本变更也应触发刷新
+        assert!(!pagination_matches_filters(
+            &fabric_page,
+            "sodium",
+            Some("1.20.1"),
+            Some(LoaderKind::Fabric),
+        ));
+        // 关键词变更也应触发刷新
+        assert!(!pagination_matches_filters(
+            &fabric_page,
+            "create",
+            Some("1.21.4"),
+            Some(LoaderKind::Fabric),
+        ));
+    }
 
     #[test]
     fn collapse_single_line_strips_newlines_and_extra_whitespace() {

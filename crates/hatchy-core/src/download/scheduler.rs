@@ -29,11 +29,19 @@ use crate::download::event::DownloadEvent;
 use crate::download::verify::{hex_lower, is_file_valid};
 use crate::error::{CoreError, Result};
 
+type SharedHttpClientCache = RwLock<Option<(Option<String>, reqwest::Client)>>;
+
 /// 进程级全局 HTTP/HTTPS 代理配置槽位（由 UI 启动与设置保存时统一写入）。
 static GLOBAL_HTTP_PROXY: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+/// 进程级共享 HTTP 客户端缓存（键为当前生效代理，代理变更时自动失效重建，避免重复建连接池与 TLS 握手）。
+static SHARED_HTTP_CLIENT: OnceLock<SharedHttpClientCache> = OnceLock::new();
 
 fn proxy_slot() -> &'static RwLock<Option<String>> {
     GLOBAL_HTTP_PROXY.get_or_init(|| RwLock::new(None))
+}
+
+fn shared_client_slot() -> &'static SharedHttpClientCache {
+    SHARED_HTTP_CLIENT.get_or_init(|| RwLock::new(None))
 }
 
 /// 校验并规范化用户输入的代理地址。
@@ -64,14 +72,19 @@ pub fn validate_proxy_url(raw: &str) -> Result<String> {
     Ok(normalized)
 }
 
-/// 更新全局 HTTP/HTTPS 代理配置（传入 `None` 或空串则恢复直连）。
+/// 更新全局 HTTP/HTTPS 代理配置（传入 `None` 或空串则恢复直连），并自动失效旧连接池缓存。
 pub fn set_global_http_proxy(proxy: Option<String>) -> Result<()> {
     let normalized = match proxy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => Some(validate_proxy_url(raw)?),
         None => None,
     };
-    if let Ok(mut guard) = proxy_slot().write() {
+    if let Ok(mut guard) = proxy_slot().write()
+        && *guard != normalized
+    {
         *guard = normalized;
+        if let Ok(mut client_guard) = shared_client_slot().write() {
+            *client_guard = None;
+        }
     }
     Ok(())
 }
@@ -81,9 +94,21 @@ pub fn get_global_http_proxy() -> Option<String> {
     proxy_slot().read().ok().and_then(|g| g.clone())
 }
 
-/// 创建复用连接池的标准 Hatchy HTTP 客户端（自动注入已配置的全局网络代理）。
+/// 获取复用全局连接池的标准 Hatchy HTTP 客户端（自动注入已配置的全局网络代理；代理不变时零开销复用）。
 pub fn build_http_client() -> Result<reqwest::Client> {
-    build_http_client_with_proxy(get_global_http_proxy().as_deref())
+    let current_proxy = get_global_http_proxy();
+    if let Ok(guard) = shared_client_slot().read()
+        && let Some((cached_proxy, client)) = guard.as_ref()
+        && *cached_proxy == current_proxy
+    {
+        return Ok(client.clone());
+    }
+
+    let client = build_http_client_with_proxy(current_proxy.as_deref())?;
+    if let Ok(mut guard) = shared_client_slot().write() {
+        *guard = Some((current_proxy, client.clone()));
+    }
+    Ok(client)
 }
 
 /// 按指定代理地址构造标准 Hatchy HTTP 客户端（`None` 表示直连）。
@@ -95,6 +120,8 @@ pub fn build_http_client_with_proxy(proxy_url: Option<&str>) -> Result<reqwest::
     let user_agent = format!("Hatchy/{}", core_version());
     let mut builder = reqwest::Client::builder()
         .user_agent(user_agent)
+        .gzip(true)
+        .brotli(true)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(CHUNK_READ_TIMEOUT)
         .tcp_keepalive(Duration::from_secs(15))
@@ -652,5 +679,33 @@ mod tests {
         assert_eq!(tasks[1].name, "music.ogg");
         assert_eq!(tasks[2].name, "small.json");
         assert_eq!(tasks[3].name, "unknown.bin");
+    }
+
+    #[test]
+    fn shared_http_client_caches_and_invalidates_on_proxy_change() {
+        set_global_http_proxy(None).unwrap();
+        let _c1 = build_http_client().unwrap();
+        {
+            let guard = shared_client_slot().read().unwrap();
+            assert!(guard.as_ref().is_some_and(|(p, _)| p.is_none()));
+        }
+
+        // 切换代理后应自动清空旧缓存，下次调用重新构造带新代理的共享客户端
+        set_global_http_proxy(Some("http://127.0.0.1:7890".to_string())).unwrap();
+        {
+            let guard = shared_client_slot().read().unwrap();
+            assert!(guard.is_none(), "切换代理后应立即失效旧连接池缓存");
+        }
+        let _c2 = build_http_client().unwrap();
+        {
+            let guard = shared_client_slot().read().unwrap();
+            assert_eq!(
+                guard.as_ref().and_then(|(p, _)| p.as_deref()),
+                Some("http://127.0.0.1:7890")
+            );
+        }
+
+        // 恢复默认直连状态，避免影响同进程其它单元测试
+        set_global_http_proxy(None).unwrap();
     }
 }

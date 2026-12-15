@@ -18,7 +18,12 @@ use crate::state::{PendingWardrobeAction, WardrobeState};
 /// 皮肤与披风长期业务状态管理器。
 pub struct WardrobeManager {
     pub state: WardrobeState,
+    /// 等待微软静默续期完成后自动执行的挂起衣柜操作
     pub pending_action: Option<PendingWardrobeAction>,
+    /// 当前正在网络执行中的衣柜操作（用于 401 令牌提前失效时自动续期并重放一次）
+    pub inflight_action: Option<PendingWardrobeAction>,
+    /// 衣柜异步请求递增序号（丢弃乱序或过期的旧回调，防止覆盖新状态）
+    pub active_request_id: u64,
     pub saved_skins: Vec<SavedSkinEntry>,
 }
 
@@ -27,8 +32,16 @@ impl WardrobeManager {
         Self {
             state: initial_state,
             pending_action: None,
+            inflight_action: None,
+            active_request_id: 0,
             saved_skins,
         }
+    }
+
+    /// 为新派发的衣柜云端请求分配递增序号。
+    pub fn next_request_id(&mut self) -> u64 {
+        self.active_request_id = self.active_request_id.wrapping_add(1).max(1);
+        self.active_request_id
     }
 
     /// 是否存在进行中的云端档案拉取或皮肤/披风上传同步任务。
@@ -111,10 +124,16 @@ impl WardrobeManager {
         Ok(entry.name)
     }
 
-    /// 切换账号时清理旧微软账号的云端档案缓存，恢复默认预览皮肤。
+    /// 切换账号时清理旧微软账号的云端档案缓存并递增请求序号使旧回调自动失效，恢复默认预览皮肤。
     pub fn reset_for_account_switch(&mut self, cx: &mut Context<Self>) {
+        self.active_request_id = self.active_request_id.wrapping_add(1).max(1);
+        self.pending_action = None;
+        self.inflight_action = None;
         self.state.account_uuid = None;
+        self.state.profile_complete = false;
         self.state.profile = None;
+        self.state.loading = false;
+        self.state.busy = false;
         self.state.cape_texture = None;
         self.state.cape_previews.clear();
         self.state.error = None;
@@ -134,14 +153,21 @@ impl WardrobeManager {
     #[allow(clippy::too_many_arguments)]
     pub fn on_profile_loaded(
         &mut self,
+        request_id: u64,
         uuid: String,
         profile: MinecraftProfile,
         skin_texture: Option<Arc<SkinTextureData>>,
         skin_png_bytes: Option<Vec<u8>>,
         cape_texture: Option<Arc<CapeTextureData>>,
         cape_previews: HashMap<String, PathBuf>,
+        texture_warning: Option<String>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
+        if request_id != self.active_request_id {
+            return false;
+        }
+        self.inflight_action = None;
+
         if let Some(active_skin) = profile.active_skin() {
             self.state.selected_variant = SkinModelVariant::from_str_lossy(&active_skin.variant);
         }
@@ -159,23 +185,71 @@ impl WardrobeManager {
         self.state.cape_previews = cape_previews;
         self.state.texture_epoch = self.state.texture_epoch.wrapping_add(1);
         self.state.account_uuid = Some(uuid);
+        self.state.profile_complete = texture_warning.is_none();
         self.state.profile = Some(profile);
         self.state.loading = false;
         self.state.busy = false;
-        self.state.error = None;
+        self.state.error = texture_warning;
         self.state.previewing_local_skin_id = None;
+        cx.notify();
+        true
+    }
+
+    /// 阶段二后台并发补齐的披风卡片预览图增量合并（仅在 `request_id` 与当前账号匹配时生效）。
+    pub fn on_cape_previews_updated(
+        &mut self,
+        request_id: u64,
+        uuid: &str,
+        cape_previews: HashMap<String, PathBuf>,
+        failed_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if request_id != self.active_request_id
+            || self.state.account_uuid.as_deref() != Some(uuid)
+        {
+            return;
+        }
+        self.state.cape_previews.extend(cape_previews);
+        if failed_count > 0 && self.state.error.is_none() {
+            self.state.profile_complete = false;
+            self.state.error = Some(format!(
+                "有 {failed_count} 款披风预览图暂未拉取成功，可点击右上角刷新重试"
+            ));
+        }
         cx.notify();
     }
 
-    pub fn on_action_failed(&mut self, ui_err: String, cx: &mut Context<Self>) {
+    pub fn on_action_failed(
+        &mut self,
+        request_id: u64,
+        ui_err: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if request_id != self.active_request_id {
+            return false;
+        }
+        self.inflight_action = None;
         self.state.loading = false;
         self.state.busy = false;
         self.state.error = Some(ui_err);
         cx.notify();
+        true
     }
 
-    pub fn on_silent_refresh_failed(&mut self, ui_err: String, cx: &mut Context<Self>) {
-        if self.pending_action.take().is_some() {
+    pub fn on_silent_refresh_failed(
+        &mut self,
+        failed_uuid: Option<&str>,
+        ui_err: String,
+        cx: &mut Context<Self>,
+    ) {
+        let should_fail = match (&self.pending_action, failed_uuid) {
+            (Some(pending), Some(u)) => pending.uuid() == u,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if should_fail {
+            self.pending_action = None;
+            self.inflight_action = None;
             self.state.loading = false;
             self.state.busy = false;
             self.state.error = Some(ui_err);

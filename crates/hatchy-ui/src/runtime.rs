@@ -7,7 +7,7 @@
 //! - Modrinth 模组/整合包搜索、自动前置安装与 `.mrpack` 导入
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -15,16 +15,18 @@ use std::time::{Duration, Instant};
 use async_channel::{Receiver, Sender};
 use hatchy_core::auth::{
     AUTH_CALLBACK_TIMEOUT, Account, AccountType, CapeTextureData, MicrosoftOAuthStartInfo,
-    MinecraftProfile, SkinTextureData, StoredYggdrasilSecret, YggdrasilAuthSession,
-    YggdrasilProfile, authenticate_yggdrasil, begin_microsoft_oauth, build_authlib_jvm_args,
-    complete_minecraft_auth, download_mojang_texture_bytes, ensure_authlib_injector_jar,
-    exchange_microsoft_code, fetch_minecraft_profile, fetch_player_avatar_png,
-    hide_active_minecraft_cape, is_valid_png_file, refresh_microsoft_token,
+    MinecraftCapeInfo, MinecraftProfile, SkinTextureData, StoredYggdrasilSecret,
+    YggdrasilAuthSession, YggdrasilProfile, authenticate_yggdrasil, begin_microsoft_oauth,
+    build_authlib_jvm_args, complete_minecraft_auth, complete_minecraft_auth_for_refresh,
+    download_mojang_texture_bytes, ensure_authlib_injector_jar, exchange_microsoft_code,
+    fetch_minecraft_profile, fetch_player_avatar_png, hide_active_minecraft_cape,
+    is_http_unauthorized_error, is_valid_png_file, refresh_microsoft_token,
     render_cape_card_preview_png, resolve_yggdrasil_api_root, save_avatar_from_skin_bytes,
-    set_active_minecraft_cape, upload_minecraft_skin, validate_or_refresh_yggdrasil,
+    set_active_minecraft_cape, texture_url_cache_key, upload_minecraft_skin,
+    validate_or_refresh_yggdrasil, write_file_atomic,
 };
 use hatchy_core::download::{
-    DownloadControl, DownloadEvent, DownloadScheduler, DownloadTask, MirrorSource,
+    DownloadControl, DownloadEvent, DownloadScheduler, DownloadTask, HttpClient, MirrorSource,
     build_http_client, install_version, test_http_proxy,
 };
 use hatchy_core::instance::{
@@ -32,7 +34,8 @@ use hatchy_core::instance::{
     scan_game_dir_versions,
 };
 use hatchy_core::java::{
-    JavaInstallation, discover_java_installations, download_temurin_jre, probe_java_executable,
+    AdoptiumMirrorSource, AdoptiumReleaseCatalog, JavaInstallation, discover_java_installations,
+    download_temurin_jre_with_options, fetch_available_adoptium_releases, probe_java_executable,
 };
 use hatchy_core::launch::{
     GameEvent, GameHandle, GameLogStream, LaunchOptions, prepare_launch, spawn_game,
@@ -46,16 +49,16 @@ use hatchy_core::multiplayer::{
     LanWorldInfo, spawn_lan_discovery_listener,
 };
 use hatchy_core::platform::{
-    CurseForgeFile, CurseForgeModHit, LocalModUpdateInfo, MCMOD_CACHE_MAX_AGE_SECS, McmodDatabase,
-    ModpackImportOptions, ModpackPreview, ModpackStageEvent, ModrinthProjectType,
-    ModrinthSearchHit, ModrinthVersion, RestrictedModInfo, apply_local_mod_update,
-    builtin_curseforge_api_key, check_local_mods_updates,
-    download_curseforge_file_with_dependencies, fetch_cached_remote_icon,
-    fetch_curseforge_mods_by_ids, fetch_project_meta_map, fetch_project_slug_title_map,
-    import_modpack, import_mrpack, inspect_modpack, install_mod_version_with_dependencies,
-    install_mod_with_dependencies, is_mcmod_cache_stale, list_curseforge_mod_files_page,
-    list_project_versions, list_project_versions_filtered, load_cached_mcmod_database,
-    refresh_mcmod_database, search_curseforge_mods_page, search_modrinth_page,
+    CurseForgeFile, CurseForgeModHit, DEFAULT_SEARCH_PAGE_SIZE, LocalModUpdateInfo,
+    MCMOD_CACHE_MAX_AGE_SECS, McmodDatabase, ModpackImportOptions, ModpackPreview,
+    ModpackStageEvent, ModrinthProjectType, ModrinthSearchHit, ModrinthVersion, RestrictedModInfo,
+    apply_local_mod_update, check_local_mods_updates, download_curseforge_file_with_dependencies,
+    fetch_cached_remote_icon, fetch_curseforge_mods_by_ids, fetch_project_meta_map,
+    fetch_project_slug_title_map, import_modpack, import_mrpack, inspect_modpack,
+    install_mod_version_with_dependencies, install_mod_with_dependencies, is_mcmod_cache_stale,
+    list_curseforge_mod_files_page, list_project_versions, list_project_versions_filtered,
+    load_cached_mcmod_database, refresh_mcmod_database, runtime_curseforge_fallback_api_key,
+    search_curseforge_mods_page, search_modrinth_page,
 };
 use hatchy_core::updater::{
     AvailableUpdate, DEFAULT_UPDATE_MANIFEST_URLS, UpdateDownloadProgress, check_for_update,
@@ -137,8 +140,9 @@ pub enum CoreCommand {
     ResumeDownload,
     /// 取消当前下载安装任务
     CancelDownload,
-    /// Modrinth 分页搜索模组或资源
+    /// Modrinth 分页搜索模组或资源（携带递增序号，用于自动取消上一次未完成请求并丢弃过期回包）
     SearchModrinth {
+        request_id: u64,
         query: String,
         project_type: ModrinthProjectType,
         mc_version: Option<String>,
@@ -146,6 +150,8 @@ pub enum CoreCommand {
         offset: usize,
         append: bool,
     },
+    /// 后台静默预热 Modrinth 四类热门首页（模组/整合包/资源包/光影包）至内存 TTL 缓存，实现切标签秒开
+    PrewarmModSearchLists,
     /// 动态分批流式拉取 Modrinth 项目的全部发布版本（首屏先拉最新/预选版本秒开，后台逐批补齐剩余历史版本）
     FetchModrinthProjectVersions {
         project_id: String,
@@ -171,11 +177,16 @@ pub enum CoreCommand {
         /// 若启用前置模组中文重命名则传入 MC 百科词库快照
         mcmod_db_for_deps: Option<Arc<McmodDatabase>>,
     },
-    /// 自动从 Adoptium 下载并解压缺失的 Eclipse Temurin JRE
+    /// 自动从 Adoptium（官方源或国内镜像源）下载并解压缺失的 Eclipse Temurin 运行时
     DownloadAutoJava {
         major_version: u32,
+        mirror: AdoptiumMirrorSource,
         runtimes_dir: PathBuf,
     },
+    /// 取消正在进行的 Adoptium JRE 下载任务
+    CancelAutoJavaDownload,
+    /// 后台查询 Adoptium 全量可下载 Java 主版本清单
+    FetchAdoptiumReleases,
     /// 下载 Modrinth 模组至用户选择的保存目录（可选是否递归下载 required 前置依赖）
     InstallModrinthMod {
         project_id: String,
@@ -271,9 +282,10 @@ pub enum CoreCommand {
     },
     /// 删除外置皮肤站账号的系统钥匙串凭据
     DeleteYggdrasilCredential { account_id: String },
-    /// CurseForge 分页模组检索
+    /// CurseForge 分页模组检索（默认经由 MCIM 免 Key 镜像，仅按需降级官方源）
     SearchCurseForge {
-        api_key: String,
+        request_id: u64,
+        api_key: Option<String>,
         query: String,
         mc_version: Option<String>,
         loader: Option<LoaderKind>,
@@ -347,15 +359,19 @@ pub enum CoreCommand {
     StopGame,
     /// 立即强制终止当前运行中的游戏进程
     ForceStopGame,
-    /// 拉取微软正版玩家完整皮肤与披风档案，并下载缓存 3D 预览所需纹理（同时基于官方皮肤本地刷新头像）
+    /// 拉取微软正版玩家完整皮肤与披风档案，并并发下载缓存 3D 预览所需纹理（同时基于官方皮肤本地刷新头像）
     FetchWardrobeProfile {
+        request_id: u64,
         uuid: String,
         access_token: String,
+        /// 若刚完成静默续期且已有新鲜档案，可直接复用以避免重复调用 `/minecraft/profile`
+        prefetched_profile: Option<MinecraftProfile>,
         avatars_dir: PathBuf,
         cache_dir: PathBuf,
     },
     /// 上传/同步皮肤 PNG 与手臂模型至微软正版账号（同时刷新头像缓存与 3D 纹理）
     UploadMinecraftSkin {
+        request_id: u64,
         uuid: String,
         access_token: String,
         variant: String,
@@ -366,6 +382,7 @@ pub enum CoreCommand {
     },
     /// 装备或隐藏微软正版披风（`cape_id = Some(id)` 装备，`None` 隐藏）
     SetMinecraftCape {
+        request_id: u64,
         uuid: String,
         access_token: String,
         cape_id: Option<String>,
@@ -494,12 +511,14 @@ pub enum CoreEvent {
         error: String,
     },
     ModrinthSearchLoaded {
+        request_id: u64,
         project_type: ModrinthProjectType,
         hits: Vec<ModrinthSearchHit>,
         total_hits: usize,
         append: bool,
     },
     ModrinthSearchFailed {
+        request_id: u64,
         project_type: ModrinthProjectType,
         error: String,
         append: bool,
@@ -525,6 +544,10 @@ pub enum CoreEvent {
         percent: u8,
     },
     JavaDownloadCompleted(Result<JavaInstallation, String>),
+    /// 用户主动取消了 Adoptium JRE 下载
+    JavaDownloadCancelled,
+    /// Adoptium 全量可下载 Java 主版本清单拉取完成
+    AdoptiumReleasesLoaded(AdoptiumReleaseCatalog),
     ModrinthModInstalled {
         title: String,
         files: Vec<String>,
@@ -550,6 +573,8 @@ pub enum CoreEvent {
         account: Account,
         expires_at: i64,
         skin_url: Option<String>,
+        /// 认证同步拿到的完整 Mojang 档案（供衣柜页直接复用）
+        profile: MinecraftProfile,
         silent: bool,
     },
     MsAvatarUpdated {
@@ -561,6 +586,7 @@ pub enum CoreEvent {
         error: String,
     },
     MsAuthFailed {
+        account_uuid: Option<String>,
         silent: bool,
         error: String,
     },
@@ -578,11 +604,13 @@ pub enum CoreEvent {
         error: String,
     },
     CurseForgeSearchLoaded {
+        request_id: u64,
         hits: Vec<CurseForgeModHit>,
         total_count: usize,
         append: bool,
     },
     CurseForgeSearchFailed {
+        request_id: u64,
         error: String,
         append: bool,
     },
@@ -651,8 +679,9 @@ pub enum CoreEvent {
         user_stopped: bool,
     },
     LaunchFailed(String),
-    /// 正版皮肤与披风档案及 3D 预览纹理拉取/修改完成
+    /// 正版皮肤与披风档案及首屏核心 3D 预览纹理拉取/修改完成
     WardrobeProfileLoaded {
+        request_id: u64,
         uuid: String,
         profile: MinecraftProfile,
         skin_texture: Option<Arc<SkinTextureData>>,
@@ -663,11 +692,23 @@ pub enum CoreEvent {
         cape_previews: HashMap<String, PathBuf>,
         /// 操作成功时的可选提示文案（静默刷新为 `None`）
         notice: Option<String>,
+        /// 当关键贴图（激活皮肤或激活披风）在重试后仍未下载成功时的温和提示
+        texture_warning: Option<String>,
+    },
+    /// 阶段二：后台并发补齐的其余已拥有披风卡片预览图增量到达
+    WardrobeCapePreviewsUpdated {
+        request_id: u64,
+        uuid: String,
+        cape_previews: HashMap<String, PathBuf>,
+        failed_count: usize,
     },
     /// 皮肤或披风拉取/修改失败
     WardrobeActionFailed {
+        request_id: u64,
         uuid: String,
         error: String,
+        /// 是否为 HTTP 401 未授权（供 UI 层触发单次静默续期自动恢复）
+        is_unauthorized: bool,
     },
     /// 启动器自动更新检查完成
     AppUpdateChecked {
@@ -822,6 +863,7 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
 
     let active_game: Arc<Mutex<Option<GameHandle>>> = Arc::new(Mutex::new(None));
     let active_download_ctrl: Arc<Mutex<Option<DownloadControl>>> = Arc::new(Mutex::new(None));
+    let active_java_dl_ctrl: Arc<Mutex<Option<DownloadControl>>> = Arc::new(Mutex::new(None));
     let active_server_install_ctrl: Arc<Mutex<Option<DownloadControl>>> =
         Arc::new(Mutex::new(None));
     let active_update_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
@@ -836,6 +878,13 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
         Arc::new(Mutex::new(None));
     let active_mr_detail_req = Arc::new(AtomicU64::new(0));
     let active_cf_detail_req = Arc::new(AtomicU64::new(0));
+    // 搜索在途任务取消句柄与递增序号：发起新检索时立即 Abort 上一次未完成的请求
+    let mut active_mr_search_tasks: HashMap<ModrinthProjectType, tokio::task::AbortHandle> =
+        HashMap::new();
+    let active_mr_search_seq: Arc<Mutex<HashMap<ModrinthProjectType, u64>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let mut active_cf_search_task: Option<tokio::task::AbortHandle> = None;
+    let active_cf_search_seq = Arc::new(AtomicU64::new(0));
     let shared_policy: Arc<RwLock<SharedResourcePolicy>> =
         Arc::new(RwLock::new(SharedResourcePolicy::default()));
 
@@ -1209,6 +1258,7 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                 }
             }
             CoreCommand::SearchModrinth {
+                request_id,
                 query,
                 project_type,
                 mc_version,
@@ -1216,43 +1266,55 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                 offset,
                 append,
             } => {
+                if !append {
+                    if let Some(prev) = active_mr_search_tasks.remove(&project_type) {
+                        prev.abort();
+                    }
+                    if let Ok(mut seq_map) = active_mr_search_seq.lock() {
+                        seq_map.insert(project_type, request_id);
+                    }
+                }
                 let tx = event_tx.clone();
-                tokio::spawn(async move {
-                    match build_http_client() {
-                        Ok(client) => match search_modrinth_page(
+                let seq_guard = Arc::clone(&active_mr_search_seq);
+                let handle = tokio::spawn(async move {
+                    let res = async {
+                        let client = build_http_client()?;
+                        search_modrinth_page(
                             &client,
                             &query,
                             project_type,
                             mc_version.as_deref(),
                             loader,
                             offset,
-                            24,
+                            DEFAULT_SEARCH_PAGE_SIZE,
                         )
                         .await
-                        {
-                            Ok((hits, total_hits)) => {
-                                let _ = tx
-                                    .send(CoreEvent::ModrinthSearchLoaded {
-                                        project_type,
-                                        hits,
-                                        total_hits,
-                                        append,
-                                    })
-                                    .await;
-                            }
-                            Err(err) => {
-                                let _ = tx
-                                    .send(CoreEvent::ModrinthSearchFailed {
-                                        project_type,
-                                        error: err.to_string(),
-                                        append,
-                                    })
-                                    .await;
-                            }
-                        },
+                    }
+                    .await;
+                    let is_latest = seq_guard
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&project_type).copied())
+                        .is_none_or(|cur| cur == request_id);
+                    if !is_latest {
+                        return;
+                    }
+                    match res {
+                        Ok((hits, total_hits)) => {
+                            let _ = tx
+                                .send(CoreEvent::ModrinthSearchLoaded {
+                                    request_id,
+                                    project_type,
+                                    hits,
+                                    total_hits,
+                                    append,
+                                })
+                                .await;
+                        }
                         Err(err) => {
                             let _ = tx
                                 .send(CoreEvent::ModrinthSearchFailed {
+                                    request_id,
                                     project_type,
                                     error: err.to_string(),
                                     append,
@@ -1260,6 +1322,41 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                                 .await;
                         }
                     }
+                });
+                if !append {
+                    active_mr_search_tasks.insert(project_type, handle.abort_handle());
+                }
+            }
+            CoreCommand::PrewarmModSearchLists => {
+                tokio::spawn(async move {
+                    let Ok(client) = build_http_client() else {
+                        return;
+                    };
+                    // 并发静默预热四类热门第 1 页至全局 ModSearchService 10 分钟内存 TTL 缓存
+                    // （已命中缓存的分类会自动零开销跳过；利用同一 HTTP/2 连接池极速完成）
+                    let types = [
+                        ModrinthProjectType::Mod,
+                        ModrinthProjectType::Modpack,
+                        ModrinthProjectType::ResourcePack,
+                        ModrinthProjectType::Shader,
+                    ];
+                    let mut set = tokio::task::JoinSet::new();
+                    for project_type in types {
+                        let c = client.clone();
+                        set.spawn(async move {
+                            let _ = search_modrinth_page(
+                                &c,
+                                "",
+                                project_type,
+                                None,
+                                None,
+                                0,
+                                DEFAULT_SEARCH_PAGE_SIZE,
+                            )
+                            .await;
+                        });
+                    }
+                    while set.join_next().await.is_some() {}
                 });
             }
             CoreCommand::CancelModrinthVersionsFetch => {
@@ -1518,17 +1615,23 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
             }
             CoreCommand::DownloadAutoJava {
                 major_version,
+                mirror,
                 runtimes_dir,
             } => {
                 let tx = event_tx.clone();
+                let ctrl_slot = Arc::clone(&active_java_dl_ctrl);
                 tokio::spawn(async move {
+                    let guard = ActiveDownloadGuard::acquire(&ctrl_slot);
+                    let control = guard.control();
                     let res = match build_http_client() {
                         Ok(client) => {
                             let tx_prog = tx.clone();
-                            download_temurin_jre(
+                            download_temurin_jre_with_options(
                                 &client,
                                 major_version,
+                                mirror,
                                 &runtimes_dir,
+                                Some(control),
                                 move |stage, percent| {
                                     let _ = tx_prog.try_send(CoreEvent::JavaDownloadProgress {
                                         major: major_version,
@@ -1538,11 +1641,40 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                                 },
                             )
                             .await
-                            .map_err(|e| e.to_string())
                         }
-                        Err(err) => Err(err.to_string()),
+                        Err(err) => Err(err),
                     };
-                    let _ = tx.send(CoreEvent::JavaDownloadCompleted(res)).await;
+                    drop(guard);
+                    match res {
+                        Ok(info) => {
+                            let _ = tx.send(CoreEvent::JavaDownloadCompleted(Ok(info))).await;
+                        }
+                        Err(hatchy_core::CoreError::Cancelled) => {
+                            let _ = tx.send(CoreEvent::JavaDownloadCancelled).await;
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(CoreEvent::JavaDownloadCompleted(Err(err.to_string())))
+                                .await;
+                        }
+                    }
+                });
+            }
+            CoreCommand::CancelAutoJavaDownload => {
+                if let Ok(guard) = active_java_dl_ctrl.lock()
+                    && let Some(ctrl) = guard.as_ref()
+                {
+                    ctrl.cancel();
+                }
+            }
+            CoreCommand::FetchAdoptiumReleases => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    if let Ok(client) = build_http_client()
+                        && let Ok(catalog) = fetch_available_adoptium_releases(&client).await
+                    {
+                        let _ = tx.send(CoreEvent::AdoptiumReleasesLoaded(catalog)).await;
+                    }
                 });
             }
             CoreCommand::InstallModrinthMod {
@@ -1915,7 +2047,7 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                         mc_version_override,
                         loader_kind_override,
                         loader_version_override,
-                        curseforge_api_key: builtin_curseforge_api_key().map(str::to_string),
+                        curseforge_api_key: runtime_curseforge_fallback_api_key(),
                         concurrency,
                     };
                     let res = import_modpack(
@@ -2016,6 +2148,7 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                             warn!(error = %err, "微软浏览器回调登录失败");
                             let _ = tx
                                 .send(CoreEvent::MsAuthFailed {
+                                    account_uuid: None,
                                     silent: false,
                                     error: err.to_string(),
                                 })
@@ -2037,12 +2170,14 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
             } => {
                 let tx = event_tx.clone();
                 tokio::spawn(async move {
+                    let uuid_for_err = account_uuid.clone();
                     if let Err(err) =
                         execute_ms_silent_refresh(account_uuid, avatars_dir, tx.clone()).await
                     {
-                        warn!(error = %err, "微软令牌自动静默续期失败");
+                        warn!(uuid = %uuid_for_err, error = %err, "微软令牌自动静默续期失败");
                         let _ = tx
                             .send(CoreEvent::MsAuthFailed {
+                                account_uuid: Some(uuid_for_err),
                                 silent: true,
                                 error: err.to_string(),
                             })
@@ -2233,6 +2368,7 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                 });
             }
             CoreCommand::SearchCurseForge {
+                request_id,
                 api_key,
                 query,
                 mc_version,
@@ -2240,26 +2376,37 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                 offset,
                 append,
             } => {
+                if !append {
+                    if let Some(prev) = active_cf_search_task.take() {
+                        prev.abort();
+                    }
+                    active_cf_search_seq.store(request_id, Ordering::SeqCst);
+                }
                 let tx = event_tx.clone();
-                tokio::spawn(async move {
+                let seq_guard = Arc::clone(&active_cf_search_seq);
+                let handle = tokio::spawn(async move {
                     let res = async {
                         let client = build_http_client()?;
                         search_curseforge_mods_page(
                             &client,
-                            &api_key,
+                            api_key.as_deref().unwrap_or(""),
                             &query,
                             mc_version.as_deref(),
                             loader,
                             offset,
-                            24,
+                            DEFAULT_SEARCH_PAGE_SIZE,
                         )
                         .await
                     }
                     .await;
+                    if seq_guard.load(Ordering::SeqCst) != request_id {
+                        return;
+                    }
                     match res {
                         Ok((hits, total_count)) => {
                             let _ = tx
                                 .send(CoreEvent::CurseForgeSearchLoaded {
+                                    request_id,
                                     hits,
                                     total_count,
                                     append,
@@ -2269,6 +2416,7 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                         Err(err) => {
                             let _ = tx
                                 .send(CoreEvent::CurseForgeSearchFailed {
+                                    request_id,
                                     error: err.to_string(),
                                     append,
                                 })
@@ -2276,6 +2424,9 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                         }
                     }
                 });
+                if !append {
+                    active_cf_search_task = Some(handle.abort_handle());
+                }
             }
             CoreCommand::CancelCurseForgeFilesFetch => {
                 active_cf_detail_req.store(0, Ordering::SeqCst);
@@ -2794,8 +2945,10 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                 }
             }
             CoreCommand::FetchWardrobeProfile {
+                request_id,
                 uuid,
                 access_token,
+                prefetched_profile,
                 avatars_dir,
                 cache_dir,
             } => {
@@ -2803,50 +2956,87 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                 tokio::spawn(async move {
                     let res = async {
                         let client = build_http_client()?;
-                        let profile = fetch_minecraft_profile(&client, &access_token).await?;
-                        let (skin_tex, skin_png, cape_tex, cape_previews) =
-                            load_wardrobe_textures(&profile, &cache_dir).await;
-                        anyhow::Ok((profile, skin_tex, skin_png, cape_tex, cape_previews))
+                        let profile = match prefetched_profile {
+                            Some(cached) => cached,
+                            None => fetch_minecraft_profile(&client, &access_token).await?,
+                        };
+                        let primary =
+                            load_wardrobe_primary_textures(&client, &profile, &cache_dir, None)
+                                .await;
+                        anyhow::Ok((client, profile, primary))
                     }
                     .await;
                     match res {
-                        Ok((
-                            profile,
-                            skin_texture,
-                            skin_png_bytes,
-                            cape_texture,
-                            cape_previews,
-                        )) => {
-                            if let Some(ref skin_bytes) = skin_png_bytes
-                                && let Ok(avatar_path) =
-                                    save_avatar_from_skin_bytes(&uuid, skin_bytes, &avatars_dir)
-                                        .await
-                            {
-                                let _ = tx
-                                    .send(CoreEvent::MsAvatarUpdated {
-                                        uuid: uuid.clone(),
-                                        avatar_path,
-                                    })
-                                    .await;
+                        Ok((client, profile, primary)) => {
+                            if let Some(ref skin_bytes) = primary.skin_png_bytes {
+                                let uuid_av = uuid.clone();
+                                let bytes_av = skin_bytes.clone();
+                                let tx_av = tx.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(avatar_path) = save_avatar_from_skin_bytes(
+                                        &uuid_av,
+                                        &bytes_av,
+                                        &avatars_dir,
+                                    )
+                                    .await
+                                    {
+                                        let _ = tx_av
+                                            .send(CoreEvent::MsAvatarUpdated {
+                                                uuid: uuid_av,
+                                                avatar_path,
+                                            })
+                                            .await;
+                                    }
+                                });
                             }
+                            let pending_capes = primary.pending_capes;
                             let _ = tx
                                 .send(CoreEvent::WardrobeProfileLoaded {
-                                    uuid,
+                                    request_id,
+                                    uuid: uuid.clone(),
                                     profile,
-                                    skin_texture,
-                                    skin_png_bytes,
-                                    cape_texture,
-                                    cape_previews,
+                                    skin_texture: primary.skin_texture,
+                                    skin_png_bytes: primary.skin_png_bytes,
+                                    cape_texture: primary.cape_texture,
+                                    cape_previews: primary.cape_previews,
                                     notice: None,
+                                    texture_warning: primary.texture_warning,
                                 })
                                 .await;
+
+                            // 阶段二：后台并发补全其余未命中本地缓存的披风预览卡片
+                            if !pending_capes.is_empty() {
+                                let (more_previews, failed_count) =
+                                    load_remaining_cape_previews(&client, pending_capes, &cache_dir)
+                                        .await;
+                                if !more_previews.is_empty() || failed_count > 0 {
+                                    let _ = tx
+                                        .send(CoreEvent::WardrobeCapePreviewsUpdated {
+                                            request_id,
+                                            uuid,
+                                            cape_previews: more_previews,
+                                            failed_count,
+                                        })
+                                        .await;
+                                }
+                            }
                         }
                         Err(err) => {
-                            warn!(uuid = %uuid, error = %err, "拉取正版皮肤与披风档案失败");
+                            let err_str = err.to_string();
+                            let is_unauthorized = is_http_unauthorized_error(&err_str);
+                            warn!(
+                                uuid = %uuid,
+                                request_id,
+                                is_unauthorized,
+                                error = %err_str,
+                                "拉取正版皮肤与披风档案失败"
+                            );
                             let _ = tx
                                 .send(CoreEvent::WardrobeActionFailed {
+                                    request_id,
                                     uuid,
-                                    error: err.to_string(),
+                                    error: err_str,
+                                    is_unauthorized,
                                 })
                                 .await;
                         }
@@ -2854,6 +3044,7 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                 });
             }
             CoreCommand::UploadMinecraftSkin {
+                request_id,
                 uuid,
                 access_token,
                 variant,
@@ -2874,16 +3065,21 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                             &filename,
                         )
                         .await?;
-                        let local_skin_tex = SkinTextureData::from_png_bytes(&png_bytes)
-                            .ok()
-                            .map(Arc::new);
-                        let (remote_skin_tex, remote_skin_png, cape_tex, cape_previews) =
-                            load_wardrobe_textures(&profile, &cache_dir).await;
-                        let skin_tex = local_skin_tex.or(remote_skin_tex);
-                        let skin_png = Some(png_bytes).or(remote_skin_png);
+                        // 直接将刚上传的皮肤字节写入 URL 对应缓存，避免紧接着再次联网下载
+                        if let Some(active_skin) = profile.active_skin() {
+                            let skin_path = skin_cache_path(&cache_dir, &active_skin.url);
+                            let _ = write_file_atomic(&skin_path, &png_bytes).await;
+                        }
+                        let primary = load_wardrobe_primary_textures(
+                            &client,
+                            &profile,
+                            &cache_dir,
+                            Some(png_bytes.clone()),
+                        )
+                        .await;
 
                         // 上传皮肤成功后直接基于当前皮肤 PNG 在本地重绘单/双层头像（零多余网络请求）
-                        if let Some(ref skin_bytes) = skin_png {
+                        if let Some(ref skin_bytes) = primary.skin_png_bytes {
                             let uuid_av = uuid.clone();
                             let bytes_av = skin_bytes.clone();
                             let tx_av = tx.clone();
@@ -2901,35 +3097,58 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                                 }
                             });
                         }
-                        anyhow::Ok((profile, skin_tex, skin_png, cape_tex, cape_previews))
+                        anyhow::Ok((client, profile, primary))
                     }
                     .await;
                     match res {
-                        Ok((
-                            profile,
-                            skin_texture,
-                            skin_png_bytes,
-                            cape_texture,
-                            cape_previews,
-                        )) => {
+                        Ok((client, profile, primary)) => {
+                            let pending_capes = primary.pending_capes;
                             let _ = tx
                                 .send(CoreEvent::WardrobeProfileLoaded {
-                                    uuid,
+                                    request_id,
+                                    uuid: uuid.clone(),
                                     profile,
-                                    skin_texture,
-                                    skin_png_bytes,
-                                    cape_texture,
-                                    cape_previews,
+                                    skin_texture: primary.skin_texture,
+                                    skin_png_bytes: primary.skin_png_bytes,
+                                    cape_texture: primary.cape_texture,
+                                    cape_previews: primary.cape_previews,
                                     notice: Some("皮肤与手臂模型已同步至 Mojang 云端".to_string()),
+                                    texture_warning: primary.texture_warning,
                                 })
                                 .await;
+
+                            if !pending_capes.is_empty() {
+                                let (more_previews, failed_count) =
+                                    load_remaining_cape_previews(&client, pending_capes, &cache_dir)
+                                        .await;
+                                if !more_previews.is_empty() || failed_count > 0 {
+                                    let _ = tx
+                                        .send(CoreEvent::WardrobeCapePreviewsUpdated {
+                                            request_id,
+                                            uuid,
+                                            cape_previews: more_previews,
+                                            failed_count,
+                                        })
+                                        .await;
+                                }
+                            }
                         }
                         Err(err) => {
-                            warn!(uuid = %uuid, error = %err, "同步正版皮肤失败");
+                            let err_str = err.to_string();
+                            let is_unauthorized = is_http_unauthorized_error(&err_str);
+                            warn!(
+                                uuid = %uuid,
+                                request_id,
+                                is_unauthorized,
+                                error = %err_str,
+                                "同步正版皮肤失败"
+                            );
                             let _ = tx
                                 .send(CoreEvent::WardrobeActionFailed {
+                                    request_id,
                                     uuid,
-                                    error: err.to_string(),
+                                    error: err_str,
+                                    is_unauthorized,
                                 })
                                 .await;
                         }
@@ -2937,6 +3156,7 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                 });
             }
             CoreCommand::SetMinecraftCape {
+                request_id,
                 uuid,
                 access_token,
                 cape_id,
@@ -2962,38 +3182,61 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                                 (p, "已隐藏当前披风".to_string())
                             }
                         };
-                        let (skin_tex, skin_png, cape_tex, cape_previews) =
-                            load_wardrobe_textures(&profile, &cache_dir).await;
-                        anyhow::Ok((profile, skin_tex, skin_png, cape_tex, cape_previews, msg))
+                        let primary =
+                            load_wardrobe_primary_textures(&client, &profile, &cache_dir, None)
+                                .await;
+                        anyhow::Ok((client, profile, primary, msg))
                     }
                     .await;
                     match res {
-                        Ok((
-                            profile,
-                            skin_texture,
-                            skin_png_bytes,
-                            cape_texture,
-                            cape_previews,
-                            msg,
-                        )) => {
+                        Ok((client, profile, primary, msg)) => {
+                            let pending_capes = primary.pending_capes;
                             let _ = tx
                                 .send(CoreEvent::WardrobeProfileLoaded {
-                                    uuid,
+                                    request_id,
+                                    uuid: uuid.clone(),
                                     profile,
-                                    skin_texture,
-                                    skin_png_bytes,
-                                    cape_texture,
-                                    cape_previews,
+                                    skin_texture: primary.skin_texture,
+                                    skin_png_bytes: primary.skin_png_bytes,
+                                    cape_texture: primary.cape_texture,
+                                    cape_previews: primary.cape_previews,
                                     notice: Some(msg),
+                                    texture_warning: primary.texture_warning,
                                 })
                                 .await;
+
+                            if !pending_capes.is_empty() {
+                                let (more_previews, failed_count) =
+                                    load_remaining_cape_previews(&client, pending_capes, &cache_dir)
+                                        .await;
+                                if !more_previews.is_empty() || failed_count > 0 {
+                                    let _ = tx
+                                        .send(CoreEvent::WardrobeCapePreviewsUpdated {
+                                            request_id,
+                                            uuid,
+                                            cape_previews: more_previews,
+                                            failed_count,
+                                        })
+                                        .await;
+                                }
+                            }
                         }
                         Err(err) => {
-                            warn!(uuid = %uuid, error = %err, "切换正版披风失败");
+                            let err_str = err.to_string();
+                            let is_unauthorized = is_http_unauthorized_error(&err_str);
+                            warn!(
+                                uuid = %uuid,
+                                request_id,
+                                is_unauthorized,
+                                error = %err_str,
+                                "切换正版披风失败"
+                            );
                             let _ = tx
                                 .send(CoreEvent::WardrobeActionFailed {
+                                    request_id,
                                     uuid,
-                                    error: err.to_string(),
+                                    error: err_str,
+                                    is_unauthorized,
                                 })
                                 .await;
                         }
@@ -3329,69 +3572,261 @@ fn spawn_mp_health_poller(
     });
 }
 
-/// 下载并解码当前激活皮肤、激活披风与全部已拥有披风的卡片预览图（自动优先升级 HTTPS 与复用本地缓存）。
-async fn load_wardrobe_textures(
-    profile: &MinecraftProfile,
-    cache_dir: &PathBuf,
-) -> (
-    Option<Arc<SkinTextureData>>,
-    Option<Vec<u8>>,
-    Option<Arc<CapeTextureData>>,
-    HashMap<String, PathBuf>,
-) {
-    let _ = tokio::fs::create_dir_all(cache_dir).await;
-    let Ok(client) = build_http_client() else {
-        return (None, None, None, HashMap::new());
-    };
+/// 衣柜首屏核心纹理加载结果（激活皮肤 + 激活披风 + 已命中本地缓存的披风卡片 + 待后台补齐的披风列表）。
+struct WardrobePrimaryTextures {
+    skin_texture: Option<Arc<SkinTextureData>>,
+    skin_png_bytes: Option<Vec<u8>>,
+    cape_texture: Option<Arc<CapeTextureData>>,
+    cape_previews: HashMap<String, PathBuf>,
+    pending_capes: Vec<MinecraftCapeInfo>,
+    texture_warning: Option<String>,
+}
 
-    let skin_png_bytes = if let Some(active_skin) = profile.active_skin() {
-        download_mojang_texture_bytes(&client, &active_skin.url).await
-    } else {
-        None
-    };
-    let skin_tex = skin_png_bytes
-        .as_deref()
-        .and_then(|bytes| SkinTextureData::from_png_bytes(bytes).ok())
-        .map(Arc::new);
+fn skin_cache_path(cache_dir: &Path, skin_url: &str) -> PathBuf {
+    let key = texture_url_cache_key(skin_url);
+    cache_dir.join(format!("skin_{key}.png"))
+}
 
-    let mut active_cape_tex = None;
-    let mut cape_previews = HashMap::new();
-    for cape in &profile.capes {
-        let safe_id: String = cape
-            .id
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
-        let preview_path = cache_dir.join(format!("cape_card_{safe_id}.png"));
-        let raw_path = cache_dir.join(format!("cape_raw_{safe_id}.png"));
+fn cape_cache_paths(cache_dir: &Path, cape_id: &str) -> (PathBuf, PathBuf) {
+    let safe_id: String = cape_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    (
+        cache_dir.join(format!("cape_raw_{safe_id}.png")),
+        cache_dir.join(format!("cape_card_{safe_id}.png")),
+    )
+}
 
-        let raw_bytes = if is_valid_png_file(&raw_path) {
-            tokio::fs::read(&raw_path).await.ok()
-        } else {
-            let fetched = download_mojang_texture_bytes(&client, &cape.url).await;
-            if let Some(ref b) = fetched {
-                let _ = tokio::fs::write(&raw_path, b).await;
+/// 读取或联网下载当前激活皮肤（优先命中本地原子缓存；坏缓存自动删除并重下）。
+async fn load_or_fetch_skin_texture(
+    client: &HttpClient,
+    skin_url: &str,
+    cache_dir: &Path,
+) -> Option<(Arc<SkinTextureData>, Vec<u8>)> {
+    let cache_path = skin_cache_path(cache_dir, skin_url);
+    if is_valid_png_file(&cache_path)
+        && let Ok(bytes) = tokio::fs::read(&cache_path).await
+    {
+        if let Ok(tex) = SkinTextureData::from_png_bytes(&bytes) {
+            return Some((Arc::new(tex), bytes));
+        }
+        // 本地缓存无法解码则删除损坏文件并回退联网重下
+        let _ = tokio::fs::remove_file(&cache_path).await;
+    }
+
+    let bytes = download_mojang_texture_bytes(client, skin_url).await?;
+    let tex = SkinTextureData::from_png_bytes(&bytes).ok()?;
+    let _ = write_file_atomic(&cache_path, &bytes).await;
+    Some((Arc::new(tex), bytes))
+}
+
+/// 读取或联网下载单款披风原始 PNG 并确保正面卡片预览 PNG 落盘就绪（坏缓存自动修复）。
+async fn load_or_fetch_cape_assets(
+    client: &HttpClient,
+    cape: &MinecraftCapeInfo,
+    cache_dir: &Path,
+    need_3d_texture: bool,
+) -> (Option<Arc<CapeTextureData>>, Option<PathBuf>) {
+    let (raw_path, preview_path) = cape_cache_paths(cache_dir, &cape.id);
+
+    // 尝试从本地原始缓存读取并验证解码
+    let mut cached_bytes: Option<Vec<u8>> = None;
+    let mut parsed_3d: Option<CapeTextureData> = None;
+    if is_valid_png_file(&raw_path)
+        && let Ok(bytes) = tokio::fs::read(&raw_path).await
+    {
+        match CapeTextureData::from_png_bytes(&bytes) {
+            Ok(parsed) => {
+                cached_bytes = Some(bytes);
+                if need_3d_texture {
+                    parsed_3d = Some(parsed);
+                }
             }
-            fetched
-        };
-
-        if let Some(bytes) = raw_bytes {
-            if cape.is_active()
-                && let Ok(parsed) = CapeTextureData::from_png_bytes(&bytes)
-            {
-                active_cape_tex = Some(Arc::new(parsed));
-            }
-            if is_valid_png_file(&preview_path) {
-                cape_previews.insert(cape.id.clone(), preview_path);
-            } else if let Ok(card_png) = render_cape_card_preview_png(&bytes)
-                && tokio::fs::write(&preview_path, card_png).await.is_ok()
-            {
-                cape_previews.insert(cape.id.clone(), preview_path);
+            Err(_) => {
+                let _ = tokio::fs::remove_file(&raw_path).await;
+                let _ = tokio::fs::remove_file(&preview_path).await;
             }
         }
     }
 
-    (skin_tex, skin_png_bytes, active_cape_tex, cape_previews)
+    let raw_bytes = match cached_bytes {
+        Some(bytes) => Some(bytes),
+        None => match download_mojang_texture_bytes(client, &cape.url).await {
+            Some(bytes) => match CapeTextureData::from_png_bytes(&bytes) {
+                Ok(parsed) => {
+                    let _ = write_file_atomic(&raw_path, &bytes).await;
+                    if need_3d_texture {
+                        parsed_3d = Some(parsed);
+                    }
+                    Some(bytes)
+                }
+                Err(err) => {
+                    warn!(cape_id = %cape.id, error = %err, "下载的披风贴图解码失败");
+                    None
+                }
+            },
+            None => None,
+        },
+    };
+
+    let preview_ok = if is_valid_png_file(&preview_path) {
+        Some(preview_path)
+    } else if let Some(ref bytes) = raw_bytes {
+        match render_cape_card_preview_png(bytes) {
+            Ok(card_png) if write_file_atomic(&preview_path, &card_png).await.is_ok() => {
+                Some(preview_path)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    (parsed_3d.map(Arc::new), preview_ok)
+}
+
+/// 阶段一：并发加载当前激活皮肤 + 当前激活披风，并立即收集所有已命中本地缓存的披风卡片，
+/// 其余未缓存披风返回 `pending_capes` 交由阶段二后台并发补齐，不阻塞 3D 舞台首屏呈现。
+async fn load_wardrobe_primary_textures(
+    client: &HttpClient,
+    profile: &MinecraftProfile,
+    cache_dir: &Path,
+    override_skin_png: Option<Vec<u8>>,
+) -> WardrobePrimaryTextures {
+    let _ = tokio::fs::create_dir_all(cache_dir).await;
+
+    let active_skin = profile.active_skin().cloned();
+    let active_cape = profile.active_cape().cloned();
+
+    let skin_fut = async {
+        if let Some(local_bytes) = override_skin_png
+            && let Ok(tex) = SkinTextureData::from_png_bytes(&local_bytes)
+        {
+            return (Some(Arc::new(tex)), Some(local_bytes), false);
+        }
+        match active_skin.as_ref() {
+            Some(skin_info) => match load_or_fetch_skin_texture(client, &skin_info.url, cache_dir).await {
+                Some((tex, bytes)) => (Some(tex), Some(bytes), false),
+                None => (None, None, true),
+            },
+            None => (None, None, false),
+        }
+    };
+
+    let active_cape_fut = async {
+        match active_cape.as_ref() {
+            Some(cape_info) => {
+                let (tex, preview) = load_or_fetch_cape_assets(client, cape_info, cache_dir, true).await;
+                let failed = tex.is_none();
+                (tex, preview.map(|p| (cape_info.id.clone(), p)), failed)
+            }
+            None => (None, None, false),
+        }
+    };
+
+    let ((skin_texture, skin_png_bytes, skin_failed), (cape_texture, active_preview, active_cape_failed)) =
+        tokio::join!(skin_fut, active_cape_fut);
+
+    let mut cape_previews = HashMap::new();
+    if let Some((cid, path)) = active_preview {
+        cape_previews.insert(cid, path);
+    }
+
+    // 扫描其余已拥有披风：命中本地卡片缓存的立刻展示，未命中的推入阶段二并发下载队列
+    let active_cape_id = active_cape.as_ref().map(|c| c.id.as_str());
+    let mut pending_capes = Vec::new();
+    for cape in &profile.capes {
+        if active_cape_id == Some(cape.id.as_str()) {
+            continue;
+        }
+        let (raw_path, preview_path) = cape_cache_paths(cache_dir, &cape.id);
+        if is_valid_png_file(&preview_path) && is_valid_png_file(&raw_path) {
+            cape_previews.insert(cape.id.clone(), preview_path);
+        } else {
+            pending_capes.push(cape.clone());
+        }
+    }
+
+    let texture_warning = match (skin_failed, active_cape_failed) {
+        (true, true) => Some("当前云端皮肤与披风纹理拉取失败，可点击右上角「刷新云端档案」重试".to_string()),
+        (true, false) => Some("当前云端皮肤拉取失败（暂显示默认皮肤），可点击右上角刷新重试".to_string()),
+        (false, true) => Some("当前佩戴的披风纹理拉取失败，可点击右上角刷新重试".to_string()),
+        (false, false) => None,
+    };
+
+    WardrobePrimaryTextures {
+        skin_texture,
+        skin_png_bytes,
+        cape_texture,
+        cape_previews,
+        pending_capes,
+        texture_warning,
+    }
+}
+
+/// 阶段二：有界并发（最多 4 路）下载并生成其余未缓存披风卡片预览图。
+async fn load_remaining_cape_previews(
+    client: &HttpClient,
+    capes: Vec<MinecraftCapeInfo>,
+    cache_dir: &Path,
+) -> (HashMap<String, PathBuf>, usize) {
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut join_set = tokio::task::JoinSet::new();
+    for cape in capes {
+        let sem = Arc::clone(&semaphore);
+        let client = client.clone();
+        let cache_dir = cache_dir.to_path_buf();
+        join_set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return (cape.id, None);
+            };
+            let (_, preview) = load_or_fetch_cape_assets(&client, &cape, &cache_dir, false).await;
+            (cape.id, preview)
+        });
+    }
+
+    let mut previews = HashMap::new();
+    let mut failed_count = 0usize;
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((cape_id, Some(path))) => {
+                previews.insert(cape_id, path);
+            }
+            Ok((_, None)) | Err(_) => {
+                failed_count += 1;
+            }
+        }
+    }
+    (previews, failed_count)
+}
+
+/// 优先利用衣柜皮肤缓存绘制正版头像；未命中缓存时下载后顺手落盘皮肤缓存，避免进入衣柜页重复下载。
+async fn refresh_avatar_with_skin_cache(
+    client: &HttpClient,
+    uuid: &str,
+    skin_url: Option<&str>,
+    avatars_dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    if let Some(url) = skin_url.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(data_dir) = avatars_dir.parent()
+    {
+        let cache_dir = data_dir.join("wardrobe-cache");
+        let cache_path = skin_cache_path(&cache_dir, url);
+        if is_valid_png_file(&cache_path)
+            && let Ok(bytes) = tokio::fs::read(&cache_path).await
+            && let Ok(avatar_path) = save_avatar_from_skin_bytes(uuid, &bytes, avatars_dir).await
+        {
+            return Ok(avatar_path);
+        }
+        if let Some(bytes) = download_mojang_texture_bytes(client, url).await {
+            let _ = write_file_atomic(&cache_path, &bytes).await;
+            let avatar_path = save_avatar_from_skin_bytes(uuid, &bytes, avatars_dir).await?;
+            return Ok(avatar_path);
+        }
+    }
+    let path = fetch_player_avatar_png(client, uuid, skin_url, avatars_dir).await?;
+    Ok(path)
 }
 
 async fn execute_ms_browser_login(
@@ -3429,14 +3864,15 @@ async fn execute_ms_browser_login(
             account: session.account,
             expires_at,
             skin_url: session.skin_url,
+            profile: session.profile,
             silent: false,
         })
         .await;
 
-    // 后台非阻塞直连 Mojang 官方获取皮肤文件并在本地绘制单/双层头像，就绪后静默局部刷新
+    // 后台非阻塞直连 Mojang 官方获取皮肤文件并在本地绘制单/双层头像（同步复用/写入衣柜皮肤缓存）
     let tx_avatar = event_tx.clone();
     tokio::spawn(async move {
-        match fetch_player_avatar_png(
+        match refresh_avatar_with_skin_cache(
             &client,
             &uuid_avatar,
             skin_url_avatar.as_deref(),
@@ -3480,7 +3916,8 @@ async fn execute_ms_silent_refresh(
 
     let client = build_http_client()?;
     let ms_token = refresh_microsoft_token(&client, &refresh_token).await?;
-    let session = complete_minecraft_auth(&client, ms_token).await?;
+    // 静默续期跳过冗余 entitlements 校验，直接换取 MC Token 并带回完整 Profile（skins + capes）
+    let session = complete_minecraft_auth_for_refresh(&client, ms_token).await?;
 
     // 当刷新响应包含新 refresh_token 时，覆盖更新系统钥匙串中保存的凭据
     if let Some(rt_write) = session.refresh_token.clone() {
@@ -3497,13 +3934,14 @@ async fn execute_ms_silent_refresh(
             account: session.account,
             expires_at,
             skin_url: session.skin_url,
+            profile: session.profile,
             silent: true,
         })
         .await;
 
     let tx_avatar = event_tx.clone();
     tokio::spawn(async move {
-        match fetch_player_avatar_png(
+        match refresh_avatar_with_skin_cache(
             &client,
             &uuid_avatar,
             skin_url_avatar.as_deref(),
