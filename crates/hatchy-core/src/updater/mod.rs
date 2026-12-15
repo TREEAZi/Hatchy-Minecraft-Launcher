@@ -2,7 +2,7 @@
 //!
 //! 职责：
 //! - SemVer 语义化版本解析与精确比对
-//! - 静态 `latest.json` 双源（Cloudflare R2 + GitHub Releases）故障转移拉取与解析
+//! - 静态 `latest.json` 多源（CDN 加速 + Cloudflare R2 + GitHub Releases）故障转移拉取与解析
 //! - 多镜像 URL 流式下载、进度汇报、用户取消与 `SHA-256` 严格完整性校验
 //! - 安全 ZIP 解压（严格拦截 `..` 路径穿越与绝对路径）至暂存目录
 //! - 目标目录写权限预检、`sysinfo` 轮询等待旧进程退出、`.bak` 备份替换与失败自动回滚
@@ -31,8 +31,9 @@ use tracing::{info, warn};
 
 use crate::{CoreError, Result};
 
-/// 默认更新清单拉取源列表（按优先级依次故障转移：Cloudflare R2 优先，GitHub Releases 兜底）。
+/// 默认更新清单拉取源列表（按优先级依次故障转移：CDN 加速优先，Cloudflare R2 备用，GitHub Releases 兜底）。
 pub const DEFAULT_UPDATE_MANIFEST_URLS: &[&str] = &[
+    "https://dl.cdn.hatchy.top/latest.json",
     "https://dl.hatchy.top/latest.json",
     "https://github.com/TREEAZi/Hatchy-Minecraft-Launcher/releases/latest/download/latest.json",
 ];
@@ -1131,12 +1132,13 @@ mod tests {
             "assets": {
                 "windows-x86_64": {
                     "urls": [
+                        "https://dl.cdn.hatchy.top/releases/v0.2.0/Hatchy-windows-x86_64.zip",
                         "https://dl.hatchy.top/releases/v0.2.0/Hatchy-windows-x86_64.zip",
                         "https://github.com/TREEAZi/Hatchy-Minecraft-Launcher/releases/download/v0.2.0/Hatchy-windows-x86_64.zip"
                     ],
                     "size": 12582912,
                     "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-                    "exe_url": "https://dl.hatchy.top/releases/v0.2.0/hatchy.exe"
+                    "exe_url": "https://dl.cdn.hatchy.top/releases/v0.2.0/hatchy.exe"
                 }
             }
         }"#;
@@ -1152,7 +1154,7 @@ mod tests {
         .expect("应当检测到新版本");
 
         assert_eq!(resolved.version, "0.2.0");
-        assert_eq!(resolved.urls.len(), 2);
+        assert_eq!(resolved.urls.len(), 3);
         assert_eq!(resolved.size, 12582912);
 
         // 当前版本已是 0.2.0 时返回 None

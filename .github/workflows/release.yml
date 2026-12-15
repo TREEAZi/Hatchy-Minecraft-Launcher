@@ -21,6 +21,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   R2_BUCKET: hatchy-releases
+  CDN_PUBLIC_BASE_URL: https://dl.cdn.hatchy.top
   R2_PUBLIC_BASE_URL: https://dl.hatchy.top
 
 jobs:
@@ -117,6 +118,7 @@ jobs:
             }
             $notes | Set-Content -Path dist/release-notes.md -Encoding utf8NoBOM
             $repo = "${{ github.repository }}"
+            $cdnBaseUrl = "${{ env.CDN_PUBLIC_BASE_URL }}"
             $baseUrl = "${{ env.R2_PUBLIC_BASE_URL }}"
 
             $manifest = [ordered]@{
@@ -127,12 +129,13 @@ jobs:
               assets = [ordered]@{
                 "windows-x86_64" = [ordered]@{
                   urls = @(
+                    "$cdnBaseUrl/releases/$tag/Hatchy-windows-x86_64.zip",
                     "$baseUrl/releases/$tag/Hatchy-windows-x86_64.zip",
                     "https://github.com/$repo/releases/download/$tag/Hatchy-windows-x86_64.zip"
                   )
                   size = [int64]$zipItem.Length
                   sha256 = $zipSha256
-                  exe_url = "$baseUrl/releases/$tag/hatchy.exe"
+                  exe_url = "$cdnBaseUrl/releases/$tag/hatchy.exe"
                   exe_size = [int64]$exeItem.Length
                   exe_sha256 = $exeSha256
                 }
