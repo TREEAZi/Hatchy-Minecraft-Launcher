@@ -9,7 +9,9 @@ use tracing::{debug, info};
 use crate::download::atomic::{InstallDirGuard, write_file_atomic};
 use crate::download::checksum::Checksum;
 use crate::download::control::DownloadControl;
-use crate::download::engine::{BatchOptions, BytesDownloadRequest, DownloadEngine, FileDownloadRequest};
+use crate::download::engine::{
+    BatchOptions, BytesDownloadRequest, DownloadEngine, FileDownloadRequest,
+};
 use crate::download::event::DownloadEvent;
 use crate::download::mirror::SourceStrategy;
 use crate::download::scheduler::DownloadSummary;

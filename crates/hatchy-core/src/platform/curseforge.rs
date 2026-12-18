@@ -499,7 +499,13 @@ pub async fn search_curseforge_mods_page(
             limit,
         )
         .await?;
-    debug!(query, offset, total_count, ?origin, "CurseForge 分页模组检索完成");
+    debug!(
+        query,
+        offset,
+        total_count,
+        ?origin,
+        "CurseForge 分页模组检索完成"
+    );
     Ok((hits, total_count))
 }
 
@@ -549,7 +555,9 @@ pub async fn list_curseforge_mod_files_page(
     let primary_url = svc.endpoints().curseforge_url(true, &path);
     let fallback_url = svc.endpoints().curseforge_url(false, &path);
     let key_override = (!api_key.trim().is_empty()).then_some(api_key.trim());
-    let fallback_auth = svc.endpoints().resolve_curseforge_fallback_auth(key_override);
+    let fallback_auth = svc
+        .endpoints()
+        .resolve_curseforge_fallback_auth(key_override);
 
     let params_ref: &[(String, String)] = &params;
     let fallback_url_ref = fallback_url.as_str();
@@ -615,7 +623,9 @@ pub async fn fetch_curseforge_mods_by_ids(
     let primary_url = svc.endpoints().curseforge_url(true, "mods");
     let fallback_url = svc.endpoints().curseforge_url(false, "mods");
     let key_override = (!api_key.trim().is_empty()).then_some(api_key.trim());
-    let fallback_auth = svc.endpoints().resolve_curseforge_fallback_auth(key_override);
+    let fallback_auth = svc
+        .endpoints()
+        .resolve_curseforge_fallback_auth(key_override);
 
     for chunk in unique_ids.chunks(50) {
         let req_body = CfGetModsReq { mod_ids: chunk };
@@ -680,7 +690,9 @@ pub async fn fetch_curseforge_mod_details_by_ids(
     let primary_url = svc.endpoints().curseforge_url(true, "mods");
     let fallback_url = svc.endpoints().curseforge_url(false, "mods");
     let key_override = (!api_key.trim().is_empty()).then_some(api_key.trim());
-    let fallback_auth = svc.endpoints().resolve_curseforge_fallback_auth(key_override);
+    let fallback_auth = svc
+        .endpoints()
+        .resolve_curseforge_fallback_auth(key_override);
 
     for chunk in unique_ids.chunks(50) {
         let req_body = CfGetModsReq { mod_ids: chunk };
@@ -753,7 +765,9 @@ pub async fn fetch_curseforge_files_by_ids(
     let primary_url = svc.endpoints().curseforge_url(true, "mods/files");
     let fallback_url = svc.endpoints().curseforge_url(false, "mods/files");
     let key_override = (!api_key.trim().is_empty()).then_some(api_key.trim());
-    let fallback_auth = svc.endpoints().resolve_curseforge_fallback_auth(key_override);
+    let fallback_auth = svc
+        .endpoints()
+        .resolve_curseforge_fallback_auth(key_override);
 
     for chunk in unique_ids.chunks(50) {
         let req_body = CfGetFilesReq { file_ids: chunk };
@@ -798,7 +812,9 @@ pub async fn fetch_curseforge_single_file(
     let primary_url = svc.endpoints().curseforge_url(true, &path);
     let fallback_url = svc.endpoints().curseforge_url(false, &path);
     let key_override = (!api_key.trim().is_empty()).then_some(api_key.trim());
-    let fallback_auth = svc.endpoints().resolve_curseforge_fallback_auth(key_override);
+    let fallback_auth = svc
+        .endpoints()
+        .resolve_curseforge_fallback_auth(key_override);
     let empty: &[(String, String)] = &[];
     let fallback_url_ref = fallback_url.as_str();
 
@@ -1321,7 +1337,9 @@ struct CfFingerprintExactMatch {
 }
 
 /// 在阻塞线程池中并发计算多个本地文件的 CurseForge MurmurHash2 指纹。
-async fn compute_files_curseforge_fingerprints_parallel(paths: Vec<PathBuf>) -> Vec<(u32, PathBuf)> {
+async fn compute_files_curseforge_fingerprints_parallel(
+    paths: Vec<PathBuf>,
+) -> Vec<(u32, PathBuf)> {
     if paths.is_empty() {
         return Vec::new();
     }
@@ -1382,7 +1400,9 @@ pub async fn match_curseforge_fingerprints(
     let primary_url = svc.endpoints().curseforge_url(true, &endpoint_path);
     let fallback_url = svc.endpoints().curseforge_url(false, &endpoint_path);
     let key_override = (!api_key.trim().is_empty()).then_some(api_key.trim());
-    let fallback_auth = svc.endpoints().resolve_curseforge_fallback_auth(key_override);
+    let fallback_auth = svc
+        .endpoints()
+        .resolve_curseforge_fallback_auth(key_override);
 
     let mut any_ok = false;
     let mut last_err: Option<CoreError> = None;
@@ -1420,7 +1440,11 @@ pub async fn match_curseforge_fingerprints(
                     let fp = m.file.file_fingerprint as u32;
                     let mod_id = if m.id > 0 { m.id } else { m.file.mod_id };
                     let file = raw_file_to_cf_file(m.file);
-                    let latest_files = m.latest_files.into_iter().map(raw_file_to_cf_file).collect();
+                    let latest_files = m
+                        .latest_files
+                        .into_iter()
+                        .map(raw_file_to_cf_file)
+                        .collect();
                     if fp > 0 {
                         out.insert(
                             fp,
@@ -1551,11 +1575,7 @@ fn pick_latest_compatible_curseforge_update<'a>(
     }
 
     // 按发布日期降序 → 文件 ID 降序排列
-    compatible.sort_by(|a, b| {
-        b.file_date
-            .cmp(&a.file_date)
-            .then_with(|| b.id.cmp(&a.id))
-    });
+    compatible.sort_by(|a, b| b.file_date.cmp(&a.file_date).then_with(|| b.id.cmp(&a.id)));
 
     // 优先选择新于当前版本的最新 Release；若无更新的 Release，则允许更新的 Beta/Alpha（与原版保持同级或升级）
     let newer_release = compatible
@@ -1565,9 +1585,9 @@ fn pick_latest_compatible_curseforge_update<'a>(
     if newer_release.is_some() {
         return newer_release;
     }
-    compatible
-        .into_iter()
-        .find(|f| f.release_type <= current.release_type.max(2) && is_curseforge_file_newer(f, current))
+    compatible.into_iter().find(|f| {
+        f.release_type <= current.release_type.max(2) && is_curseforge_file_newer(f, current)
+    })
 }
 
 /// 流式分片通过 CurseForge 指纹识别本地 Mod 并检查更新：
@@ -1639,8 +1659,11 @@ where
         let summaries = fetch_curseforge_mods_by_ids(client, api_key, &mod_ids).await;
 
         let mut immediate_batch = HashMap::new();
-        let mut deferred_items: Vec<(Vec<PathBuf>, CurseForgeFingerprintMatch, Option<CurseForgeModSummary>)> =
-            Vec::new();
+        let mut deferred_items: Vec<(
+            Vec<PathBuf>,
+            CurseForgeFingerprintMatch,
+            Option<CurseForgeModSummary>,
+        )> = Vec::new();
         let mut matched_paths_count = 0usize;
         let mut deferred_paths_count = 0usize;
 
@@ -1652,9 +1675,9 @@ where
             let summary = summaries.get(&m.mod_id).cloned();
 
             let has_mc_match_in_latest = m.latest_files.iter().any(|f| {
-                let mc_ok = mc_filter.as_deref().is_none_or(|mc| {
-                    f.mc_versions().iter().any(|v| v.eq_ignore_ascii_case(mc))
-                });
+                let mc_ok = mc_filter
+                    .as_deref()
+                    .is_none_or(|mc| f.mc_versions().iter().any(|v| v.eq_ignore_ascii_case(mc)));
                 let loader_ok = loader_filter.is_none_or(|l| {
                     let fl = f.loaders();
                     fl.is_empty() || fl.iter().any(|s| s.eq_ignore_ascii_case(l.slug()))

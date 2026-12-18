@@ -209,8 +209,16 @@ mod tests {
         );
         let plan = bmcl.attempt_plan();
         assert_eq!(plan.len(), 4);
-        assert!(plan[0].1.starts_with("https://bmclapi2.bangbang93.com/maven/"));
-        assert!(plan[1].1.starts_with("https://bmclapi2.bangbang93.com/maven/"));
+        assert!(
+            plan[0]
+                .1
+                .starts_with("https://bmclapi2.bangbang93.com/maven/")
+        );
+        assert!(
+            plan[1]
+                .1
+                .starts_with("https://bmclapi2.bangbang93.com/maven/")
+        );
         assert_eq!(plan[2].1, "https://libraries.minecraft.net/com/foo/bar.jar");
         assert_eq!(plan[3].1, "https://libraries.minecraft.net/com/foo/bar.jar");
 

@@ -22,7 +22,9 @@ pub mod scheduler;
 pub mod source;
 pub mod verify;
 
-pub use atomic::{InstallDirGuard, PartFileGuard, atomic_rename_with_retry, part_file_path, write_file_atomic};
+pub use atomic::{
+    InstallDirGuard, PartFileGuard, atomic_rename_with_retry, part_file_path, write_file_atomic,
+};
 pub use checksum::{
     Checksum, MultiHasher, compute_bytes_sha1, compute_bytes_sha256, compute_file_sha1,
     compute_file_sha256, hex_lower, verify_file_checksums, verify_file_integrity,

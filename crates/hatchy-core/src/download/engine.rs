@@ -331,15 +331,8 @@ impl DownloadEngine {
                 fallback,
                 hedge_delay,
             } if primary != fallback => {
-                download_bytes_hedged(
-                    &self.client,
-                    req,
-                    primary,
-                    fallback,
-                    *hedge_delay,
-                    control,
-                )
-                .await?
+                download_bytes_hedged(&self.client, req, primary, fallback, *hedge_delay, control)
+                    .await?
             }
             _ => download_bytes_sequential(&self.client, req, control).await?,
         };
@@ -577,7 +570,11 @@ async fn sleep_with_control(control: Option<&DownloadControl>, dur: Duration) ->
 }
 
 fn parse_retry_after_capped(resp: &reqwest::Response) -> Option<Duration> {
-    let raw = resp.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let raw = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?;
     let secs = raw.trim().parse::<u64>().ok()?;
     Some(Duration::from_secs(secs.clamp(1, 15)))
 }
@@ -733,7 +730,9 @@ async fn execute_single_file_task(
                     }
                     let backoff = retry_after.unwrap_or_else(|| {
                         let shift = (retry_attempt.saturating_sub(1)).min(3);
-                        Duration::from_millis(req.policy.base_backoff_ms.saturating_mul(1u64 << shift))
+                        Duration::from_millis(
+                            req.policy.base_backoff_ms.saturating_mul(1u64 << shift),
+                        )
                     });
                     sleep_with_control(control, backoff)
                         .await
@@ -745,10 +744,7 @@ async fn execute_single_file_task(
 
     Err(SingleFailure {
         status_code: last_status,
-        error: CoreError::Download(format!(
-            "文件 `{}` 下载失败: {}",
-            req.name, last_error
-        )),
+        error: CoreError::Download(format!("文件 `{}` 下载失败: {}", req.name, last_error)),
     })
 }
 
@@ -789,7 +785,9 @@ async fn stream_file_attempt(
     };
     let can_resume = req.policy.allow_resume
         && existing_len > 0
-        && req.expected_size.is_none_or(|expected| existing_len < expected);
+        && req
+            .expected_size
+            .is_none_or(|expected| existing_len < expected);
 
     // 显式关闭压缩编码（identity），避免 CDN 透明 gzip/brotli 导致 Content-Length 与 Range 字节偏移错位
     let mut http_req = client
@@ -868,11 +866,17 @@ async fn stream_file_attempt(
     let total_bytes = resp
         .content_length()
         .filter(|&len| len > 0)
-        .map(|len| if resumed { len.saturating_add(existing_len) } else { len })
+        .map(|len| {
+            if resumed {
+                len.saturating_add(existing_len)
+            } else {
+                len
+            }
+        })
         .or(req.expected_size);
 
-    let mut hasher = (!resumed && !req.checksums.is_empty())
-        .then(|| MultiHasher::for_checksums(&req.checksums));
+    let mut hasher =
+        (!resumed && !req.checksums.is_empty()).then(|| MultiHasher::for_checksums(&req.checksums));
     let mut written_bytes: u64 = if resumed { existing_len } else { 0 };
     let mut speed_tracker = SpeedTracker::new(Duration::from_millis(100));
 
@@ -902,7 +906,9 @@ async fn stream_file_attempt(
                             verifying: false,
                         });
                     }
-                    ctrl.checkpoint().await.map_err(|_| AttemptError::Cancelled)?;
+                    ctrl.checkpoint()
+                        .await
+                        .map_err(|_| AttemptError::Cancelled)?;
                     speed_tracker.reset();
                 }
             }
@@ -1195,7 +1201,9 @@ async fn download_bytes_sequential(
                     retry_attempt += 1;
                     let backoff = retry_after.unwrap_or_else(|| {
                         let shift = (retry_attempt.saturating_sub(1)).min(3);
-                        Duration::from_millis(req.policy.base_backoff_ms.saturating_mul(1u64 << shift))
+                        Duration::from_millis(
+                            req.policy.base_backoff_ms.saturating_mul(1u64 << shift),
+                        )
                     });
                     sleep_with_control(control, backoff).await?;
                 }

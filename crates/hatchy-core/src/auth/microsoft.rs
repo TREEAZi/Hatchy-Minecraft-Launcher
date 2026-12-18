@@ -304,7 +304,11 @@ fn is_retryable_status(status: reqwest::StatusCode) -> bool {
 }
 
 fn parse_retry_after_cap(resp: &reqwest::Response) -> Option<Duration> {
-    let raw = resp.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let raw = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?;
     let secs = raw.trim().parse::<u64>().ok()?;
     Some(Duration::from_secs(secs.clamp(1, 4)))
 }
@@ -2184,10 +2188,8 @@ mod tests {
 
     #[tokio::test]
     async fn atomic_write_and_png_integrity_reject_truncated_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "hatchy_png_integrity_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("hatchy_png_integrity_test_{}", std::process::id()));
         let _ = tokio::fs::remove_dir_all(&dir).await;
 
         let valid_img = RgbaImage::from_pixel(64, 64, Rgba([10, 20, 30, 255]));

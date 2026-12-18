@@ -1146,7 +1146,10 @@ fn render_saved_skins_card(
                                     .child(
                                         div().text_size(px(10.5)).text_color(colors.muted).child(
                                             if is_previewing {
-                                                format!("{} · 正在 3D 预览", item.variant.display_zh())
+                                                format!(
+                                                    "{} · 正在 3D 预览",
+                                                    item.variant.display_zh()
+                                                )
                                             } else {
                                                 format!("{} · 点击预览", item.variant.display_zh())
                                             },

@@ -606,7 +606,11 @@ async fn fetch_csv_from_mirrors(client: &reqwest::Client, file_name: &str) -> Re
         .iter()
         .map(|base| format!("{base}/{file_name}"))
         .collect();
-    debug!(file = file_name, mirrors = urls.len(), "经统一引擎多源拉取 MC 百科映射表");
+    debug!(
+        file = file_name,
+        mirrors = urls.len(),
+        "经统一引擎多源拉取 MC 百科映射表"
+    );
 
     let engine = DownloadEngine::with_client(client.clone());
     let req = BytesDownloadRequest::new(
@@ -620,10 +624,11 @@ async fn fetch_csv_from_mirrors(client: &reqwest::Client, file_name: &str) -> Re
             .with_timeouts(Duration::from_secs(20), Duration::from_secs(20)),
     );
 
-    let bytes = engine
-        .download_bytes(&req, None)
-        .await
-        .map_err(|err| CoreError::Loader(format!("所有镜像均无法拉取 MC 百科映射表 {file_name}: {err}")))?;
+    let bytes = engine.download_bytes(&req, None).await.map_err(|err| {
+        CoreError::Loader(format!(
+            "所有镜像均无法拉取 MC 百科映射表 {file_name}: {err}"
+        ))
+    })?;
     let text = String::from_utf8(bytes)
         .map_err(|err| CoreError::Loader(format!("MC 百科映射表 {file_name} 编码无效: {err}")))?;
     if text.len() < 128 {

@@ -274,10 +274,7 @@ async fn query_adoptium_zip_asset(
     }))
 }
 
-async fn run_cancellable<T, F>(
-    control: Option<&DownloadControl>,
-    fut: F,
-) -> Result<T>
+async fn run_cancellable<T, F>(control: Option<&DownloadControl>, fut: F) -> Result<T>
 where
     F: std::future::Future<Output = Result<T>>,
 {
@@ -705,9 +702,10 @@ pub async fn download_temurin_jre_with_options(
 
     let archive_clone = archive_path.clone();
     let target_clone = target_dir.clone();
-    let extract_res = tokio::task::spawn_blocking(move || extract_zip_safely(&archive_clone, &target_clone))
-        .await
-        .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())));
+    let extract_res =
+        tokio::task::spawn_blocking(move || extract_zip_safely(&archive_clone, &target_clone))
+            .await
+            .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())));
 
     // 无论成败先清理压缩包释放磁盘空间
     let _ = tokio::fs::remove_file(&archive_path).await;

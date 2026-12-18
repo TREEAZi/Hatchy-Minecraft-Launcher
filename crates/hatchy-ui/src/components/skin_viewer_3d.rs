@@ -481,7 +481,12 @@ pub fn render_skin_viewer_3d_card(
     };
     let back_items = [
         ("skin3d-back-cape", "披风", 62.0, BackEquipmentMode::Cape),
-        ("skin3d-back-elytra", "鞘翅", 62.0, BackEquipmentMode::Elytra),
+        (
+            "skin3d-back-elytra",
+            "鞘翅",
+            62.0,
+            BackEquipmentMode::Elytra,
+        ),
         ("skin3d-back-none", "隐藏", 56.0, BackEquipmentMode::None),
     ]
     .into_iter()

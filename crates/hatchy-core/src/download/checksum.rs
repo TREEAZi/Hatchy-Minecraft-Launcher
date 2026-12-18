@@ -95,10 +95,7 @@ impl MultiHasher {
 
     /// 是否需要计算任意哈希算法。
     pub fn is_active(&self) -> bool {
-        self.sha1.is_some()
-            || self.sha256.is_some()
-            || self.sha512.is_some()
-            || self.md5.is_some()
+        self.sha1.is_some() || self.sha256.is_some() || self.sha512.is_some() || self.md5.is_some()
     }
 
     /// 喂入一段数据块。

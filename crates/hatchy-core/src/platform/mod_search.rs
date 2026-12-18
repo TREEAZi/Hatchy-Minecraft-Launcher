@@ -21,8 +21,8 @@ use tracing::{debug, warn};
 use crate::error::{CoreError, Result};
 use crate::loader::LoaderKind;
 use crate::platform::curseforge::{
-    CurseForgeModHit, parse_curseforge_search_response, runtime_curseforge_fallback_api_key,
-    loader_to_curseforge_type,
+    CurseForgeModHit, loader_to_curseforge_type, parse_curseforge_search_response,
+    runtime_curseforge_fallback_api_key,
 };
 use crate::platform::modrinth::{ModrinthProjectType, ModrinthSearchHit};
 
@@ -338,9 +338,11 @@ impl ModSearchCacheKey {
         page_size: usize,
     ) -> Self {
         let normalized_loader = match (platform, project_type, loader) {
-            (ModSearchPlatform::Modrinth, ModrinthProjectType::ResourcePack | ModrinthProjectType::Shader, _) => {
-                None
-            }
+            (
+                ModSearchPlatform::Modrinth,
+                ModrinthProjectType::ResourcePack | ModrinthProjectType::Shader,
+                _,
+            ) => None,
             (_, _, Some(LoaderKind::Vanilla)) => None,
             (_, _, other) => other,
         };
@@ -653,11 +655,7 @@ impl Default for ModSearchService {
 
 impl ModSearchService {
     /// 按自定义端点、阶梯竞速阈值与缓存 TTL 创建检索服务实例。
-    pub fn new(
-        endpoints: ModSearchEndpoints,
-        hedge_delay: Duration,
-        cache_ttl: Duration,
-    ) -> Self {
+    pub fn new(endpoints: ModSearchEndpoints, hedge_delay: Duration, cache_ttl: Duration) -> Self {
         Self {
             endpoints,
             hedge_delay,
@@ -742,12 +740,7 @@ impl ModSearchService {
         }
     }
 
-    fn insert_cache(
-        &self,
-        key: ModSearchCacheKey,
-        payload: CachedPagePayload,
-        total_hits: usize,
-    ) {
+    fn insert_cache(&self, key: ModSearchCacheKey, payload: CachedPagePayload, total_hits: usize) {
         if self.cache_ttl.is_zero() || self.max_cache_entries == 0 {
             return;
         }
@@ -856,8 +849,14 @@ impl ModSearchService {
             return Ok((hits, total_hits, SearchResultOrigin::MemoryCache));
         }
 
-        let params =
-            build_modrinth_search_params(query, project_type, mc_version, loader, offset, page_size)?;
+        let params = build_modrinth_search_params(
+            query,
+            project_type,
+            mc_version,
+            loader,
+            offset,
+            page_size,
+        )?;
         let primary_url = self.endpoints.modrinth_search_url(true);
         let fallback_url = self.endpoints.modrinth_search_url(false);
 
@@ -870,7 +869,8 @@ impl ModSearchService {
         );
 
         let effective_delay = self.effective_hedge_delay(ModSearchPlatform::Modrinth);
-        let primary_fut = fetch_json_get::<ModrinthSearchResponseRaw>(client, &primary_url, &params, None);
+        let primary_fut =
+            fetch_json_get::<ModrinthSearchResponseRaw>(client, &primary_url, &params, None);
         let fallback_factory = Some(|| {
             debug!(
                 fallback = %fallback_url,
@@ -886,7 +886,10 @@ impl ModSearchService {
         let origin = match winner {
             HedgeWinner::Primary => SearchResultOrigin::McimMirror,
             HedgeWinner::Fallback => {
-                warn!(query = query.trim(), "Modrinth 检索由官方兜底节点胜出（已开启 0ms 自适应双源竞速）");
+                warn!(
+                    query = query.trim(),
+                    "Modrinth 检索由官方兜底节点胜出（已开启 0ms 自适应双源竞速）"
+                );
                 SearchResultOrigin::Official
             }
         };
@@ -925,7 +928,8 @@ impl ModSearchService {
             page,
             page_size,
         );
-        if let Some((CachedPagePayload::CurseForge(hits), total_count)) = self.get_cached(&cache_key)
+        if let Some((CachedPagePayload::CurseForge(hits), total_count)) =
+            self.get_cached(&cache_key)
         {
             debug!(query, page, "CurseForge 搜索命中内存 TTL 快照缓存");
             return Ok((hits, total_count, SearchResultOrigin::MemoryCache));
@@ -1013,7 +1017,10 @@ impl ModSearchService {
         let origin = match winner {
             HedgeWinner::Primary => SearchResultOrigin::McimMirror,
             HedgeWinner::Fallback => {
-                warn!(query = query.trim(), "CurseForge 检索由备用/官方兜底节点胜出");
+                warn!(
+                    query = query.trim(),
+                    "CurseForge 检索由备用/官方兜底节点胜出"
+                );
                 SearchResultOrigin::Official
             }
         };
@@ -1080,8 +1087,11 @@ mod tests {
 
     #[test]
     fn modrinth_facets_and_curseforge_params_map_correctly() {
-        let facets =
-            build_modrinth_facets(ModrinthProjectType::Mod, Some("1.21.4"), Some(LoaderKind::Fabric));
+        let facets = build_modrinth_facets(
+            ModrinthProjectType::Mod,
+            Some("1.21.4"),
+            Some(LoaderKind::Fabric),
+        );
         assert_eq!(
             facets,
             vec![
@@ -1124,15 +1134,9 @@ mod tests {
         assert_eq!(mr_map.get("limit").map(String::as_str), Some("20"));
 
         // 空关键词时应省略 query 参数，避免影响镜像/CDN 公共热门缓存命中率
-        let empty_q_params = build_modrinth_search_params(
-            "   ",
-            ModrinthProjectType::Shader,
-            None,
-            None,
-            0,
-            20,
-        )
-        .expect("空关键词参数构造应成功");
+        let empty_q_params =
+            build_modrinth_search_params("   ", ModrinthProjectType::Shader, None, None, 0, 20)
+                .expect("空关键词参数构造应成功");
         let empty_q_map: HashMap<String, String> = empty_q_params.into_iter().collect();
         assert!(!empty_q_map.contains_key("query"));
         assert_eq!(
@@ -1150,8 +1154,14 @@ mod tests {
         let cf_map: HashMap<String, String> = cf_params.into_iter().collect();
         assert_eq!(cf_map.get("gameId").map(String::as_str), Some("432"));
         assert_eq!(cf_map.get("classId").map(String::as_str), Some("6"));
-        assert_eq!(cf_map.get("searchFilter").map(String::as_str), Some("create"));
-        assert_eq!(cf_map.get("gameVersion").map(String::as_str), Some("1.20.1"));
+        assert_eq!(
+            cf_map.get("searchFilter").map(String::as_str),
+            Some("create")
+        );
+        assert_eq!(
+            cf_map.get("gameVersion").map(String::as_str),
+            Some("1.20.1")
+        );
         assert_eq!(cf_map.get("modLoaderType").map(String::as_str), Some("6"));
         assert_eq!(cf_map.get("index").map(String::as_str), Some("0"));
         assert_eq!(cf_map.get("pageSize").map(String::as_str), Some("20"));
@@ -1336,12 +1346,18 @@ mod tests {
         .to_string();
 
         // 主节点模拟 2500ms 卡顿，备用节点 30ms 极速响应
-        let (primary_base, primary_hits, primary_reqs, h1) =
-            spawn_mock_json_server(Duration::from_millis(2500), "HTTP/1.1 200 OK", slow_primary_body)
-                .await;
-        let (fallback_base, fallback_hits, fallback_reqs, h2) =
-            spawn_mock_json_server(Duration::from_millis(30), "HTTP/1.1 200 OK", fast_fallback_body)
-                .await;
+        let (primary_base, primary_hits, primary_reqs, h1) = spawn_mock_json_server(
+            Duration::from_millis(2500),
+            "HTTP/1.1 200 OK",
+            slow_primary_body,
+        )
+        .await;
+        let (fallback_base, fallback_hits, fallback_reqs, h2) = spawn_mock_json_server(
+            Duration::from_millis(30),
+            "HTTP/1.1 200 OK",
+            fast_fallback_body,
+        )
+        .await;
 
         let service = ModSearchService::new(
             ModSearchEndpoints {
@@ -1375,16 +1391,32 @@ mod tests {
         assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
 
         // 校验：主节点（MCIM）绝不携带 x-api-key；备用官方节点按需携带 x-api-key
-        let p_req = primary_reqs.read().unwrap().first().cloned().unwrap_or_default();
+        let p_req = primary_reqs
+            .read()
+            .unwrap()
+            .first()
+            .cloned()
+            .unwrap_or_default();
         assert!(
             !p_req.to_ascii_lowercase().contains("x-api-key"),
             "MCIM 主节点请求严禁携带 x-api-key，实际请求:\n{p_req}"
         );
-        assert!(p_req.contains("gameId=432") && p_req.contains("classId=6") && p_req.contains("pageSize=20"));
-
-        let f_req = fallback_reqs.read().unwrap().first().cloned().unwrap_or_default();
         assert!(
-            f_req.to_ascii_lowercase().contains("x-api-key: secret-fallback-only-key"),
+            p_req.contains("gameId=432")
+                && p_req.contains("classId=6")
+                && p_req.contains("pageSize=20")
+        );
+
+        let f_req = fallback_reqs
+            .read()
+            .unwrap()
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            f_req
+                .to_ascii_lowercase()
+                .contains("x-api-key: secret-fallback-only-key"),
             "官方备用节点应按需携带 x-api-key，实际请求:\n{f_req}"
         );
 

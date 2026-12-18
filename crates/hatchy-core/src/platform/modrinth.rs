@@ -134,7 +134,15 @@ pub async fn search_modrinth_page(
     limit: usize,
 ) -> Result<(Vec<ModrinthSearchHit>, usize)> {
     let (hits, total_hits, origin) = global_mod_search_service()
-        .search_modrinth_page(client, query, project_type, mc_version, loader, offset, limit)
+        .search_modrinth_page(
+            client,
+            query,
+            project_type,
+            mc_version,
+            loader,
+            offset,
+            limit,
+        )
         .await?;
     debug!(query, offset, total_hits, ?origin, "Modrinth 分页搜索完成");
     Ok((hits, total_hits))
@@ -734,7 +742,9 @@ pub async fn fetch_project_meta_map(
         let delay = svc.effective_hedge_delay(ModSearchPlatform::Modrinth);
         if let Ok((metas, winner)) = execute_hedged_request(
             fetch_json_get::<Vec<ModrinthProjectMeta>>(client, &primary_url, &query, None),
-            Some(|| fetch_json_get::<Vec<ModrinthProjectMeta>>(client, &fallback_url, &query, None)),
+            Some(|| {
+                fetch_json_get::<Vec<ModrinthProjectMeta>>(client, &fallback_url, &query, None)
+            }),
             delay,
         )
         .await
@@ -816,7 +826,12 @@ async fn post_version_files_hedged(
         });
         let delay = svc.effective_hedge_delay(ModSearchPlatform::Modrinth);
         match execute_hedged_request(
-            fetch_json_post::<_, HashMap<String, ModrinthVersion>>(client, &primary_url, &body, None),
+            fetch_json_post::<_, HashMap<String, ModrinthVersion>>(
+                client,
+                &primary_url,
+                &body,
+                None,
+            ),
             Some(|| {
                 fetch_json_post::<_, HashMap<String, ModrinthVersion>>(
                     client,

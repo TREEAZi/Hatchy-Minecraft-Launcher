@@ -24,15 +24,15 @@ pub use curseforge::{
     BUILTIN_CURSEFORGE_API_KEY, CurseForgeDependency, CurseForgeFile, CurseForgeFingerprintMatch,
     CurseForgeModDetail, CurseForgeModHit, CurseForgeModSummary, apply_local_curseforge_mod_update,
     build_edge_cdn_url, builtin_curseforge_api_key, check_local_mods_curseforge_updates,
-    check_local_mods_curseforge_updates_streaming, compute_curseforge_fingerprint_bytes, compute_curseforge_fingerprint_file,
-    curseforge_class_id_to_subdir, curseforge_file_web_url, curseforge_type_to_loader_slug,
-    download_curseforge_file, download_curseforge_file_with_dependencies,
-    fetch_curseforge_files_by_ids, fetch_curseforge_mod_details_by_ids,
-    fetch_curseforge_mods_by_ids, fetch_curseforge_single_file, list_curseforge_mod_files,
-    list_curseforge_mod_files_page, loader_to_curseforge_type, lookup_local_mods_curseforge_meta,
-    match_curseforge_fingerprints, normalize_curseforge_loader_tag,
-    pick_best_matching_curseforge_file, runtime_curseforge_fallback_api_key,
-    search_curseforge_mods, search_curseforge_mods_page,
+    check_local_mods_curseforge_updates_streaming, compute_curseforge_fingerprint_bytes,
+    compute_curseforge_fingerprint_file, curseforge_class_id_to_subdir, curseforge_file_web_url,
+    curseforge_type_to_loader_slug, download_curseforge_file,
+    download_curseforge_file_with_dependencies, fetch_curseforge_files_by_ids,
+    fetch_curseforge_mod_details_by_ids, fetch_curseforge_mods_by_ids,
+    fetch_curseforge_single_file, list_curseforge_mod_files, list_curseforge_mod_files_page,
+    loader_to_curseforge_type, lookup_local_mods_curseforge_meta, match_curseforge_fingerprints,
+    normalize_curseforge_loader_tag, pick_best_matching_curseforge_file,
+    runtime_curseforge_fallback_api_key, search_curseforge_mods, search_curseforge_mods_page,
 };
 pub use mcmod::{
     MCMOD_CACHE_MAX_AGE_SECS, McmodDatabase, McmodEntry, extract_zh_prefix,
@@ -44,9 +44,9 @@ pub use mod_search::{
     DEFAULT_SEARCH_PAGE_SIZE, HedgeWinner, MAX_SEARCH_PAGE_SIZE, MCIM_CURSEFORGE_API_BASE,
     MCIM_MIRROR_ROOT, MCIM_MODRINTH_API_BASE, MINECRAFT_GAME_ID, ModSearchCacheKey,
     ModSearchEndpoints, ModSearchPage, ModSearchPlatform, ModSearchRequest, ModSearchService,
-    NormalizedModHit, OFFICIAL_CURSEFORGE_API_BASE, OFFICIAL_MODRINTH_API_BASE,
-    SearchResultOrigin, build_curseforge_search_params, build_modrinth_facets,
-    build_modrinth_search_params, execute_hedged_request, global_mod_search_service,
+    NormalizedModHit, OFFICIAL_CURSEFORGE_API_BASE, OFFICIAL_MODRINTH_API_BASE, SearchResultOrigin,
+    build_curseforge_search_params, build_modrinth_facets, build_modrinth_search_params,
+    execute_hedged_request, global_mod_search_service,
 };
 pub use modpack::{
     LaunchHints, ModpackFormat, ModpackImportOptions, ModpackImportReport, ModpackPreview,
@@ -56,8 +56,8 @@ pub use modrinth::{
     LocalModUpdateInfo, ModUpdateSource, ModUpdateTarget, ModrinthDependency, ModrinthFile,
     ModrinthProjectMeta, ModrinthProjectType, ModrinthSearchHit, ModrinthVersion,
     apply_local_mod_update, check_local_mods_updates, check_local_mods_updates_streaming,
-    compute_updated_mod_dest, compute_updated_mod_dest_with_zh, download_modrinth_file_to_path, fetch_project_meta_map,
-    fetch_project_slug_title_map, install_mod_version_with_dependencies,
+    compute_updated_mod_dest, compute_updated_mod_dest_with_zh, download_modrinth_file_to_path,
+    fetch_project_meta_map, fetch_project_slug_title_map, install_mod_version_with_dependencies,
     install_mod_with_dependencies, list_project_versions, list_project_versions_filtered,
     lookup_local_mods_remote_meta, pick_best_matching_version, search_modrinth,
     search_modrinth_page,
@@ -370,10 +370,7 @@ pub async fn check_local_mods_updates_dual_streaming(
             "Modrinth 与 CurseForge 更新检查均失败（Modrinth: {mr_err}；CurseForge: {cf_err}）"
         ))),
         _ => {
-            let final_map = state
-                .lock()
-                .map(|st| st.merged.clone())
-                .unwrap_or_default();
+            let final_map = state.lock().map(|st| st.merged.clone()).unwrap_or_default();
             Ok(final_map)
         }
     }
@@ -388,8 +385,15 @@ pub async fn check_local_mods_updates_dual(
     loader: LoaderKind,
 ) -> Result<HashMap<PathBuf, LocalModUpdateInfo>> {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    check_local_mods_updates_dual_streaming(client, curseforge_api_key, mods, mc_version, loader, tx)
-        .await
+    check_local_mods_updates_dual_streaming(
+        client,
+        curseforge_api_key,
+        mods,
+        mc_version,
+        loader,
+        tx,
+    )
+    .await
 }
 
 /// 统一执行单条双源（Modrinth / CurseForge）本地 Mod 更新替换（保留 `.disabled` 状态与可选 `[中文名]` 前缀）。
@@ -433,24 +437,18 @@ mod tests {
     #[test]
     fn rewrite_asset_url_to_mcim_covers_modrinth_and_curseforge_cdns() {
         assert_eq!(
-            rewrite_asset_url_to_mcim(
-                "https://cdn.modrinth.com/data/AANobbMI/icon_96.webp"
-            ),
+            rewrite_asset_url_to_mcim("https://cdn.modrinth.com/data/AANobbMI/icon_96.webp"),
             Some("https://mod.mcimirror.top/data/AANobbMI/icon_96.webp".to_string())
         );
         assert_eq!(
-            rewrite_asset_url_to_mcim(
-                "https://edge.forgecdn.net/files/5123/456/jei.jar"
-            ),
+            rewrite_asset_url_to_mcim("https://edge.forgecdn.net/files/5123/456/jei.jar"),
             Some("https://mod.mcimirror.top/files/5123/456/jei.jar".to_string())
         );
         assert_eq!(
             rewrite_asset_url_to_mcim(
                 "https://mediafilez.forgecdn.net/avatars/thumbnails/1/2/icon.png"
             ),
-            Some(
-                "https://mod.mcimirror.top/avatars/thumbnails/1/2/icon.png".to_string()
-            )
+            Some("https://mod.mcimirror.top/avatars/thumbnails/1/2/icon.png".to_string())
         );
         assert_eq!(rewrite_asset_url_to_mcim("https://example.com/a.png"), None);
     }

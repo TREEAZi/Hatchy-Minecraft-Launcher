@@ -322,7 +322,10 @@ impl CapeTextureData {
             img.put_pixel(34 + lx, 1, mid_dark);
         }
 
-        Self { image: img, scale: 1 }
+        Self {
+            image: img,
+            scale: 1,
+        }
     }
 
     #[inline]
@@ -1099,9 +1102,9 @@ fn render_skin_3d_raw(
     };
 
     // 若切到鞘翅模式且当前无披风（或披风贴图鞘翅区为空），使用内置原版经典灰鞘翅兜底
-    let fallback_elytra =
-        (camera.back_mode == BackEquipmentMode::Elytra && !cape.is_some_and(|c| c.has_elytra_pixels()))
-            .then(CapeTextureData::default_elytra);
+    let fallback_elytra = (camera.back_mode == BackEquipmentMode::Elytra
+        && !cape.is_some_and(|c| c.has_elytra_pixels()))
+    .then(CapeTextureData::default_elytra);
     let effective_cape = match camera.back_mode {
         BackEquipmentMode::Cape => cape,
         BackEquipmentMode::Elytra => fallback_elytra.as_ref().or(cape),

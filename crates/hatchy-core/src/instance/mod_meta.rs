@@ -479,7 +479,9 @@ fn parse_quilt_mod_json(archive: &mut zip::ZipArchive<std::fs::File>) -> Option<
         let version = clean_opt_str(ql.get("version").and_then(|v| v.as_str()));
         let meta = ql.get("metadata");
         let display_name = clean_opt_str(meta.and_then(|m| m.get("name")).and_then(|v| v.as_str()));
-        let icon_entry = meta.and_then(|m| m.get("icon")).and_then(pick_json_icon_path);
+        let icon_entry = meta
+            .and_then(|m| m.get("icon"))
+            .and_then(pick_json_icon_path);
         if mod_id.is_some() || display_name.is_some() || icon_entry.is_some() {
             return Some(ParsedJarMeta {
                 mod_id,
@@ -1030,10 +1032,7 @@ fn write_bytes_atomic_sync(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut rand_buf = [0u8; 4];
     let _ = getrandom::fill(&mut rand_buf);
     let suffix = crate::download::hex_lower(&rand_buf);
-    let file_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("cache");
+    let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("cache");
     let tmp = parent.join(format!(".{file_name}.{suffix}.tmp"));
     if let Err(err) = std::fs::write(&tmp, bytes) {
         let _ = std::fs::remove_file(&tmp);
@@ -1126,7 +1125,10 @@ logoFile="/logo.png"
 "#;
         build_mock_jar(
             &jar,
-            &[("META-INF/neoforge.mods.toml", toml_text), ("logo.png", &png)],
+            &[
+                ("META-INF/neoforge.mods.toml", toml_text),
+                ("logo.png", &png),
+            ],
         );
 
         let meta = inspect_local_mod_jar(&jar, &cache);
@@ -1247,7 +1249,10 @@ logoFile="/logo.png"
             batches += 1;
         });
         assert_eq!(batches, 1);
-        assert_eq!(first.get(&jar).and_then(|m| m.mod_id.as_deref()), Some("jei"));
+        assert_eq!(
+            first.get(&jar).and_then(|m| m.mod_id.as_deref()),
+            Some("jei")
+        );
 
         // 重命名为 .jar.disabled 后指纹仍一致，应直接命中持久化磁盘缓存
         let disabled = dir.path().join("jei-1.21.1.jar.disabled");

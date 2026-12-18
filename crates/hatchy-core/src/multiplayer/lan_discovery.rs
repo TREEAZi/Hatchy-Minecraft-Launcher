@@ -138,7 +138,9 @@ fn bind_ipv4_lan_listener() -> Result<UdpSocket> {
     let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MC_LAN_MULTICAST_PORT);
     socket
         .bind(&SocketAddr::V4(bind_addr).into())
-        .map_err(|e| CoreError::Multiplayer(format!("绑定 IPv4 UDP 4445 局域网监听端口失败: {e}")))?;
+        .map_err(|e| {
+            CoreError::Multiplayer(format!("绑定 IPv4 UDP 4445 局域网监听端口失败: {e}"))
+        })?;
 
     let mut joined_any = false;
     for iface in probe_local_ipv4_interfaces() {

@@ -281,8 +281,7 @@ impl WardrobeManager {
         failed_count: usize,
         cx: &mut Context<Self>,
     ) {
-        if request_id != self.active_request_id
-            || self.state.account_uuid.as_deref() != Some(uuid)
+        if request_id != self.active_request_id || self.state.account_uuid.as_deref() != Some(uuid)
         {
             return;
         }
@@ -394,10 +393,8 @@ mod tests {
 
     #[test]
     fn backup_cloud_skin_saves_once_and_skips_when_already_in_library_or_unchanged() {
-        let dir = std::env::temp_dir().join(format!(
-            "hatchy_cloud_backup_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("hatchy_cloud_backup_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let repo = SkinLibraryRepository::new(dir.clone());
 
