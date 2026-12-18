@@ -9,11 +9,15 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
     Context, Entity, EventEmitter, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollStrategy, StatefulInteractiveElement as _, Styled, Subscription,
-    UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, uniform_list,
+    KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
-use crate::components::scroll_box::smooth_uniform_list_wrap_with_bottom;
+use crate::components::scroll_box::smooth_scroll_y_with_bottom;
+use crate::components::selectable_log::{
+    LogLineEntry, SelectableLogCanvas, SelectableLogController,
+};
 use crate::managers::{AppStore, NavAction, next_page_instance_id};
 use crate::state::{LogFilter, LogLevel, MAX_LOG_LINES};
 use crate::theme::hex;
@@ -23,10 +27,11 @@ pub struct LogsPage {
     page_id: u64,
     store: Entity<AppStore>,
     focus_handle: FocusHandle,
-    scroll_handle: UniformListScrollHandle,
+    log_focus: FocusHandle,
+    log_controller: SelectableLogController,
+    scroll_handle: ScrollHandle,
     scroll_bottom_epoch: u64,
     log_filter: LogFilter,
-    last_log_epoch: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -34,33 +39,30 @@ impl EventEmitter<NavAction> for LogsPage {}
 
 impl LogsPage {
     pub fn new(store: Entity<AppStore>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let initial_log_epoch = store.read(cx).log_append_epoch;
-        let sub = cx.observe(&store, |this, store, cx| {
-            let next_epoch = store.read(cx).log_append_epoch;
-            if next_epoch != this.last_log_epoch {
-                this.last_log_epoch = next_epoch;
-                let count = store
-                    .read(cx)
-                    .state
-                    .filtered_logs_with(this.log_filter)
-                    .len();
-                if count > 0 {
-                    this.scroll_handle
-                        .scroll_to_item(count - 1, ScrollStrategy::Bottom);
-                }
-            }
+        let sub = cx.observe(&store, |_, _, cx| {
             cx.notify();
         });
         Self {
             page_id: next_page_instance_id(),
             store,
             focus_handle: cx.focus_handle(),
-            scroll_handle: UniformListScrollHandle::new(),
-            scroll_bottom_epoch: 0,
+            log_focus: cx.focus_handle(),
+            log_controller: SelectableLogController::new(),
+            scroll_handle: ScrollHandle::new(),
+            scroll_bottom_epoch: 1,
             log_filter: LogFilter::All,
-            last_log_epoch: initial_log_epoch,
             _subscriptions: vec![sub],
         }
+    }
+
+    fn copy_selected_logs(&self, cx: &mut Context<Self>) -> bool {
+        let Some(selected) = self.log_controller.selected_text() else {
+            return false;
+        };
+        self.store.update(cx, |s, cx| {
+            s.copy_text(&selected, "已复制选中日志到剪贴板", cx);
+        });
+        true
     }
 }
 
@@ -91,8 +93,36 @@ impl Render for LogsPage {
             .count();
 
         let filtered = store.state.filtered_logs_with(active_filter);
-        let filtered_len = filtered.len();
+        let log_seq = store.state.next_log_seq;
+        let has_selection = self.log_controller.has_selection();
+        let auto_stick_bottom = !has_selection && !self.log_controller.is_dragging();
         let last_crash_diag = store.state.last_crash_diagnosis.clone();
+
+        let log_entries: Vec<LogLineEntry> = filtered
+            .into_iter()
+            .map(|entry| {
+                let (badge, badge_color, text_color) = match entry.level {
+                    LogLevel::Error => ("ERR", hex(0xFB7185), hex(0xFDA4AF)),
+                    LogLevel::Warn => ("WRN", hex(0xFDE047), hex(0xFEF08A)),
+                    LogLevel::Info => {
+                        if entry.line.contains("[Hatchy/INFO]")
+                            || entry.line.contains("[Launch/INFO]")
+                        {
+                            ("INF", hex(0x34D399), hex(0xD1FAE5))
+                        } else {
+                            ("INF", hex(0x94A3B8), hex(0xE7E5E4))
+                        }
+                    }
+                };
+                LogLineEntry {
+                    seq: entry.seq,
+                    badge,
+                    badge_color,
+                    text_color,
+                    text: SharedString::from(entry.line),
+                }
+            })
+            .collect();
 
         let filter_pill =
             |id: &'static str, label: String, filter: LogFilter, accent: gpui_kit::Hsla| {
@@ -151,7 +181,7 @@ impl Render for LogsPage {
                                     .text_size(px(11.5))
                                     .text_color(colors.muted)
                                     .child(format!(
-                                        "GPUI 虚拟列表 + 环形缓冲区（当前 {total} / {MAX_LOG_LINES} 行）"
+                                        "自动换行 · 支持拖选与 Ctrl+C 复制（当前 {total} / {MAX_LOG_LINES} 行）"
                                     )),
                             ),
                     )
@@ -191,24 +221,43 @@ impl Render for LogsPage {
                                     .px(px(10.))
                                     .py(px(6.))
                                     .rounded(px(9.))
-                                    .bg(colors.card)
+                                    .bg(if has_selection {
+                                        colors.beak_soft
+                                    } else {
+                                        colors.card
+                                    })
                                     .border_1()
-                                    .border_color(colors.border)
+                                    .border_color(if has_selection {
+                                        colors.beak
+                                    } else {
+                                        colors.border
+                                    })
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .gap(px(5.))
                                     .text_size(px(12.))
-                                    .text_color(colors.text)
+                                    .text_color(if has_selection {
+                                        colors.beak
+                                    } else {
+                                        colors.text
+                                    })
                                     .cursor_pointer()
                                     .hover(|s| s.bg(colors.card_hover))
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.copy_selected_logs(cx) {
+                                            return;
+                                        }
                                         let filter = this.log_filter;
                                         this.store
                                             .update(cx, |s, cx| s.copy_filtered_logs(filter, cx));
                                     }))
                                     .child(Icon::new(IconName::Copy).xsmall())
-                                    .child("复制日志"),
+                                    .child(if has_selection {
+                                        "复制选中"
+                                    } else {
+                                        "复制日志"
+                                    }),
                             )
                             .child(
                                 div()
@@ -252,6 +301,7 @@ impl Render for LogsPage {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(colors.card_hover))
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.log_controller.clear_selection();
                                         this.store.update(cx, |s, cx| s.clear_logs(cx));
                                     }))
                                     .child("清空"),
@@ -328,7 +378,6 @@ impl Render for LogsPage {
                                     .bg(colors.sidebar)
                                     .text_size(px(11.))
                                     .text_color(colors.wattle)
-                                    .truncate()
                                     .child(format!("关键日志：{matched}")),
                             )
                         }),
@@ -367,6 +416,23 @@ impl Render for LogsPage {
             )
             .child(
                 div()
+                    .id(("logs-terminal-box", self.page_id))
+                    .track_focus(&self.log_focus)
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        let primary_mod =
+                            ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
+                        let key = ev.keystroke.key.as_str();
+                        if primary_mod && key.eq_ignore_ascii_case("c") {
+                            this.copy_selected_logs(cx);
+                        } else if primary_mod && key.eq_ignore_ascii_case("a") {
+                            if this.log_controller.select_all() {
+                                cx.notify();
+                            }
+                        } else if key == "escape" && this.log_controller.has_selection() {
+                            this.log_controller.clear_selection();
+                            cx.notify();
+                        }
+                    }))
                     .flex_1()
                     .min_h(px(0.))
                     .w_full()
@@ -375,68 +441,20 @@ impl Render for LogsPage {
                     .bg(colors.terminal_bg)
                     .border_1()
                     .border_color(colors.border)
-                    .overflow_hidden()
-                    .child(smooth_uniform_list_wrap_with_bottom(
+                    .child(smooth_scroll_y_with_bottom(
                         ("logs-terminal-wrap", self.page_id),
                         &self.scroll_handle,
                         self.scroll_bottom_epoch,
-                        uniform_list(
-                            ("logs-virtual-list", self.page_id),
-                            filtered_len,
-                            move |range, _, _| {
-                                range
-                                    .map(|idx| {
-                                        let entry = &filtered[idx];
-                                        let (badge_text, badge_color, line_color) = match entry.level
-                                        {
-                                            LogLevel::Error => {
-                                                ("ERR", hex(0xFB7185), hex(0xFDA4AF))
-                                            }
-                                            LogLevel::Warn => ("WRN", hex(0xFDE047), hex(0xFEF08A)),
-                                            LogLevel::Info => {
-                                                if entry.line.contains("[Hatchy/INFO]")
-                                                    || entry.line.contains("[Launch/INFO]")
-                                                {
-                                                    ("INF", hex(0x34D399), hex(0xD1FAE5))
-                                                } else {
-                                                    ("INF", hex(0x94A3B8), hex(0xE7E5E4))
-                                                }
-                                            }
-                                        };
-
-                                        div()
-                                            .id(("log-vrow", idx))
-                                            .w_full()
-                                            .h(px(20.))
-                                            .pr(px(10.))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .child(
-                                                div()
-                                                    .w(px(34.))
-                                                    .flex_shrink_0()
-                                                    .text_size(px(10.5))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(badge_color)
-                                                    .child(badge_text),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.))
-                                                    .text_size(px(11.5))
-                                                    .text_color(line_color)
-                                                    .truncate()
-                                                    .child(entry.line.clone()),
-                                            )
-                                    })
-                                    .collect()
-                            },
-                        )
-                        .track_scroll(&self.scroll_handle)
-                        .size_full(),
+                        auto_stick_bottom,
+                        log_seq,
+                        SelectableLogCanvas::new(
+                            ("logs-selectable-canvas", self.page_id),
+                            self.log_controller.clone(),
+                            self.log_focus.clone(),
+                            log_entries,
+                            px(11.5),
+                            colors.accent.opacity(0.34),
+                        ),
                     )),
             )
     }

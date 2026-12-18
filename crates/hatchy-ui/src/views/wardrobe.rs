@@ -13,7 +13,7 @@ use hatchy_storage::{SkinModelVariant, StoredAccountKind};
 use crate::components::motion::{
     SegmentedItem, SegmentedStyle, loading_spinner, sliding_segmented_bar,
 };
-use crate::components::scroll_box::smooth_scroll_y_box;
+use crate::components::scroll_box::smooth_scroll_y;
 use crate::components::skin_viewer_3d::{Skin3dViewerController, render_skin_viewer_3d_card};
 use crate::managers::{AppStore, NavAction, WardrobeManager, next_page_instance_id};
 use crate::state::AccountModalTab;
@@ -329,7 +329,6 @@ fn render_wardrobe_view(
         .flex()
         .flex_col()
         .gap(px(14.))
-        .overflow_hidden()
         // 顶部标题栏
         .child(
             div()
@@ -388,17 +387,15 @@ fn render_wardrobe_view(
                 .flex()
                 .flex_row()
                 .gap(px(14.))
-                .overflow_hidden()
                 .child(div().w(px(328.)).h_full().flex_shrink_0().child(viewer_3d))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
                         .h_full()
-                        .child(smooth_scroll_y_box(
+                        .child(smooth_scroll_y(
                             ("wardrobe-right-scroll", page.page_id),
                             &page.right_scroll_handle,
-                            |b| b.size_full().pr(px(6.)),
                             right_scroll_body,
                         )),
                 ),

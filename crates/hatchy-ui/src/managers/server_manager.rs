@@ -36,7 +36,8 @@ pub struct ServerLiveState {
     pub room: Option<String>,
     pub room_error: Option<String>,
     pub connecting: bool,
-    pub logs: VecDeque<String>,
+    pub next_log_seq: u64,
+    pub logs: VecDeque<(u64, String)>,
 }
 
 impl ServerLiveState {
@@ -60,7 +61,8 @@ impl ServerLiveState {
         if self.logs.len() >= MAX_SERVER_LOGS {
             self.logs.pop_front();
         }
-        self.logs.push_back(line);
+        self.next_log_seq = self.next_log_seq.wrapping_add(1);
+        self.logs.push_back((self.next_log_seq, line));
     }
 }
 

@@ -30,7 +30,7 @@ use hatchy_core::platform::{ModUpdateTarget, mcmod_search_url};
 use crate::components::motion::{animated_ratio, loading_spinner, reveal_panel};
 use crate::components::pixel_art::loader_icon_badge;
 use crate::components::scroll_box::{
-    SmoothFocusAnchor, smooth_scroll_y, smooth_scroll_y_with_focus_anchor,
+    SmoothFocusAnchor, smooth_scroll_y, smooth_scroll_y_in_card, smooth_scroll_y_with_focus_anchor,
 };
 use crate::managers::{AppStore, NavAction, next_page_instance_id};
 use crate::state::{AppRoute, DownloadTab, VersionContentSnapshot, VersionManageTab};
@@ -98,7 +98,6 @@ fn render_instances_overview_list(
         .flex()
         .flex_col()
         .gap(px(12.))
-        .overflow_hidden()
         // 顶部标题与操作栏（允许换行防止窄宽挤压）
         .child(
             div()
@@ -1637,7 +1636,6 @@ fn render_ver_mods_tab(
     div()
         .w_full()
         .h_full()
-        .overflow_hidden()
         .flex()
         .flex_col()
         .gap(px(10.))
@@ -1836,9 +1834,10 @@ fn render_ver_mods_tab(
                 .border_color(colors.border)
                 .flex()
                 .flex_col()
-                .child(smooth_scroll_y(
+                .child(smooth_scroll_y_in_card(
                     ("mods-mgr-list-scroll", page.page_id),
                     &page.scroll_handle,
+                    10.0,
                     if mods.is_empty() {
                         div()
                             .w_full()

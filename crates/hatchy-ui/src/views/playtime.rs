@@ -13,7 +13,7 @@ use hatchy_storage::{HeatmapDayCell, PlaytimeDashboardSnapshot, PlaytimeRange, T
 use crate::components::motion::{
     SegmentedItem, SegmentedStyle, animated_ratio, pulsing_status_dot, sliding_segmented_bar,
 };
-use crate::components::scroll_box::smooth_scroll_y_box;
+use crate::components::scroll_box::smooth_scroll_y;
 use crate::managers::{AppStore, NavAction, next_page_instance_id};
 use crate::state::{AppRoute, HatchLaunchState, VersionManageTab};
 use crate::theme::{HatchyColors, hex};
@@ -344,7 +344,6 @@ fn render_playtime_view(
         .flex()
         .flex_col()
         .gap(px(14.))
-        .overflow_hidden()
         // 顶部标题与筛选栏
         .child(
             div()
@@ -494,10 +493,9 @@ fn render_playtime_view(
                 .flex_1()
                 .min_h(px(0.))
                 .w_full()
-                .child(smooth_scroll_y_box(
+                .child(smooth_scroll_y(
                     ("playtime-main-scroll", page.page_id),
                     &page.scroll_handle,
-                    |b| b.size_full().pr(px(6.)),
                     body,
                 )),
         )

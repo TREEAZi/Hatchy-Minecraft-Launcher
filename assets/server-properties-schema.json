@@ -1,6 +1,6 @@
 {
-  "schema_version": 1,
-  "mc_version_range": "1.12 - 26.x",
+  "schema_version": 2,
+  "mc_version_range": "1.12 - 26.4",
   "updated_at": "2026-12-19",
   "categories": [
     {
@@ -123,6 +123,15 @@
       "category": "basic",
       "type": "string",
       "default": ""
+    },
+    {
+      "key": "status-contact-details",
+      "label": "服务器联系信息",
+      "description": "随服务器列表状态响应一同返回的管理员联系方式（如网站、邮箱或群号，最多 512 字符）",
+      "category": "basic",
+      "type": "string",
+      "default": "",
+      "since": "26.4"
     },
     {
       "key": "pvp",
@@ -535,6 +544,60 @@
       "type": "bool",
       "default": "true",
       "since": "1.16"
+    },
+    {
+      "key": "enable-legacy-status",
+      "label": "允许旧版协议状态查询",
+      "description": "控制服务端是否响应 Minecraft 1.7 之前旧版客户端发来的旧式服务器列表 Ping 查询",
+      "category": "security_admin",
+      "type": "bool",
+      "default": "true",
+      "since": "26.4"
+    },
+    {
+      "key": "allowed-connection-ids",
+      "label": "允许的连接 ID 列表",
+      "description": "英文逗号分隔的连接标识；留空允许所有人，填写后仅携带匹配前缀（id@地址）的连接可查询状态或加入",
+      "category": "security_admin",
+      "type": "string",
+      "default": "",
+      "since": "26.4"
+    },
+    {
+      "key": "key-rotation-period-seconds",
+      "label": "连接密钥轮换周期（秒）",
+      "description": "服务端自动轮换内部连接握手加密密钥的时间间隔（秒，默认 60；设为 0 表示每次连接独立生成临时密钥）",
+      "category": "security_admin",
+      "type": "int",
+      "min": 0,
+      "max": 86400,
+      "step": 10,
+      "default": "60",
+      "since": "26.4"
+    },
+    {
+      "key": "chat-spam-threshold-seconds",
+      "label": "聊天刷屏踢出阈值（秒）",
+      "description": "玩家高频发送聊天消息累计的刷屏计数阈值（默认 10 秒，设为 0 关闭自动踢出；管理员免疫）",
+      "category": "security_admin",
+      "type": "int",
+      "min": 0,
+      "max": 3600,
+      "step": 1,
+      "default": "10",
+      "since": "26.2"
+    },
+    {
+      "key": "command-spam-threshold-seconds",
+      "label": "指令刷屏踢出阈值（秒）",
+      "description": "玩家高频执行指令累计的刷屏计数阈值（默认 10 秒，与聊天分开计算，设为 0 关闭自动踢出；管理员免疫）",
+      "category": "security_admin",
+      "type": "int",
+      "min": 0,
+      "max": 3600,
+      "step": 1,
+      "default": "10",
+      "since": "26.2"
     },
     {
       "key": "log-ips",

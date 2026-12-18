@@ -574,13 +574,14 @@ pub enum HatchLaunchState {
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
+    pub seq: u64,
     pub level: LogLevel,
     pub is_stderr: bool,
     pub line: String,
 }
 
 impl LogEntry {
-    pub fn classify(is_stderr: bool, line: String) -> Self {
+    pub fn classify(seq: u64, is_stderr: bool, line: String) -> Self {
         let level = if is_stderr
             || line.contains("/ERROR")
             || line.contains("[ERROR]")
@@ -594,6 +595,7 @@ impl LogEntry {
             LogLevel::Info
         };
         Self {
+            seq,
             level,
             is_stderr,
             line,
@@ -646,6 +648,8 @@ pub struct AppState {
     pub system_memory: SystemMemoryInfo,
     /// 实时运行日志环形缓冲区
     pub logs: VecDeque<LogEntry>,
+    /// 单调递增日志行号（供日志视图增量排版缓存与选区锚定）
+    pub next_log_seq: u64,
     /// 全局轻提示文本（空表示不可见）
     pub toast: Option<String>,
     /// 最近一次展示的轻提示文本（供 Toast 退场动画期间保持文本可见）
@@ -777,12 +781,14 @@ impl AppState {
         }
 
         let mut logs = VecDeque::with_capacity(256);
-        logs.push_back(LogEntry::classify(
-            false,
-            format!(
-                "[Hatchy/INFO] 初始化核心引擎 hatchy-core v{}",
-                hatchy_core::core_version()
-            ),
+        let mut next_log_seq: u64 = 0;
+        let mut push_init_log = |msg: String| {
+            next_log_seq = next_log_seq.wrapping_add(1);
+            logs.push_back(LogEntry::classify(next_log_seq, false, msg));
+        };
+        push_init_log(format!(
+            "[Hatchy/INFO] 初始化核心引擎 hatchy-core v{}",
+            hatchy_core::core_version()
         ));
         let total_scanned: usize = config
             .game_dirs
@@ -790,19 +796,15 @@ impl AppState {
             .map(|d| versions_by_dir.get(d).map_or(0, Vec::len))
             .sum();
         if !config.game_dirs.is_empty() {
-            logs.push_back(LogEntry::classify(
-                false,
-                format!(
-                    "[Hatchy/INFO] 已扫描 {} 个游戏目录，共发现 {} 个版本",
-                    config.game_dirs.len(),
-                    total_scanned
-                ),
+            push_init_log(format!(
+                "[Hatchy/INFO] 已扫描 {} 个游戏目录，共发现 {} 个版本",
+                config.game_dirs.len(),
+                total_scanned
             ));
         } else {
-            logs.push_back(LogEntry::classify(
-                false,
+            push_init_log(
                 "[Hatchy/INFO] 未检测到默认游戏目录，可在「实例管理」手动添加".to_string(),
-            ));
+            );
         }
 
         let db_path = data_dir.join("hatchy.db");
@@ -893,6 +895,7 @@ impl AppState {
             java_installations: Vec::new(),
             system_memory: query_system_memory(),
             logs,
+            next_log_seq,
             toast: None,
             last_toast_text: String::new(),
             account_modal_open: false,
@@ -1348,8 +1351,12 @@ impl AppState {
         if self.logs.len() >= MAX_LOG_LINES {
             self.logs.pop_front();
         }
-        self.logs
-            .push_back(LogEntry::classify(is_stderr, line.into()));
+        self.next_log_seq = self.next_log_seq.wrapping_add(1);
+        self.logs.push_back(LogEntry::classify(
+            self.next_log_seq,
+            is_stderr,
+            line.into(),
+        ));
     }
 
     pub fn filtered_logs_with(&self, filter: LogFilter) -> Vec<LogEntry> {

@@ -976,6 +976,25 @@ mod tests {
         assert!(cat.find("bug-report-link").is_some());
         assert!(cat.find("enable-code-of-conduct").is_some());
         assert!(cat.find("status-heartbeat-interval").is_some());
+        // MC 26.2+ / 26.4 新增配置项校验
+        assert!(cat.find("chat-spam-threshold-seconds").is_some());
+        assert!(cat.find("command-spam-threshold-seconds").is_some());
+        assert!(cat.find("allowed-connection-ids").is_some());
+        assert!(cat.find("status-contact-details").is_some());
+        assert!(cat.find("enable-legacy-status").is_some());
+        assert!(cat.find("key-rotation-period-seconds").is_some());
+        assert!(
+            cat.validate_value("key-rotation-period-seconds", "0")
+                .is_ok()
+        );
+        assert!(
+            cat.validate_value("chat-spam-threshold-seconds", "0")
+                .is_ok()
+        );
+        assert!(
+            cat.validate_value("command-spam-threshold-seconds", "10")
+                .is_ok()
+        );
     }
 
     #[test]

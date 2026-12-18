@@ -29,6 +29,7 @@ use crate::components::account_modal::render_account_modal;
 use crate::components::empty_dir_modal::render_empty_game_dir_modal;
 use crate::components::modpack_import_modal::render_modpack_import_modal;
 use crate::components::motion::{DUR_FAST, DUR_NORMAL, page_enter};
+use crate::components::secret_input::SecretInput;
 use crate::components::sidebar::render_sidebar;
 use crate::components::title_bar::render_title_bar;
 use crate::components::update_modal::render_update_modal;
@@ -259,11 +260,7 @@ impl HatchyApp {
         });
         let yggdrasil_username_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("皮肤站账号 / 邮箱"));
-        let yggdrasil_password_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("皮肤站密码");
-            s.set_masked(true, window, cx);
-            s
-        });
+        let yggdrasil_password_input = SecretInput::new_state("皮肤站密码", window, cx);
         let modpack_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入整合包实例名称"));
         let init_modpack_mc_items =
@@ -1092,14 +1089,12 @@ impl Render for HatchyApp {
                 .h_full()
                 .flex()
                 .flex_col()
-                .overflow_hidden()
                 .child(
                     div()
                         .id(("active-page-host", self.nav_epoch))
                         .size_full()
                         .flex()
                         .flex_col()
-                        .overflow_hidden()
                         .child(self.active_page.into_any_element()),
                 );
             let animated_main_content = page_enter(

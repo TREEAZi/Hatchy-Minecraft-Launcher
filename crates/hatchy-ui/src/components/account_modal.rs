@@ -17,6 +17,7 @@ use crate::components::motion::{
 };
 use crate::components::pixel_art::pixel_player_avatar;
 use crate::components::scroll_box::isolated_scroll_y_box;
+use crate::components::secret_input::SecretInput;
 use crate::state::{AccountModalTab, MicrosoftLoginState, YggdrasilLoginState};
 
 /// 账号列表拖拽重排时的轻量载荷。
@@ -868,10 +869,9 @@ fn render_yggdrasil_login_tab(app: &HatchyApp, cx: &mut Context<HatchyApp>) -> i
                             .text_size(px(12.)),
                     )
                     .child(
-                        Input::new(&app.yggdrasil_password_input)
+                        SecretInput::new(&app.yggdrasil_password_input)
                             .h(px(32.))
-                            .text_size(px(12.))
-                            .mask_toggle(),
+                            .text_size(px(12.)),
                     )
                     .when_some(err_opt, |this, err| {
                         this.child(

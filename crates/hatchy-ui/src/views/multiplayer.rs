@@ -25,6 +25,7 @@ use crate::components::motion::{
     sliding_segmented_bar,
 };
 use crate::components::scroll_box::smooth_scroll_y_with_reset;
+use crate::components::secret_input::SecretInput;
 use crate::managers::{AppStore, MultiplayerManager, NavAction, next_page_instance_id};
 use crate::state::MultiplayerSetupTab;
 
@@ -69,20 +70,12 @@ impl MultiplayerPage {
         let mp_host_port_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("如 54321（或点击上方世界自动填充）")
         });
-        let mp_host_password_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("留空则无需密码");
-            s.set_masked(true, window, cx);
-            s
-        });
+        let mp_host_password_input = SecretInput::new_state("留空则无需密码", window, cx);
         let mp_extra_port_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("例如：24454（语音模组端口）"));
         let mp_join_code_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("例如：AB3K9P"));
-        let mp_join_password_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("如房主设了密码请填写");
-            s.set_masked(true, window, cx);
-            s
-        });
+        let mp_join_password_input = SecretInput::new_state("如房主设了密码请填写", window, cx);
 
         let sub_store = cx.observe(&store, |_, _, cx| cx.notify());
         let sub_mp = cx.observe(&multiplayer, |_, _, cx| cx.notify());
@@ -1267,7 +1260,7 @@ fn render_host_setup_card(
                                 .flex_col()
                                 .gap(px(6.))
                                 .child(render_field_label("房间密码", Some("可选"), &colors))
-                                .child(Input::new(&page.mp_host_password_input)),
+                                .child(SecretInput::new(&page.mp_host_password_input)),
                         ),
                 )
                 // 第 3 行：最大人数上限
@@ -1431,7 +1424,7 @@ fn render_join_setup_card(
                                 .flex_col()
                                 .gap(px(6.))
                                 .child(render_field_label("房间密码", Some("可选"), &colors))
-                                .child(Input::new(&page.mp_join_password_input)),
+                                .child(SecretInput::new(&page.mp_join_password_input)),
                         ),
                 )
                 // 进服方式提示条

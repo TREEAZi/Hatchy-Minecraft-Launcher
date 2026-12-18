@@ -18,7 +18,7 @@ use hatchy_core::platform::ModpackFormat;
 
 use crate::app::HatchyApp;
 use crate::components::motion::{loading_spinner, modal_presence};
-use crate::components::scroll_box::isolated_scroll_y;
+use crate::components::scroll_box::isolated_scroll_y_box;
 
 /// 渲染本地整合包导入前预览确认弹窗（支持 `Presence` 双向平滑进出场）。
 pub fn render_modpack_import_modal(
@@ -298,15 +298,14 @@ pub fn render_modpack_import_modal(
                 )
                 // 2. 中部可滚动内容区
                 .child(
-                    div().flex_1().min_h(px(0.)).overflow_hidden().child(
-                        isolated_scroll_y(
-                            "modpack-import-modal-scroll",
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(12.))
-                                .pr(px(4.))
-                                // 2a. 实例名称与元信息
+                    isolated_scroll_y_box(
+                        "modpack-import-modal-scroll",
+                        |b| b.flex_1().min_h(px(0.)).w_full(),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            // 2a. 实例名称与元信息
                                 .child(
                                     div()
                                         .p(px(12.))
@@ -611,7 +610,6 @@ pub fn render_modpack_import_modal(
                                     )
                                 }),
                         ),
-                    ),
                 )
                 // 3. 底部操作栏
                 .child(

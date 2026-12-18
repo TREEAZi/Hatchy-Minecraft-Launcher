@@ -36,8 +36,9 @@ use crate::components::motion::{
 };
 use crate::components::pixel_art::loader_icon_badge;
 use crate::components::scroll_box::{
-    smooth_scroll_y, smooth_scroll_y_box, smooth_scroll_y_with_reach_bottom_and_reset,
-    smooth_uniform_list_wrap_with_reset,
+    smooth_scroll_y_box, smooth_scroll_y_in_card,
+    smooth_scroll_y_in_card_with_reach_bottom_and_reset,
+    smooth_uniform_list_wrap_in_card_with_reset,
 };
 use crate::managers::{
     AppStore, DownloadManager, DownloadSignal, InstallTaskState, NavAction, next_page_instance_id,
@@ -1058,7 +1059,6 @@ fn render_download_view(
         .flex()
         .flex_col()
         .gap(px(12.))
-        .overflow_hidden()
         .when_some(header_tabs, |this, tabs_el| {
             this.child(
                 div()
@@ -1109,7 +1109,6 @@ fn render_download_view(
                 .w_full()
                 .flex()
                 .flex_col()
-                .overflow_hidden()
                 .child(body_content),
         ))
 }
@@ -1203,7 +1202,6 @@ fn render_step_select_version(
         .flex()
         .flex_col()
         .gap(px(10.))
-        .overflow_hidden()
         .child(
             div()
                 .flex_shrink_0()
@@ -1266,7 +1264,6 @@ fn render_step_select_version(
                 .border_color(colors.border)
                 .flex()
                 .flex_col()
-                .overflow_hidden()
                 .child(if manifest_loading {
                     div()
                         .w_full()
@@ -1327,9 +1324,10 @@ fn render_step_select_version(
                 } else {
                     let entity = cx.entity().clone();
                     let scroll_handle = page.core_versions_scroll_handle.clone();
-                    smooth_uniform_list_wrap_with_reset(
+                    smooth_uniform_list_wrap_in_card_with_reset(
                         ("core-ver-list-wrap", page.page_id),
                         &scroll_handle,
+                        10.0,
                         page.core_version_scroll_epoch,
                         uniform_list(
                             ("core-version-virtual-list", page.page_id),
@@ -1357,7 +1355,6 @@ fn render_step_select_version(
                                             .id(("core-ver-row", idx))
                                             .w_full()
                                             .h(px(50.))
-                                            .pr(px(10.))
                                             .pb(px(6.))
                                             .child(
                                                 div()
@@ -1504,7 +1501,6 @@ fn render_step_configure(page: &DownloadPage, cx: &mut Context<DownloadPage>) ->
     div()
         .w_full()
         .h_full()
-        .overflow_hidden()
         .flex()
         .flex_col()
         .gap(px(10.))
@@ -1602,7 +1598,6 @@ fn render_step_configure(page: &DownloadPage, cx: &mut Context<DownloadPage>) ->
                 .flex()
                 .flex_col()
                 .gap(px(10.))
-                .overflow_hidden()
                 .child(
                     div()
                         .flex_shrink_0()
@@ -1720,7 +1715,6 @@ fn render_step_configure(page: &DownloadPage, cx: &mut Context<DownloadPage>) ->
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .overflow_hidden()
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -1822,9 +1816,10 @@ fn render_step_configure(page: &DownloadPage, cx: &mut Context<DownloadPage>) ->
                                 ))
                                 .into_any_element()
                         } else {
-                            smooth_scroll_y(
+                            smooth_scroll_y_in_card(
                                 ("loader-versions-scroll", page.page_id),
                                 &page.loader_scroll_handle,
+                                13.0,
                                 div()
                                     .w_full()
                                     .flex()
@@ -2244,17 +2239,15 @@ fn render_step_installing(
                                     .text_color(colors.muted)
                                     .child("其余 Mod 与配置已全部导入完成。以下项目因作者限制第三方自动分发，请点击打开下载页后放入对应文件夹（补齐后点击下方「完成并返回」即可清除本清单）："),
                             )
-                            .child(
-                                div().max_h(px(210.)).overflow_hidden().child(
-                                    smooth_scroll_y(
-                                        ("restricted-mods-scroll", page.page_id),
-                                        &page.restricted_scroll_handle,
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(6.))
-                                            .pr(px(4.))
-                                            .children(restricted_mods.into_iter().enumerate().map(
+                            .child(smooth_scroll_y_box(
+                                ("restricted-mods-scroll", page.page_id),
+                                &page.restricted_scroll_handle,
+                                |b| b.w_full().max_h(px(210.)),
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .children(restricted_mods.into_iter().enumerate().map(
                                                 |(idx, item)| {
                                                     let url = item.download_page_url.clone();
                                                     let target_dir = item.target_dir.clone();
@@ -2409,7 +2402,6 @@ fn render_step_installing(
                                             )),
                                     ),
                                 ),
-                            ),
                     )
                 })
                 .when(is_finished && !import_warnings.is_empty() && !has_restricted, |this| {
@@ -2854,7 +2846,6 @@ fn render_mods_tab(
         .flex()
         .flex_col()
         .gap(px(10.))
-        .overflow_hidden()
         .child(
             div()
                 .flex_shrink_0()
@@ -2944,7 +2935,6 @@ fn render_mods_tab(
                 .w_full()
                 .flex()
                 .flex_col()
-                .overflow_hidden()
                 .child(render_project_hits_panel(page, hits_model, cx)),
         ))
         .into_any_element()
@@ -3113,7 +3103,6 @@ fn render_project_hits_panel(
         .border_color(colors.border)
         .flex()
         .flex_col()
-        .overflow_hidden()
         .child(if let Some((title, subtitle)) = model.notice {
             div()
                 .w_full()
@@ -3140,9 +3129,10 @@ fn render_project_hits_panel(
         } else {
             let loaded_len = model.items.len();
             let on_reach_bottom = model.on_reach_bottom;
-            smooth_scroll_y_with_reach_bottom_and_reset(
+            smooth_scroll_y_in_card_with_reach_bottom_and_reset(
                 (model.scroll_id, page.page_id),
                 &page.hits_scroll_handle,
+                10.0,
                 model.scroll_reset_epoch,
                 move |cx| on_reach_bottom(cx),
                 if model.loading {
@@ -4516,9 +4506,10 @@ fn render_project_detail(
             );
         }
 
-        smooth_scroll_y(
+        smooth_scroll_y_in_card(
             (vm.scroll_id, page.page_id),
             &page.detail_scroll_handle,
+            10.0,
             div()
                 .w_full()
                 .flex()
@@ -4549,7 +4540,6 @@ fn render_project_detail(
     div()
         .w_full()
         .h_full()
-        .overflow_hidden()
         .flex()
         .flex_col()
         .gap(px(10.))
@@ -4777,7 +4767,6 @@ fn render_project_detail(
                 .border_color(colors.border)
                 .flex()
                 .flex_col()
-                .overflow_hidden()
                 .child(list_body),
         )
         .into_any_element()
@@ -4805,7 +4794,6 @@ fn render_modpacks_tab(
         .flex()
         .flex_col()
         .gap(px(10.))
-        .overflow_hidden()
         .child(
             div()
                 .flex_shrink_0()
@@ -4902,7 +4890,6 @@ fn render_modrinth_assets_tab(
         .flex()
         .flex_col()
         .gap(px(10.))
-        .overflow_hidden()
         .child(
             div()
                 .flex_shrink_0()

@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::assets::IconName;
@@ -20,8 +20,8 @@ use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectStat
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight,
-    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
+    Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
     UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, relative, uniform_list,
 };
 use hatchy_core::download::DownloadSource as _;
@@ -44,7 +44,12 @@ use crate::components::motion::{
     spring_px,
 };
 use crate::components::scroll_box::{
-    smooth_scroll_y, smooth_uniform_list_wrap_with_bottom, smooth_uniform_list_wrap_with_reset,
+    smooth_scroll_y, smooth_scroll_y_in_card, smooth_scroll_y_with_bottom,
+    smooth_scroll_y_with_reset, smooth_uniform_list_wrap_in_card_with_reset,
+};
+use crate::components::secret_input::SecretInput;
+use crate::components::selectable_log::{
+    LogLineEntry, SelectableLogCanvas, SelectableLogController,
 };
 use crate::components::sidebar::{sidebar_active_indicator, sidebar_pill_base};
 use crate::managers::{
@@ -170,9 +175,10 @@ struct DirectorySubState {
 
 struct ConsoleSubState {
     sub_id: u64,
-    scroll_handle: UniformListScrollHandle,
+    scroll_handle: ScrollHandle,
     scroll_bottom_epoch: u64,
-    follow_until: Option<Instant>,
+    log_controller: SelectableLogController,
+    log_focus: FocusHandle,
     command: Entity<InputState>,
     _subs: Vec<Subscription>,
 }
@@ -186,6 +192,10 @@ struct SettingsSubState {
     max: Entity<InputState>,
     java: Entity<InputState>,
     args: Entity<TextareaState>,
+    dirty: bool,
+    debounce_task: Option<Task<()>>,
+    save_status: PropAutoSaveStatus,
+    _subs: Vec<Subscription>,
 }
 
 /// `server.properties` 自动保存状态指示。
@@ -204,6 +214,10 @@ enum PropAutoSaveStatus {
 struct PropertiesSubState {
     sub_id: u64,
     scroll_handle: ScrollHandle,
+    /// 切换配置分组时递增，触发左侧列表瞬间回到顶部
+    scroll_reset_epoch: u64,
+    /// 右侧「实例概览」独立滚动句柄，避免小窗口下概览底部被截断
+    overview_scroll_handle: ScrollHandle,
     /// 当前服务器实例目录
     instance_path: PathBuf,
     /// 当前生效的动态元数据 Schema（内嵌基准 + 远程热更新 + 用户覆盖）
@@ -212,8 +226,6 @@ struct PropertiesSubState {
     search: Entity<InputState>,
     /// 顶部快速分类筛选（`None` 为全部分组，值为 `CategoryMeta.id`）
     category_filter: Option<String>,
-    /// 是否显示全版本配置项（关闭时按当前服务器 MC 版本智能隐藏未引入或未残留的废弃项）
-    show_all_versions: bool,
     /// 磁盘 `server.properties` 中实际已存在的键集合（已存在键即使版本不匹配也必展示）
     present_in_file: HashSet<String>,
     /// 布尔字段实时状态（key -> bool）
@@ -268,6 +280,13 @@ struct RoomSubState {
     et_extra_port_input: Entity<InputState>,
     et_extra_port_proto: ExtraPortProtocol,
     et_extra_ports: Vec<ExtraPortSpec>,
+    /// 是否有尚未落盘的联机设置修改
+    dirty: bool,
+    /// 密码输入防抖保存定时任务（随新输入覆盖或离开页面自动取消）
+    debounce_task: Option<Task<()>>,
+    /// 卡片右上角轻量自动保存状态指示
+    save_status: PropAutoSaveStatus,
+    _subs: Vec<Subscription>,
 }
 
 /// 开服工作区当前唯一激活子页的局部视图状态枚举。
@@ -382,20 +401,7 @@ impl ServersWorkspacePage {
         subscriptions.push(cx.observe(&store, |_, _, cx| cx.notify()));
         subscriptions.push(cx.observe(&download, |_, _, cx| cx.notify()));
         subscriptions.push(cx.observe(&servers, |this, srv_entity, cx| {
-            let (epoch, last_logged) = {
-                let srv = srv_entity.read(cx);
-                (srv.console_log_epoch, srv.last_logged_server.clone())
-            };
-            if epoch != this.last_console_log_epoch {
-                this.last_console_log_epoch = epoch;
-                if let ActiveServerSubPage::Console(st) = &mut this.active_subpage
-                    && this.selected.is_some()
-                    && this.selected == last_logged
-                    && st.follow_until.is_some_and(|d| Instant::now() <= d)
-                {
-                    st.scroll_bottom_epoch = st.scroll_bottom_epoch.wrapping_add(1);
-                }
-            }
+            this.last_console_log_epoch = srv_entity.read(cx).console_log_epoch;
             cx.notify();
         }));
         subscriptions.push(cx.subscribe_in(
@@ -608,9 +614,10 @@ impl ServersWorkspacePage {
         );
         ConsoleSubState {
             sub_id: next_page_instance_id(),
-            scroll_handle: UniformListScrollHandle::new(),
-            scroll_bottom_epoch: 0,
-            follow_until: None,
+            scroll_handle: ScrollHandle::new(),
+            scroll_bottom_epoch: 1,
+            log_controller: SelectableLogController::new(),
+            log_focus: cx.focus_handle(),
             command,
             _subs: vec![sub],
         }
@@ -647,6 +654,26 @@ impl ServersWorkspacePage {
         let jvm_text = inst.settings.jvm_args.join("\n");
         args.update(cx, |input, cx| input.set_value(jvm_text, window, cx));
 
+        let mut subs = Vec::new();
+        for entity in [&name, &min, &max, &java] {
+            subs.push(
+                cx.subscribe(entity, |this, _, event: &InputEvent, cx| match event {
+                    InputEvent::Change => this.on_settings_field_changed(cx),
+                    InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                        this.flush_settings_save(cx);
+                    }
+                    _ => {}
+                }),
+            );
+        }
+        subs.push(
+            cx.subscribe(&args, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => this.on_settings_field_changed(cx),
+                InputEvent::Blur => this.flush_settings_save(cx),
+                _ => {}
+            }),
+        );
+
         SettingsSubState {
             sub_id: next_page_instance_id(),
             scroll_handle: ScrollHandle::new(),
@@ -656,6 +683,10 @@ impl ServersWorkspacePage {
             max,
             java,
             args,
+            dirty: false,
+            debounce_task: None,
+            save_status: PropAutoSaveStatus::Saved,
+            _subs: subs,
         }
     }
 
@@ -792,14 +823,11 @@ impl ServersWorkspacePage {
                     } else {
                         format!("默认 {}", schema.default)
                     };
-                    let is_secret = *secret;
-                    let input = cx.new(|cx| {
-                        let mut s = InputState::new(window, cx).placeholder(placeholder);
-                        if is_secret {
-                            s.set_masked(true, window, cx);
-                        }
-                        s
-                    });
+                    let input = if *secret {
+                        SecretInput::new_state(placeholder, window, cx)
+                    } else {
+                        Self::make_input(window, cx, placeholder)
+                    };
                     set_input(&input, cur_val, window, cx);
                     let key_for_sub = key.clone();
                     subs.push(
@@ -848,11 +876,12 @@ impl ServersWorkspacePage {
         Ok(PropertiesSubState {
             sub_id: next_page_instance_id(),
             scroll_handle: ScrollHandle::new(),
+            scroll_reset_epoch: 0,
+            overview_scroll_handle: ScrollHandle::new(),
             instance_path: inst.path.clone(),
             catalog,
             search,
             category_filter: None,
-            show_all_versions: false,
             present_in_file,
             bool_values,
             enum_selects,
@@ -895,12 +924,8 @@ impl ServersWorkspacePage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> RoomSubState {
-        let et_password = cx.new(|cx| {
-            let mut s =
-                InputState::new(window, cx).placeholder("留空则公开加入，填写后好友需输入密码");
-            s.set_masked(true, window, cx);
-            s
-        });
+        let et_password =
+            SecretInput::new_state("留空则公开加入，填写后好友需输入密码", window, cx);
         set_input(
             &et_password,
             inst.settings.easytier_password.as_deref().unwrap_or(""),
@@ -908,6 +933,36 @@ impl ServersWorkspacePage {
             cx,
         );
         let et_extra_port_input = Self::make_input(window, cx, "端口号（1024~65535，如 24454）");
+
+        let mut subs = Vec::new();
+        // 密码变更：500ms 防抖自动保存；失焦或回车立即落盘
+        subs.push(cx.subscribe(
+            &et_password,
+            |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => this.on_room_password_changed(cx),
+                InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                    this.flush_room_easytier_save(cx);
+                }
+                _ => {}
+            },
+        ));
+        // 附加端口号输入框支持回车直接添加并自动保存
+        subs.push(cx.subscribe_in(
+            &et_extra_port_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && matches!(this.active_subpage, ActiveServerSubPage::Room(_))
+                {
+                    this.clear_server_error(cx);
+                    if let Err(e) = this.add_server_extra_port(window, cx) {
+                        this.set_server_error(format!("{e:#}"), cx);
+                    }
+                    cx.notify();
+                }
+            },
+        ));
+
         RoomSubState {
             sub_id: next_page_instance_id(),
             scroll_handle: ScrollHandle::new(),
@@ -915,6 +970,10 @@ impl ServersWorkspacePage {
             et_extra_port_input,
             et_extra_port_proto: ExtraPortProtocol::Udp,
             et_extra_ports: inst.settings.easytier_extra_ports.clone(),
+            dirty: false,
+            debounce_task: None,
+            save_status: PropAutoSaveStatus::Saved,
+            _subs: subs,
         }
     }
 
@@ -963,7 +1022,7 @@ impl ServersWorkspacePage {
     }
 
     fn copy_room_code_with_feedback(&self, code: &str, cx: &mut Context<Self>) {
-        self.copy_text(code, "EasyTier 房间码已复制到剪贴板", cx);
+        self.copy_text(code, "房间码已复制到剪贴板", cx);
         self.servers
             .update(cx, |srv, cx| srv.mark_code_copied(code.to_string(), cx));
     }
@@ -982,9 +1041,12 @@ impl ServersWorkspacePage {
         if self.active_subpage.kind() == page {
             return;
         }
-        // 离开服务器配置页前，先把防抖队列中尚未落盘的合法配置立即写入磁盘
-        if matches!(self.active_subpage, ActiveServerSubPage::Properties(_)) {
-            self.flush_properties_save(cx);
+        // 离开配置页、基础设置页或联机页前，先把防抖队列中尚未落盘的修改立即写入磁盘
+        match self.active_subpage {
+            ActiveServerSubPage::Settings(_) => self.flush_settings_save(cx),
+            ActiveServerSubPage::Properties(_) => self.flush_properties_save(cx),
+            ActiveServerSubPage::Room(_) => self.flush_room_easytier_save(cx),
+            _ => {}
         }
         self.clear_server_error(cx);
         match page {
@@ -1072,8 +1134,11 @@ impl ServersWorkspacePage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        if matches!(self.active_subpage, ActiveServerSubPage::Properties(_)) {
-            self.flush_properties_save(cx);
+        match self.active_subpage {
+            ActiveServerSubPage::Settings(_) => self.flush_settings_save(cx),
+            ActiveServerSubPage::Properties(_) => self.flush_properties_save(cx),
+            ActiveServerSubPage::Room(_) => self.flush_room_easytier_save(cx),
+            _ => {}
         }
         self.clear_server_error(cx);
         self.selected = Some(instance.path.clone());
@@ -1282,15 +1347,96 @@ impl ServersWorkspacePage {
             "请先停止实例后再保存核心设置"
         );
         let dest = server::save_settings(inst, &name, &settings)?;
-        let root = self.store.read(cx).server_root();
         let old_path = inst.path.clone();
-        self.selected = Some(dest.clone());
-        self.servers.update(cx, |srv, cx| {
-            srv.migrate_live_path(&old_path, dest);
-            srv.refresh_servers(root, cx);
-        });
-        self.show_toast("核心与 JVM 设置已保存", cx);
+        if dest != old_path {
+            let root = self.store.read(cx).server_root();
+            self.selected = Some(dest.clone());
+            self.servers.update(cx, |srv, cx| {
+                srv.migrate_live_path(&old_path, dest);
+                srv.refresh_servers(root, cx);
+            });
+        } else {
+            self.servers.update(cx, |srv, cx| {
+                srv.update_cached_instance_settings(&old_path, Some(name), settings, cx);
+            });
+        }
         Ok(())
+    }
+
+    /// 基础与 JVM 文本框内容变更：标记待保存并启动 600ms 防抖自动落盘。
+    fn on_settings_field_changed(&mut self, cx: &mut Context<Self>) {
+        let is_running = self.selected.as_ref().is_some_and(|path| {
+            self.servers
+                .read(cx)
+                .live
+                .get(path)
+                .is_some_and(ServerLiveState::is_active)
+        });
+        if is_running {
+            return;
+        }
+        let ActiveServerSubPage::Settings(st) = &mut self.active_subpage else {
+            return;
+        };
+        st.dirty = true;
+        st.save_status = PropAutoSaveStatus::Saving;
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(600))
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                page.flush_settings_save(cx);
+            });
+        });
+        if let ActiveServerSubPage::Settings(st) = &mut self.active_subpage {
+            st.debounce_task = Some(task);
+        }
+        cx.notify();
+    }
+
+    /// 立即校验并自动保存基础与 JVM 设置（运行中不写入，非法值内联提示不破坏原配置）。
+    fn flush_settings_save(&mut self, cx: &mut Context<Self>) {
+        let should_save = matches!(
+            &self.active_subpage,
+            ActiveServerSubPage::Settings(s) if s.dirty || s.debounce_task.is_some()
+        );
+        if !should_save {
+            return;
+        }
+        if let ActiveServerSubPage::Settings(st) = &mut self.active_subpage {
+            st.debounce_task = None;
+        }
+        let Some(inst) = self.current_instance(cx) else {
+            return;
+        };
+        let is_running = self
+            .servers
+            .read(cx)
+            .live
+            .get(&inst.path)
+            .is_some_and(ServerLiveState::is_active);
+        if is_running {
+            if let ActiveServerSubPage::Settings(st) = &mut self.active_subpage {
+                st.save_status =
+                    PropAutoSaveStatus::Failed("服务端运行中，请先停止服务器再修改".into());
+            }
+            cx.notify();
+            return;
+        }
+        match self.apply_instance_settings(&inst, cx) {
+            Ok(()) => {
+                if let ActiveServerSubPage::Settings(st) = &mut self.active_subpage {
+                    st.dirty = false;
+                    st.save_status = PropAutoSaveStatus::Saved;
+                }
+            }
+            Err(err) => {
+                if let ActiveServerSubPage::Settings(st) = &mut self.active_subpage {
+                    st.save_status = PropAutoSaveStatus::Failed(format!("{err:#}"));
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn start_stop_server(&self, inst: &Instance, cx: &mut Context<Self>) {
@@ -1322,7 +1468,6 @@ impl ServersWorkspacePage {
         self.servers
             .update(cx, |srv, cx| srv.send_console_command(path, line, cx))?;
         if let ActiveServerSubPage::Console(st) = &mut self.active_subpage {
-            st.follow_until = Some(Instant::now() + Duration::from_millis(1200));
             st.scroll_bottom_epoch = st.scroll_bottom_epoch.wrapping_add(1);
         }
         Ok(())
@@ -1332,7 +1477,6 @@ impl ServersWorkspacePage {
         self.servers
             .update(cx, |srv, cx| srv.send_stop_with_echo(path, cx))?;
         if let ActiveServerSubPage::Console(st) = &mut self.active_subpage {
-            st.follow_until = Some(Instant::now() + Duration::from_millis(1200));
             st.scroll_bottom_epoch = st.scroll_bottom_epoch.wrapping_add(1);
         }
         Ok(())
@@ -1371,10 +1515,15 @@ impl ServersWorkspacePage {
         Ok(())
     }
 
-    fn save_instance_easytier_settings(&self, path: &Path, cx: &mut Context<Self>) -> Result<()> {
-        let ActiveServerSubPage::Room(room_st) = &self.active_subpage else {
+    fn save_instance_easytier_settings(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let ActiveServerSubPage::Room(room_st) = &mut self.active_subpage else {
             return Ok(());
         };
+        room_st.debounce_task = None;
         let password = {
             let raw = room_st.et_password.read(cx).value().trim().to_owned();
             (!raw.is_empty()).then_some(raw)
@@ -1388,14 +1537,64 @@ impl ServersWorkspacePage {
             .instance_by_path(path)
             .cloned()
             .context("找不到当前服务器实例")?;
+        if inst.settings.easytier_password == password
+            && inst.settings.easytier_extra_ports == extra_ports
+        {
+            room_st.dirty = false;
+            room_st.save_status = PropAutoSaveStatus::Saved;
+            return Ok(());
+        }
         let mut updated = inst.settings.clone();
         updated.easytier_password = password;
         updated.easytier_extra_ports = extra_ports;
         server::save_settings(&inst, &inst.name, &updated)?;
+        room_st.dirty = false;
+        room_st.save_status = PropAutoSaveStatus::Saved;
         self.servers.update(cx, |srv, cx| {
             srv.update_cached_instance_settings(path, None, updated, cx);
         });
         Ok(())
+    }
+
+    /// 联机密码输入变更：标记待保存并启动 500ms 防抖自动落盘。
+    fn on_room_password_changed(&mut self, cx: &mut Context<Self>) {
+        let ActiveServerSubPage::Room(room_st) = &mut self.active_subpage else {
+            return;
+        };
+        room_st.dirty = true;
+        room_st.save_status = PropAutoSaveStatus::Saving;
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                page.flush_room_easytier_save(cx);
+            });
+        });
+        if let ActiveServerSubPage::Room(room_st) = &mut self.active_subpage {
+            room_st.debounce_task = Some(task);
+        }
+        cx.notify();
+    }
+
+    /// 立即将待落盘的 EasyTier 联机密码与附加端口写入实例配置。
+    fn flush_room_easytier_save(&mut self, cx: &mut Context<Self>) {
+        let should_save = matches!(
+            &self.active_subpage,
+            ActiveServerSubPage::Room(r) if r.dirty || r.debounce_task.is_some()
+        );
+        if !should_save {
+            return;
+        }
+        let Some(path) = self.selected.clone() else {
+            return;
+        };
+        if let Err(err) = self.save_instance_easytier_settings(&path, cx)
+            && let ActiveServerSubPage::Room(room_st) = &mut self.active_subpage
+        {
+            room_st.save_status = PropAutoSaveStatus::Failed(err.to_string());
+        }
+        cx.notify();
     }
 
     fn add_server_extra_port(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
@@ -1421,9 +1620,26 @@ impl ServersWorkspacePage {
         next.push(spec);
         validate_extra_ports(&next).map_err(|e| anyhow::anyhow!("{e}"))?;
         room_st.et_extra_ports = next;
+        room_st.dirty = true;
         let input = room_st.et_extra_port_input.clone();
         set_input(&input, "", window, cx);
+        self.flush_room_easytier_save(cx);
         Ok(())
+    }
+
+    fn remove_server_extra_port(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let removed = if let ActiveServerSubPage::Room(room_st) = &mut self.active_subpage
+            && idx < room_st.et_extra_ports.len()
+        {
+            room_st.et_extra_ports.remove(idx);
+            room_st.dirty = true;
+            true
+        } else {
+            false
+        };
+        if removed {
+            self.flush_room_easytier_save(cx);
+        }
     }
 
     // ========================================================================
@@ -1847,7 +2063,7 @@ impl ServersWorkspacePage {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         self.flush_properties_save(cx);
-        let (was_raw, inst_path, raw_entity, latest_source, prev_filter, prev_search, prev_all_ver) = {
+        let (was_raw, inst_path, raw_entity, latest_source, prev_filter, prev_search) = {
             let ActiveServerSubPage::Properties(props) = &self.active_subpage else {
                 return Ok(());
             };
@@ -1858,7 +2074,6 @@ impl ServersWorkspacePage {
                 props.source.clone(),
                 props.category_filter.clone(),
                 props.search.read(cx).value().to_string(),
-                props.show_all_versions,
             )
         };
 
@@ -1866,7 +2081,6 @@ impl ServersWorkspacePage {
             if let Some(inst) = self.servers.read(cx).instance_by_path(&inst_path).cloned() {
                 let mut rebuilt = self.build_properties_sub(&inst, window, cx)?;
                 rebuilt.category_filter = prev_filter;
-                rebuilt.show_all_versions = prev_all_ver;
                 if !prev_search.is_empty() {
                     set_input(&rebuilt.search, prev_search, window, cx);
                 }
@@ -1888,7 +2102,7 @@ impl ServersWorkspacePage {
     }
 
     fn share_server_instance(
-        &self,
+        &mut self,
         path: &Path,
         room_name: String,
         cx: &mut Context<Self>,
@@ -2174,6 +2388,25 @@ fn labeled_field(
     input: &Entity<InputState>,
     c: &HatchyColors,
 ) -> Div {
+    labeled_field_inner(label, hint, Input::new(input), c)
+}
+
+/// 受掩码保护的表单字段组（委托至 [`SecretInput`] 统一渲染显隐切换按钮）。
+fn labeled_masked_field(
+    label: &'static str,
+    hint: Option<&'static str>,
+    input: &Entity<InputState>,
+    c: &HatchyColors,
+) -> Div {
+    labeled_field_inner(label, hint, SecretInput::new(input), c)
+}
+
+fn labeled_field_inner(
+    label: &'static str,
+    hint: Option<&'static str>,
+    input_el: impl IntoElement,
+    c: &HatchyColors,
+) -> Div {
     div()
         .flex()
         .flex_col()
@@ -2196,7 +2429,7 @@ fn labeled_field(
                     el.child(div().text_size(px(11.)).text_color(c.muted).child(h))
                 }),
         )
-        .child(Input::new(input))
+        .child(input_el)
 }
 
 /// 核心版本彩色徽章（如 `Paper 1.21.4`、`原版 1.21.4`）。
@@ -2623,20 +2856,20 @@ fn sidebar(
     let (et_title, et_sub, et_dot_color, et_pulse) = if rooms_count > 0 {
         (
             format!("联机中（{rooms_count} 个房间）"),
-            "EasyTier P2P 隧道活跃".to_string(),
+            "P2P 隧道活跃".to_string(),
             c.mint,
             true,
         )
     } else if running_count > 0 {
         (
-            "EasyTier 已就绪".to_string(),
-            "可为运行中的服生成房间码".to_string(),
+            "联机房间 已就绪".to_string(),
+            "可为运行中的服务器生成房间码".to_string(),
             c.mint,
             false,
         )
     } else {
         (
-            "EasyTier 待启动".to_string(),
+            "联机房间 待启动".to_string(),
             "启动服务器后开启 P2P 联机".to_string(),
             c.muted,
             false,
@@ -2784,7 +3017,6 @@ impl Render for ServersWorkspacePage {
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .overflow_hidden()
                 .child(instance_header(self, cx, inst))
                 .child(
                     div()
@@ -2798,7 +3030,6 @@ impl Render for ServersWorkspacePage {
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .overflow_hidden()
                 .child(instance_header(self, cx, inst))
                 .child(smooth_scroll_y(
                     ("server-settings-scroll", st.sub_id),
@@ -2811,7 +3042,6 @@ impl Render for ServersWorkspacePage {
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .overflow_hidden()
                 .child(instance_header(self, cx, inst))
                 .child(
                     div()
@@ -2825,7 +3055,6 @@ impl Render for ServersWorkspacePage {
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .overflow_hidden()
                 .child(instance_header(self, cx, inst))
                 .child(smooth_scroll_y(
                     ("server-files-scroll", st.sub_id),
@@ -2838,7 +3067,6 @@ impl Render for ServersWorkspacePage {
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .overflow_hidden()
                 .child(instance_header(self, cx, inst))
                 .child(smooth_scroll_y(
                     ("server-room-scroll", st.sub_id),
@@ -2854,7 +3082,6 @@ impl Render for ServersWorkspacePage {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .overflow_hidden()
             .when_some(error_banner, |el, banner| el.child(banner))
             .child(div().flex_1().min_h(px(0.)).w_full().child(page_enter(
                 ("server-subpage-enter", anim_key),
@@ -3169,13 +3396,9 @@ fn server_list_view(
                             .text_color(c.text)
                             .truncate()
                             .child(if is_default_root {
-                                format!(
-                                    "默认服务器根目录: {root_display}  ·  EasyTier 房间码联机已就绪"
-                                )
+                                format!("默认服务器根目录: {root_display}  ·  房间码联机已就绪")
                             } else {
-                                format!(
-                                    "自定义服务器根目录: {root_display}  ·  EasyTier 房间码联机已就绪"
-                                )
+                                format!("自定义服务器根目录: {root_display}  ·  房间码联机已就绪")
                             }),
                     ),
             )
@@ -3343,7 +3566,6 @@ fn server_list_view(
         .flex()
         .flex_col()
         .gap(px(12.))
-        .overflow_hidden()
         .child(header_row)
         .child(filter_bar)
         .child(root_banner)
@@ -3540,7 +3762,7 @@ fn server_instance_card(
                             page,
                             cx,
                             format!("srv-manage-{idx}"),
-                            "独立设置",
+                            "管理",
                             Some(IconName::Settings),
                             BtnVariant::OutlineAccent,
                             false,
@@ -3612,7 +3834,7 @@ fn instance_header(
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(c.text)
-                            .child("EasyTier 正在连接..."),
+                            .child("正在连接..."),
                     )
                     .child(action_btn(
                         page,
@@ -3701,7 +3923,7 @@ fn instance_header(
                         div()
                             .text_size(px(12.))
                             .text_color(c.muted)
-                            .child("EasyTier 联机未开启"),
+                            .child("联机房间未开启"),
                     )
                     .child(action_btn(
                         page,
@@ -3733,7 +3955,7 @@ fn instance_header(
                     div()
                         .text_size(px(12.))
                         .text_color(c.muted)
-                        .child("服务端运行就绪后可一键开启 EasyTier 联机"),
+                        .child("服务端运行就绪后可一键开启联机房间"),
                 )
         }
     };
@@ -3782,7 +4004,7 @@ fn instance_header(
 }
 
 // ============================================================================
-// 五、实例子页 1：实时控制台（2000 行环形缓冲 + uniform_list + 平滑滚底）
+// 五、实例子页 1：实时控制台（2000 行环形缓冲 + 自动换行可选日志 + 平滑滚底）
 // ============================================================================
 
 fn console(
@@ -3792,16 +4014,19 @@ fn console(
     inst: &Instance,
 ) -> AnyElement {
     let c = page.colors(cx);
-    let (logs, is_ready) = {
+    let (logs, log_seq, is_ready) = {
         let srv = page.servers.read(cx);
         let live = srv.live.get(&inst.path);
-        let logs: Vec<String> = live
+        let logs: Vec<(u64, String)> = live
             .map(|l| l.logs.iter().cloned().collect())
             .unwrap_or_default();
+        let seq = live.map_or(0, |l| l.next_log_seq);
         let ready = live.is_some_and(|l| l.ready && !l.stopping && l.is_active());
-        (logs, ready)
+        (logs, seq, ready)
     };
     let logs_len = logs.len();
+    let has_selection = st.log_controller.has_selection();
+    let auto_stick_bottom = !has_selection && !st.log_controller.is_dragging();
     let path_send = inst.path.clone();
     let path_save = inst.path.clone();
     let path_list = inst.path.clone();
@@ -3816,6 +4041,34 @@ fn console(
     let term_text = c.terminal_text;
     let term_cmd = c.beak;
 
+    let log_entries: Vec<LogLineEntry> = logs
+        .into_iter()
+        .map(|(seq, line)| {
+            let (badge, badge_color, text_color) = if line.starts_with("[CMD]") {
+                ("CMD", term_cmd, term_cmd)
+            } else if line.contains("ERROR")
+                || line.contains("[stderr]")
+                || line.contains("FATAL")
+                || line.contains("Exception")
+            {
+                ("ERR", term_err, term_err)
+            } else if line.contains("WARN") {
+                ("WRN", term_warn, term_warn)
+            } else if line.contains("Done (") || line.contains("joined the game") {
+                ("INF", term_info, term_info)
+            } else {
+                ("INF", term_muted, term_text)
+            };
+            LogLineEntry {
+                seq,
+                badge,
+                badge_color,
+                text_color,
+                text: SharedString::from(line),
+            }
+        })
+        .collect();
+
     // 终端顶栏工具条
     let toolbar = div()
         .flex_shrink_0()
@@ -3826,7 +4079,7 @@ fn console(
         .justify_between()
         .gap(px(8.))
         .child(div().text_size(px(12.)).text_color(c.muted).child(format!(
-            "实时控制台日志（虚拟列表渲染 · {logs_len} / {MAX_SERVER_LOGS} 行）"
+            "实时控制台日志（{logs_len} / {MAX_SERVER_LOGS} 行）"
         )))
         .child(
             div()
@@ -3838,17 +4091,37 @@ fn console(
                     page,
                     cx,
                     "srv-console-copy",
-                    "复制日志",
+                    if has_selection {
+                        "复制选中"
+                    } else {
+                        "复制日志"
+                    },
                     Some(IconName::Copy),
-                    BtnVariant::Secondary,
+                    if has_selection {
+                        BtnVariant::OutlineAccent
+                    } else {
+                        BtnVariant::Secondary
+                    },
                     logs_len == 0,
                     move |p, _, cx| {
+                        if let ActiveServerSubPage::Console(cs) = &p.active_subpage
+                            && let Some(selected) = cs.log_controller.selected_text()
+                        {
+                            p.copy_text(&selected, "已复制选中日志到剪贴板", cx);
+                            return Ok(());
+                        }
                         let text = p
                             .servers
                             .read(cx)
                             .live
                             .get(&path_copy)
-                            .map(|l| l.logs.iter().cloned().collect::<Vec<_>>().join("\n"))
+                            .map(|l| {
+                                l.logs
+                                    .iter()
+                                    .map(|(_, line)| line.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
                             .unwrap_or_default();
                         p.copy_text(&text, "服务端日志已复制到剪贴板", cx);
                         Ok(())
@@ -3878,6 +4151,9 @@ fn console(
                     BtnVariant::Secondary,
                     logs_len == 0,
                     move |p, _, cx| {
+                        if let ActiveServerSubPage::Console(cs) = &p.active_subpage {
+                            cs.log_controller.clear_selection();
+                        }
                         p.servers
                             .update(cx, |srv, cx| srv.clear_console_logs(&path_clear, cx));
                         Ok(())
@@ -3885,8 +4161,29 @@ fn console(
                 )),
         );
 
-    // 虚拟列表终端视图（支持平滑滚底过渡）
+    // 自动换行且支持自由跨行选择的终端视图（支持平滑滚底与快捷键复制）
     let terminal_box = div()
+        .id(("srv-console-terminal-box", st.sub_id))
+        .track_focus(&st.log_focus)
+        .on_key_down(cx.listener(|p, ev: &KeyDownEvent, _, cx| {
+            let ActiveServerSubPage::Console(cs) = &p.active_subpage else {
+                return;
+            };
+            let primary_mod = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
+            let key = ev.keystroke.key.as_str();
+            if primary_mod && key.eq_ignore_ascii_case("c") {
+                if let Some(selected) = cs.log_controller.selected_text() {
+                    p.copy_text(&selected, "已复制选中日志到剪贴板", cx);
+                }
+            } else if primary_mod && key.eq_ignore_ascii_case("a") {
+                if cs.log_controller.select_all() {
+                    cx.notify();
+                }
+            } else if key == "escape" && cs.log_controller.has_selection() {
+                cs.log_controller.clear_selection();
+                cx.notify();
+            }
+        }))
         .flex_1()
         .min_h(px(0.))
         .w_full()
@@ -3895,7 +4192,6 @@ fn console(
         .bg(c.terminal_bg)
         .border_1()
         .border_color(c.border)
-        .overflow_hidden()
         .child(if logs_len == 0 {
             div()
                 .size_full()
@@ -3907,69 +4203,20 @@ fn console(
                 .child("暂无服务端输出日志，点击上方「▶ 启动」开启服务器")
                 .into_any_element()
         } else {
-            smooth_uniform_list_wrap_with_bottom(
+            smooth_scroll_y_with_bottom(
                 ("srv-console-terminal-wrap", st.sub_id),
                 &st.scroll_handle,
                 st.scroll_bottom_epoch,
-                uniform_list(
-                    ("srv-console-vlist", st.sub_id),
-                    logs_len,
-                    move |range, _, _| {
-                        range
-                            .map(|idx| {
-                                let line = &logs[idx];
-                                let (badge, badge_color, line_color) = if line.starts_with("[CMD]")
-                                {
-                                    ("CMD", term_cmd, term_cmd)
-                                } else if line.contains("ERROR")
-                                    || line.contains("[stderr]")
-                                    || line.contains("FATAL")
-                                    || line.contains("Exception")
-                                {
-                                    ("ERR", term_err, term_err)
-                                } else if line.contains("WARN") {
-                                    ("WRN", term_warn, term_warn)
-                                } else if line.contains("Done (")
-                                    || line.contains("joined the game")
-                                {
-                                    ("INF", term_info, term_info)
-                                } else {
-                                    ("INF", term_muted, term_text)
-                                };
-
-                                div()
-                                    .id(("srv-log-row", idx))
-                                    .w_full()
-                                    .h(px(20.))
-                                    .pr(px(10.))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .w(px(30.))
-                                            .flex_shrink_0()
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(badge_color)
-                                            .child(badge),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .text_size(px(12.))
-                                            .text_color(line_color)
-                                            .truncate()
-                                            .child(line.clone()),
-                                    )
-                            })
-                            .collect()
-                    },
-                )
-                .size_full()
-                .track_scroll(&st.scroll_handle),
+                auto_stick_bottom,
+                log_seq,
+                SelectableLogCanvas::new(
+                    ("srv-console-log-canvas", st.sub_id),
+                    st.log_controller.clone(),
+                    st.log_focus.clone(),
+                    log_entries,
+                    px(12.),
+                    c.accent.opacity(0.34),
+                ),
             )
             .into_any_element()
         });
@@ -4044,7 +4291,6 @@ fn console(
         .flex()
         .flex_col()
         .gap(px(10.))
-        .overflow_hidden()
         .child(toolbar)
         .child(terminal_box)
         .child(command_bar)
@@ -4106,10 +4352,14 @@ fn settings(
             } else {
                 BtnVariant::Secondary
             },
-            false,
-            move |_, w, cx| {
+            is_running,
+            move |p, w, cx| {
                 set_input(&min_input, min_mb.to_string(), w, cx);
                 set_input(&max_input, max_mb.to_string(), w, cx);
+                if let ActiveServerSubPage::Settings(s) = &mut p.active_subpage {
+                    s.dirty = true;
+                }
+                p.flush_settings_save(cx);
                 Ok(())
             },
         ));
@@ -4133,9 +4383,13 @@ fn settings(
             } else {
                 BtnVariant::Secondary
             },
-            false,
-            move |_, w, cx| {
+            is_running,
+            move |p, w, cx| {
                 set_input(&java_input_auto, "", w, cx);
+                if let ActiveServerSubPage::Settings(s) = &mut p.active_subpage {
+                    s.dirty = true;
+                }
+                p.flush_settings_save(cx);
                 Ok(())
             },
         ));
@@ -4153,15 +4407,59 @@ fn settings(
             } else {
                 BtnVariant::Secondary
             },
-            false,
-            move |_, w, cx| {
+            is_running,
+            move |p, w, cx| {
                 set_input(&java_input, &path_str, w, cx);
+                if let ActiveServerSubPage::Settings(s) = &mut p.active_subpage {
+                    s.dirty = true;
+                }
+                p.flush_settings_save(cx);
                 Ok(())
             },
         ));
     }
 
-    let inst_save = inst.clone();
+    let settings_save_badge = match &st.save_status {
+        PropAutoSaveStatus::Saved => div()
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(999.))
+            .bg(c.mint_soft)
+            .border_1()
+            .border_color(c.mint.opacity(0.45))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .text_size(px(11.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c.mint)
+            .child(Icon::new(IconName::Check).xsmall())
+            .child("已自动保存"),
+        PropAutoSaveStatus::Saving => div()
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(999.))
+            .bg(c.accent_soft)
+            .border_1()
+            .border_color(c.accent.opacity(0.5))
+            .text_size(px(11.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c.accent_fg)
+            .child("保存中..."),
+        PropAutoSaveStatus::ValidationBlocked(_) => div(),
+        PropAutoSaveStatus::Failed(err) => div()
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(999.))
+            .bg(c.wattle.opacity(0.14))
+            .border_1()
+            .border_color(c.wattle)
+            .text_size(px(11.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c.wattle)
+            .child(format!("保存失败：{err}")),
+    };
 
     div()
         .w_full()
@@ -4186,10 +4484,20 @@ fn settings(
             card(&c)
                 .child(
                     div()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(c.text)
-                        .child("基本信息与内存分配"),
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(c.text)
+                                .child("基本信息与内存分配"),
+                        )
+                        .child(settings_save_badge),
                 )
                 .child(labeled_field(
                     "实例名称",
@@ -4266,23 +4574,6 @@ fn settings(
                 )
                 .child(Textarea::new(&st.args)),
         )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .child(action_btn(
-                    page,
-                    cx,
-                    "save-server-settings",
-                    "保存基础与 JVM 设置",
-                    Some(IconName::Check),
-                    BtnVariant::Primary,
-                    is_running,
-                    move |p, _, cx| p.apply_instance_settings(&inst_save, cx),
-                )),
-        )
         .into_any_element()
 }
 
@@ -4311,15 +4602,14 @@ fn schema_matches_query(
         || cat_label.to_lowercase().contains(query_lower)
 }
 
-/// 判断字段在当前 MC 版本下是否应显示（开启「全版本」或磁盘文件已存在该键时强制显示）。
+/// 判断字段在当前 MC 版本下是否应显示（仅显示适配当前版本及磁盘文件已存在的配置项）。
 fn schema_version_visibility<'a>(
     schema: &'a PropertySchemaEntry,
     mc_version: &str,
-    show_all_versions: bool,
     present_in_file: &HashSet<String>,
 ) -> (bool, PropertyVersionState<'a>) {
     let state = schema.version_state(mc_version);
-    if show_all_versions || present_in_file.contains(&schema.key) {
+    if present_in_file.contains(&schema.key) {
         return (true, state);
     }
     let visible = matches!(state, PropertyVersionState::Active);
@@ -4437,8 +4727,7 @@ fn properties_view(
         .properties
         .iter()
         .filter(|s| {
-            let (vis, _) =
-                schema_version_visibility(s, mc_version, st.show_all_versions, &st.present_in_file);
+            let (vis, _) = schema_version_visibility(s, mc_version, &st.present_in_file);
             vis && schema_matches_query(&st.catalog, s, &query_lower)
         })
         .count()
@@ -4462,6 +4751,7 @@ fn properties_view(
             .on_click(cx.listener(|p, _, _, cx| {
                 if let ActiveServerSubPage::Properties(props) = &mut p.active_subpage {
                     props.category_filter = None;
+                    props.scroll_reset_epoch = props.scroll_reset_epoch.wrapping_add(1);
                     cx.notify();
                 }
             }))
@@ -4477,12 +4767,7 @@ fn properties_view(
                 if s.category != cat.id {
                     return false;
                 }
-                let (vis, _) = schema_version_visibility(
-                    s,
-                    mc_version,
-                    st.show_all_versions,
-                    &st.present_in_file,
-                );
+                let (vis, _) = schema_version_visibility(s, mc_version, &st.present_in_file);
                 vis && schema_matches_query(&st.catalog, s, &query_lower)
             })
             .count();
@@ -4508,6 +4793,7 @@ fn properties_view(
                 .on_click(cx.listener(move |p, _, _, cx| {
                     if let ActiveServerSubPage::Properties(props) = &mut p.active_subpage {
                         props.category_filter = Some(cat_id_click.clone());
+                        props.scroll_reset_epoch = props.scroll_reset_epoch.wrapping_add(1);
                         cx.notify();
                     }
                 }))
@@ -4555,34 +4841,6 @@ fn properties_view(
                         .items_center()
                         .gap(px(8.))
                         .child(save_status_badge)
-                        .when(!st.raw_mode, |row| {
-                            row.child(action_btn(
-                                page,
-                                cx,
-                                "prop-toggle-all-ver",
-                                if st.show_all_versions {
-                                    "显示：全版本"
-                                } else {
-                                    "显示：适配当前版本"
-                                },
-                                None,
-                                if st.show_all_versions {
-                                    BtnVariant::OutlineAccent
-                                } else {
-                                    BtnVariant::Secondary
-                                },
-                                false,
-                                |p, _, cx| {
-                                    if let ActiveServerSubPage::Properties(props) =
-                                        &mut p.active_subpage
-                                    {
-                                        props.show_all_versions = !props.show_all_versions;
-                                        cx.notify();
-                                    }
-                                    Ok(())
-                                },
-                            ))
-                        })
                         .child(action_btn(
                             page,
                             cx,
@@ -4706,12 +4964,8 @@ fn properties_view(
                         if s.category != cat.id {
                             return None;
                         }
-                        let (vis, ver_state) = schema_version_visibility(
-                            s,
-                            mc_version,
-                            st.show_all_versions,
-                            &st.present_in_file,
-                        );
+                        let (vis, ver_state) =
+                            schema_version_visibility(s, mc_version, &st.present_in_file);
                         if vis && schema_matches_query(&st.catalog, s, &query_lower) {
                             Some((s, ver_state))
                         } else {
@@ -4880,8 +5134,13 @@ fn properties_view(
                                 div().into_any_element()
                             }
                         }
-                        PropertyValueKind::String { .. } => {
+                        PropertyValueKind::String { secret } => {
                             if let Some(input) = st.text_inputs.get(&schema.key) {
+                                let input_el = if *secret {
+                                    SecretInput::new(input).into_any_element()
+                                } else {
+                                    Input::new(input).into_any_element()
+                                };
                                 div()
                                     .w(px(260.))
                                     .flex_shrink_0()
@@ -4889,7 +5148,7 @@ fn properties_view(
                                     .when(err_msg.is_some(), |el| {
                                         el.border_1().border_color(c.wattle)
                                     })
-                                    .child(Input::new(input))
+                                    .child(input_el)
                                     .into_any_element()
                             } else {
                                 div().into_any_element()
@@ -5134,47 +5393,53 @@ fn properties_view(
 
             if !rendered_any_group {
                 let search_clear = st.search.clone();
-                container = container.child(
-                card(&c)
-                    .items_center()
-                    .py(px(28.))
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c.text)
-                            .child("未找到匹配的配置项"),
-                    )
-                    .child(div().text_size(px(12.)).text_color(c.muted).child(
-                        "试试搜索英文键名（如 pvp、view-distance、motd），或切换「显示：全版本」",
-                    ))
-                    .child(action_btn(
-                        page,
-                        cx,
-                        "prop-clear-filter",
-                        "清空筛选",
-                        None,
-                        BtnVariant::Secondary,
-                        false,
-                        move |p, w, cx| {
-                            set_input(&search_clear, "", w, cx);
-                            if let ActiveServerSubPage::Properties(props) = &mut p.active_subpage {
-                                props.category_filter = None;
-                            }
-                            Ok(())
-                        },
-                    )),
-            );
+                container =
+                    container.child(
+                        card(&c)
+                            .items_center()
+                            .py(px(28.))
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c.text)
+                                    .child("未找到匹配的配置项"),
+                            )
+                            .child(div().text_size(px(12.)).text_color(c.muted).child(
+                                "试试搜索英文键名（如 pvp、view-distance、motd）或清空筛选条件",
+                            ))
+                            .child(action_btn(
+                                page,
+                                cx,
+                                "prop-clear-filter",
+                                "清空筛选",
+                                None,
+                                BtnVariant::Secondary,
+                                false,
+                                move |p, w, cx| {
+                                    set_input(&search_clear, "", w, cx);
+                                    if let ActiveServerSubPage::Properties(props) =
+                                        &mut p.active_subpage
+                                    {
+                                        props.category_filter = None;
+                                        props.scroll_reset_epoch =
+                                            props.scroll_reset_epoch.wrapping_add(1);
+                                    }
+                                    Ok(())
+                                },
+                            )),
+                    );
             }
 
             div()
                 .flex_1()
                 .min_w(px(0.))
                 .h_full()
-                .child(smooth_scroll_y(
+                .child(smooth_scroll_y_with_reset(
                     ("server-props-left-scroll", st.sub_id),
                     &st.scroll_handle,
+                    st.scroll_reset_epoch,
                     container,
                 ))
                 .into_any_element()
@@ -5226,103 +5491,92 @@ fn properties_view(
             )
     };
 
-    let overview_sidebar = div()
-        .w(px(248.))
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap(px(12.))
-        .child(
-            card(&c)
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(c.text)
-                        .child("实例概览"),
-                )
-                .child(metric_row(
-                    "运行状态",
-                    live_label,
-                    Some(if is_running { c.mint } else { c.muted }),
-                ))
-                .child(metric_row(
-                    "服务端核心",
-                    format!(
-                        "{} {}",
-                        inst.settings.core.display_name(),
-                        inst.settings.version
-                    ),
-                    None,
-                ))
-                .child(metric_row(
-                    "内存配置",
-                    format_mem_range(inst.settings.min_mb, inst.settings.max_mb),
-                    None,
-                ))
-                .child(metric_row("在线玩家", online_str, None))
-                .child(metric_row("监听端口", cur_port, None))
-                .child(metric_row(
-                    "EasyTier 房间码",
-                    room_str,
-                    has_room.then_some(c.beak),
-                ))
-                .child(metric_row("联机访问", pw_status.to_string(), None))
-                .child(metric_row("附加端口", extra_port_summary, None))
-                .child(div().w_full().h(px(1.)).bg(c.border))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(action_btn(
-                            page,
-                            cx,
-                            "overview-to-room",
-                            "前往联机与房间码",
-                            Some(IconName::Zap),
-                            BtnVariant::Secondary,
-                            false,
-                            |p, w, cx| {
-                                p.navigate_server(Page::Room, w, cx);
-                                Ok(())
-                            },
-                        ))
-                        .child(action_btn(
-                            page,
-                            cx,
-                            "overview-to-console",
-                            "前往实时控制台",
-                            Some(IconName::SquareTerminal),
-                            BtnVariant::Secondary,
-                            false,
-                            |p, w, cx| {
-                                p.navigate_server(Page::Console, w, cx);
-                                Ok(())
-                            },
-                        ))
-                        .child(action_btn(
-                            page,
-                            cx,
-                            "overview-open-dir",
-                            "打开实例目录",
-                            Some(IconName::FolderOpen),
-                            BtnVariant::Secondary,
-                            false,
-                            move |p, _, cx| {
-                                p.open_path_in_explorer(&path_open, cx);
-                                Ok(())
-                            },
-                        )),
+    let overview_sidebar = div().w_full().flex().flex_col().gap(px(12.)).child(
+        card(&c)
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(c.text)
+                    .child("实例概览"),
+            )
+            .child(metric_row(
+                "运行状态",
+                live_label,
+                Some(if is_running { c.mint } else { c.muted }),
+            ))
+            .child(metric_row(
+                "服务端核心",
+                format!(
+                    "{} {}",
+                    inst.settings.core.display_name(),
+                    inst.settings.version
                 ),
-        );
+                None,
+            ))
+            .child(metric_row(
+                "内存配置",
+                format_mem_range(inst.settings.min_mb, inst.settings.max_mb),
+                None,
+            ))
+            .child(metric_row("在线玩家", online_str, None))
+            .child(metric_row("监听端口", cur_port, None))
+            .child(metric_row("房间码", room_str, has_room.then_some(c.beak)))
+            .child(metric_row("联机访问", pw_status.to_string(), None))
+            .child(metric_row("附加端口", extra_port_summary, None))
+            .child(div().w_full().h(px(1.)).bg(c.border))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(action_btn(
+                        page,
+                        cx,
+                        "overview-to-room",
+                        "前往联机与房间码",
+                        Some(IconName::Zap),
+                        BtnVariant::Secondary,
+                        false,
+                        |p, w, cx| {
+                            p.navigate_server(Page::Room, w, cx);
+                            Ok(())
+                        },
+                    ))
+                    .child(action_btn(
+                        page,
+                        cx,
+                        "overview-to-console",
+                        "前往实时控制台",
+                        Some(IconName::SquareTerminal),
+                        BtnVariant::Secondary,
+                        false,
+                        |p, w, cx| {
+                            p.navigate_server(Page::Console, w, cx);
+                            Ok(())
+                        },
+                    ))
+                    .child(action_btn(
+                        page,
+                        cx,
+                        "overview-open-dir",
+                        "打开实例目录",
+                        Some(IconName::FolderOpen),
+                        BtnVariant::Secondary,
+                        false,
+                        move |p, _, cx| {
+                            p.open_path_in_explorer(&path_open, cx);
+                            Ok(())
+                        },
+                    )),
+            ),
+    );
 
     div()
         .size_full()
         .flex()
         .flex_col()
         .gap(px(10.))
-        .overflow_hidden()
         .child(top_toolbar)
         .child(
             div()
@@ -5331,10 +5585,19 @@ fn properties_view(
                 .w_full()
                 .flex()
                 .flex_row()
-                .gap(px(14.))
-                .overflow_hidden()
+                .gap(px(18.))
                 .child(left_region)
-                .child(overview_sidebar),
+                .child(
+                    div()
+                        .w(px(248.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .child(smooth_scroll_y(
+                            ("server-props-overview-scroll", st.sub_id),
+                            &st.overview_scroll_handle,
+                            overview_sidebar,
+                        )),
+                ),
         )
         .into_any_element()
 }
@@ -5678,7 +5941,6 @@ fn room(
 
     let path_share = inst.path.clone();
     let path_unshare = inst.path.clone();
-    let path_et_save = inst.path.clone();
     let name_share = inst.name.clone();
 
     let status_panel: AnyElement =
@@ -5707,7 +5969,7 @@ fn room(
                                 .text_size(px(13.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(c.text)
-                                .child("EasyTier 正在更新联机状态，请稍候..."),
+                                .child("正在更新联机状态，请稍候..."),
                         ),
                 )
                 .child(action_btn(
@@ -5746,7 +6008,7 @@ fn room(
                             div()
                                 .text_size(px(11.5))
                                 .text_color(c.muted)
-                                .child("EasyTier 联机房间码（分享给好友加入）"),
+                                .child("联机房间码（分享给好友加入）"),
                         )
                         .child(
                             div()
@@ -5864,7 +6126,7 @@ fn room(
                                 .text_size(px(13.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(c.text)
-                                .child("服务器尚未就绪，可先在下方预设 EasyTier 联机策略"),
+                                .child("服务器尚未就绪，可先在下方预设联机策略"),
                         )
                         .child(div().text_size(px(12.)).text_color(c.muted).child(
                             "请先启动服务器并等待控制台输出 Done 就绪后，再开启联机生成房间码。",
@@ -5916,6 +6178,47 @@ fn room(
         let can_add = st.et_extra_ports.len() < MAX_EXTRA_PORTS;
         let proto = st.et_extra_port_proto;
         let extra_ports = st.et_extra_ports.clone();
+        let room_save_badge = match &st.save_status {
+            PropAutoSaveStatus::Saved => div()
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(px(999.))
+                .bg(c.mint_soft)
+                .border_1()
+                .border_color(c.mint.opacity(0.45))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c.mint)
+                .child(Icon::new(IconName::Check).xsmall())
+                .child("已自动保存"),
+            PropAutoSaveStatus::Saving => div()
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(px(999.))
+                .bg(c.accent_soft)
+                .border_1()
+                .border_color(c.accent.opacity(0.5))
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c.accent_fg)
+                .child("保存中..."),
+            PropAutoSaveStatus::ValidationBlocked(_) => div(),
+            PropAutoSaveStatus::Failed(err) => div()
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(px(999.))
+                .bg(c.wattle.opacity(0.14))
+                .border_1()
+                .border_color(c.wattle)
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c.wattle)
+                .child(format!("保存失败：{err}")),
+        };
 
         Some(
             card(&c)
@@ -5937,29 +6240,19 @@ fn room(
                                         .text_size(px(14.))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(c.text)
-                                        .child("EasyTier 联机设置"),
+                                        .child("联机设置"),
                                 )
-                                .child(div().text_size(px(11.5)).text_color(c.muted).child(
-                                    "配置房间密码与语音/模组附加端口；开启联机后将自动应用并切换为房间码视图",
-                                )),
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(c.muted)
+                                        .child("配置房间密码与语音/模组附加端口"),
+                                ),
                         )
-                        .child(action_btn(
-                            page,
-                            cx,
-                            "room-save-easytier",
-                            "保存联机配置",
-                            Some(IconName::Check),
-                            BtnVariant::OutlineAccent,
-                            false,
-                            move |p, _, cx| {
-                                p.save_instance_easytier_settings(&path_et_save, cx)?;
-                                p.show_toast("EasyTier 联机配置已保存", cx);
-                                Ok(())
-                            },
-                        )),
+                        .child(room_save_badge),
                 )
-                .child(labeled_field(
-                    "EasyTier 联机密码",
+                .child(labeled_masked_field(
+                    "联机密码",
                     Some("可选 · 留空公开加入"),
                     &st.et_password,
                     &c,
@@ -6080,13 +6373,7 @@ fn room(
                                                 .cursor_pointer()
                                                 .text_color(c.wattle)
                                                 .on_click(cx.listener(move |p, _, _, cx| {
-                                                    if let ActiveServerSubPage::Room(room_st) =
-                                                        &mut p.active_subpage
-                                                        && idx < room_st.et_extra_ports.len()
-                                                    {
-                                                        room_st.et_extra_ports.remove(idx);
-                                                        cx.notify();
-                                                    }
+                                                    p.remove_server_extra_port(idx, cx);
                                                 }))
                                                 .child(Icon::new(IconName::X).xsmall()),
                                         ),
@@ -6117,7 +6404,7 @@ fn room(
                                 .text_size(px(15.))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(c.text)
-                                .child("EasyTier P2P 联机"),
+                                .child("P2P 联机"),
                         )
                         .child(
                             div()
@@ -6679,7 +6966,6 @@ fn creation(
         .flex()
         .flex_col()
         .gap(px(12.))
-        .overflow_hidden()
         .child(header)
         .child(div().flex_1().min_h(px(0.)).w_full().child(step_content))
         .into_any_element()
@@ -6761,7 +7047,6 @@ fn creation_step_select_version(
         .flex()
         .flex_col()
         .gap(px(10.))
-        .overflow_hidden()
         .child(
             div()
                 .flex_shrink_0()
@@ -6810,7 +7095,6 @@ fn creation_step_select_version(
                 .border_color(c.border)
                 .flex()
                 .flex_col()
-                .overflow_hidden()
                 .child(if manifest_loading {
                     div()
                         .size_full()
@@ -6865,9 +7149,10 @@ fn creation_step_select_version(
                 } else {
                     let entity = cx.entity().clone();
                     let scroll_handle = st.ver_scroll_handle.clone();
-                    smooth_uniform_list_wrap_with_reset(
+                    smooth_uniform_list_wrap_in_card_with_reset(
                         ("srv-create-ver-list-wrap", st.sub_id),
                         &scroll_handle,
+                        10.0,
                         st.ver_scroll_epoch,
                         uniform_list(
                             ("srv-create-ver-vlist", st.sub_id),
@@ -6893,7 +7178,6 @@ fn creation_step_select_version(
                                             .id(("srv-mc-ver-row", idx))
                                             .w_full()
                                             .h(px(50.))
-                                            .pr(px(10.))
                                             .pb(px(6.))
                                             .child(
                                                 div()
@@ -7357,9 +7641,10 @@ fn creation_step_select_core(
                     }),
             );
         }
-        smooth_scroll_y(
+        smooth_scroll_y_in_card(
             ("srv-core-versions-scroll", st.sub_id),
             &st.core_ver_scroll_handle,
+            14.0,
             rows,
         )
         .into_any_element()
@@ -7370,7 +7655,6 @@ fn creation_step_select_core(
         .flex()
         .flex_col()
         .gap(px(10.))
-        .overflow_hidden()
         .child(
             div()
                 .flex_1()
@@ -7379,7 +7663,6 @@ fn creation_step_select_core(
                 .flex()
                 .flex_col()
                 .gap(px(10.))
-                .overflow_hidden()
                 .child(
                     card(&c)
                         .p(px(11.))
@@ -7400,7 +7683,6 @@ fn creation_step_select_core(
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .overflow_hidden()
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -7944,7 +8226,7 @@ fn directory(
                         .text_size(px(14.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(c.text)
-                        .child("EasyTier 联机默认策略"),
+                        .child("联机默认策略"),
                 )
                 .child(
                     div()
@@ -7965,13 +8247,13 @@ fn directory(
                                         .text_size(px(13.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(c.text)
-                                        .child("服务器启动时自动开启 EasyTier 房间码联机"),
+                                        .child("服务器启动时自动创建房间码"),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(c.muted)
-                                        .child("开启后，当服务端控制台输出就绪（Done）时，自动创建 EasyTier P2P 房间并生成 6 位房间码。"),
+                                        .child("开启后，当服务端控制台输出就绪（Done）时，自动创建 P2P 房间并生成 6 位房间码。"),
                                 ),
                         )
                         .child(auto_share_switch),

@@ -135,8 +135,10 @@ impl ActiveMultiplayerSession {
         validate_extra_ports(&params.extra_ports)?;
         let et_bin = resolve_easytier_binary(&params.runtime_dir)?;
 
-        // 开房前本地 SLP 探活校验，确保目标端口确实是正在运行的 Minecraft 服务器
-        let probe = probe_minecraft_slp(params.local_mc_port).await?;
+        // 开房前本地 SLP 探活校验，确保目标端口确实是正在运行的 Minecraft 服务器。
+        // 服务端刚打印 Done 时首轮 tick 可能尚未构建完 ServerStatus（此时会瞬态关闭连接导致读取包长度失败），
+        // 对瞬态连接/空响应错误进行短退避重试，避免「自动开启联机」撞上就绪窗口。
+        let probe = probe_minecraft_slp_with_retry(params.local_mc_port).await?;
         info!(
             "本地 MC SLP 探活通过: {} (protocol {})",
             probe.version_name, probe.protocol
@@ -567,4 +569,48 @@ impl ActiveMultiplayerSession {
             }
         }
     }
+}
+
+/// 判断一次本地 MC SLP 探活失败是否属于服务端刚启动完成时的瞬态窗口错误（值得短退避重试）。
+fn is_transient_slp_startup_error(err: &CoreError) -> bool {
+    let msg = err.to_string();
+    msg.contains("读取 MC 包长度失败")
+        || msg.contains("无法连接本地端口")
+        || msg.contains("连接本地端口")
+        || msg.contains("发送 MC SLP 探活请求")
+        || msg.contains("超时")
+}
+
+/// 带短退避重试的本地 Minecraft SLP 探活。
+///
+/// 当用户开启「服务端就绪后自动创建联机房间」时，日志打印 `Done (...)` 后极短窗口内
+/// 服务端主循环首轮 tick 可能尚未构建完 `ServerStatus`，此时收到的 SLP 请求会被服务端
+/// 瞬态关闭（返回 EOF 导致「读取 MC 包长度失败」）。对瞬态错误重试最多 10 次（约 4 秒）
+/// 即可平滑等待服务端进入可响应状态；对明确的非 MC 协议响应则立即返回失败。
+async fn probe_minecraft_slp_with_retry(port: u16) -> Result<McServerProbeInfo> {
+    const MAX_ATTEMPTS: usize = 10;
+    const RETRY_DELAY_MS: u64 = 400;
+
+    let mut last_err = None;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match probe_minecraft_slp(port).await {
+            Ok(info) => return Ok(info),
+            Err(err) => {
+                let retryable = is_transient_slp_startup_error(&err);
+                if !retryable || attempt == MAX_ATTEMPTS {
+                    return Err(err);
+                }
+                warn!(
+                    port,
+                    attempt,
+                    max_attempts = MAX_ATTEMPTS,
+                    error = %err,
+                    "本地 MC SLP 探活遇到启动期瞬态响应，稍后自动重试"
+                );
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(RETRY_DELAY_MS)).await;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| CoreError::Multiplayer("本地 MC SLP 探活失败".into())))
 }

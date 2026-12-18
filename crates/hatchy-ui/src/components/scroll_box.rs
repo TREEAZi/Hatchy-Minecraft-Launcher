@@ -34,6 +34,10 @@ struct SmoothScrollState {
     last_reset_epoch: u64,
     /// 最近一次已处理的平滑滚底请求序号（变化时以 120fps 指数阻尼平滑过渡到底部）
     last_bottom_epoch: u64,
+    /// 上一帧记录的最大可滚高度（用于在内容增长前判断是否处于底部或接近底部）
+    last_max_scroll: Option<f32>,
+    /// 最近一次观测到的外部内容追加序号（用于满容量环形缓冲等高替换时识别新日志）
+    last_content_epoch: u64,
 }
 
 impl Default for SmoothScrollState {
@@ -48,9 +52,14 @@ impl Default for SmoothScrollState {
             last_triggered_max_scroll: None,
             last_reset_epoch: 0,
             last_bottom_epoch: 0,
+            last_max_scroll: None,
+            last_content_epoch: 0,
         }
     }
 }
+
+/// 判定滚动位置「在底部或接近底部」的像素阈值（约 3 行日志高度）。
+const STICK_TO_BOTTOM_THRESHOLD_PX: f32 = 64.0;
 
 /// 聚焦锚点对齐模式。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -193,6 +202,10 @@ struct SmoothWheelDriver<H: ScrollbarHandle + Clone> {
     focus_anchor: Option<SmoothFocusAnchor>,
     reset_epoch: u64,
     scroll_bottom_epoch: u64,
+    /// 是否在底部或接近底部收到新内容时自动对齐到底部
+    auto_stick_to_bottom: bool,
+    /// 外部内容追加序号（如日志最新 `seq`），配合 `auto_stick_to_bottom` 使用
+    content_epoch: u64,
     child: AnyElement,
 }
 
@@ -205,6 +218,8 @@ impl<H: ScrollbarHandle + Clone> SmoothWheelDriver<H> {
             focus_anchor: None,
             reset_epoch: 0,
             scroll_bottom_epoch: 0,
+            auto_stick_to_bottom: false,
+            content_epoch: 0,
             child: child.into_any_element(),
         }
     }
@@ -226,6 +241,12 @@ impl<H: ScrollbarHandle + Clone> SmoothWheelDriver<H> {
 
     fn with_scroll_bottom_epoch(mut self, scroll_bottom_epoch: u64) -> Self {
         self.scroll_bottom_epoch = scroll_bottom_epoch;
+        self
+    }
+
+    fn with_auto_stick_to_bottom(mut self, enabled: bool, content_epoch: u64) -> Self {
+        self.auto_stick_to_bottom = enabled;
+        self.content_epoch = content_epoch;
         self
     }
 }
@@ -345,23 +366,77 @@ impl<H: ScrollbarHandle + Clone> Element for SmoothWheelDriver<H> {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         self.child.prepaint(window, cx);
 
-        // 检测外部平滑滚底请求（如点击「回到底部」或控制台发送指令），在子元素完成最新布局后
-        // 以 120fps 指数阻尼曲线平滑过渡到最新底部位置
+        // 检测显式滚底请求或「在底部/接近底部输出新日志时自动贴底」：
+        // 在子元素完成最新布局测量后，按最新 max_scroll 对齐到底部。
         {
             let mut st = state.borrow_mut();
-            if st.last_bottom_epoch != self.scroll_bottom_epoch {
-                st.last_bottom_epoch = self.scroll_bottom_epoch;
-                let max_scroll = max_scroll_px(&self.handle);
-                let target_y = -max_scroll;
-                let offset = self.handle.offset();
-                let actual_y: f32 = offset.y.into();
-                if cx.reduce_motion() || (target_y - actual_y).abs() <= 0.5 {
+            let content_h: f32 = self.handle.content_size().height.into();
+            let view_h: f32 = self.handle.viewport_bounds().size.height.into();
+            let layout_ready = view_h > 0.5 && content_h > 0.5;
+            let new_max = (content_h - view_h).max(0.0);
+            let target_y = -new_max;
+            let offset = self.handle.offset();
+            let actual_y: f32 = offset.y.into();
+
+            let explicit_bottom = st.last_bottom_epoch != self.scroll_bottom_epoch;
+            let is_first_layout = st.last_max_scroll.is_none();
+            let prev_max = st.last_max_scroll.unwrap_or(0.0);
+            let content_grew = new_max > prev_max + 0.5;
+            let content_appended = st.last_content_epoch != self.content_epoch;
+
+            let auto_stick_triggered = if self.auto_stick_to_bottom
+                && layout_ready
+                && !is_first_layout
+                && (content_grew || content_appended)
+            {
+                // 判断新日志到来前，用户滚动条是否处于旧底部或接近旧底部
+                let dist_from_prev_bottom = (actual_y + prev_max).max(0.0);
+                let sliding_to_bottom =
+                    st.animating && (st.target_y + prev_max) <= STICK_TO_BOTTOM_THRESHOLD_PX;
+                dist_from_prev_bottom <= STICK_TO_BOTTOM_THRESHOLD_PX || sliding_to_bottom
+            } else {
+                false
+            };
+
+            if explicit_bottom {
+                if !layout_ready {
+                    // 首帧视口或内容尺寸尚未就绪时暂不消费滚底请求，等下一帧拿到真实高度后再对齐到底部
+                    window.request_animation_frame();
+                } else {
+                    st.last_bottom_epoch = self.scroll_bottom_epoch;
+                    let moved = (target_y - actual_y).abs() > 0.5;
+                    if is_first_layout || cx.reduce_motion() || !moved {
+                        self.handle.set_offset(point(offset.x, px(target_y)));
+                        st.current_y = target_y;
+                        st.target_y = target_y;
+                        st.last_written_y = target_y;
+                        st.animating = false;
+                        st.last_frame = None;
+                        // 本帧 child.prepaint 已使用旧偏移完成排版，写入新偏移后必须请求下一帧重绘生效
+                        if moved {
+                            window.request_animation_frame();
+                        }
+                    } else {
+                        if !st.animating {
+                            st.current_y = actual_y;
+                            st.last_written_y = actual_y;
+                            st.last_frame = Some(Instant::now());
+                        }
+                        st.target_y = target_y;
+                        st.damping = 11.5;
+                        st.animating = true;
+                        window.request_animation_frame();
+                    }
+                }
+            } else if auto_stick_triggered && (target_y - actual_y).abs() > 0.5 {
+                if cx.reduce_motion() {
                     self.handle.set_offset(point(offset.x, px(target_y)));
                     st.current_y = target_y;
                     st.target_y = target_y;
                     st.last_written_y = target_y;
                     st.animating = false;
                     st.last_frame = None;
+                    window.request_animation_frame();
                 } else {
                     if !st.animating {
                         st.current_y = actual_y;
@@ -369,11 +444,16 @@ impl<H: ScrollbarHandle + Clone> Element for SmoothWheelDriver<H> {
                         st.last_frame = Some(Instant::now());
                     }
                     st.target_y = target_y;
-                    st.damping = 11.5;
+                    st.damping = 18.0;
                     st.animating = true;
                     window.request_animation_frame();
                 }
             }
+
+            if layout_ready {
+                st.last_max_scroll = Some(new_max);
+            }
+            st.last_content_epoch = self.content_epoch;
         }
 
         // 若有活跃的平滑聚焦锚点，在子元素完成最新布局测量后精准计算目标偏移并启动/更新定位
@@ -546,6 +626,14 @@ fn max_scroll_px<H: ScrollbarHandle>(handle: &H) -> f32 {
     (content_h - view_h).max(0.0)
 }
 
+/// 常规页面滚动条向右外移距离：滚动条落入页面右侧 `20px` 留白槽正中（距内容边框 ~6px，距窗口右边缘 ~8px），
+/// 同时通过等量 `pr` 保持原版内容边框宽度与左右对称边距完全不变。
+const PAGE_SCROLLBAR_OUTSET_PX: f32 = 14.0;
+/// 日志终端卡片内边距（`p(12.)`），与页面外移量叠加后令滚动条同样落在终端黑框外侧 `6px` 处。
+const TERMINAL_CARD_PAD_PX: f32 = 12.0;
+/// 弹窗 / 下拉菜单等独立限高盒子内部的右侧缓冲（不越过盒子边界）。
+const BOX_SCROLLBAR_GUTTER_PX: f32 = 12.0;
+
 /// 跨帧持久保存 `ScrollHandle` 的内部包装器，避免父视图每次 `render` 重建 `ScrollHandle` 丢失滚动位置。
 #[derive(gpui_kit::IntoElement)]
 struct PersistentSmoothScroll {
@@ -567,6 +655,12 @@ impl gpui_kit::RenderOnce for PersistentSmoothScroll {
         let area_id = (self.id.clone(), "smooth-area");
         let driver_id = (self.id.clone(), "smooth-driver");
         let wrap_id = (self.id, "smooth-wrap");
+        let is_box = self.box_style.is_some();
+        let (outset_px, content_pr) = if is_box {
+            (0.0, BOX_SCROLLBAR_GUTTER_PX)
+        } else {
+            (PAGE_SCROLLBAR_OUTSET_PX, PAGE_SCROLLBAR_OUTSET_PX)
+        };
 
         let scroll_area = div()
             .id(area_id)
@@ -581,18 +675,22 @@ impl gpui_kit::RenderOnce for PersistentSmoothScroll {
                     .flex_none()
                     .flex()
                     .flex_col()
-                    .pr(px(10.))
+                    .pr(px(content_pr))
                     .child(self.content),
             );
 
-        let inner = div()
+        let mut inner = div()
             .relative()
             .flex_1()
             .min_h(px(0.))
-            .size_full()
             .overflow_hidden()
             .child(scroll_area)
             .vertical_scrollbar(&handle);
+        if outset_px > 0.0 {
+            inner = inner.mr(px(-outset_px));
+        } else {
+            inner = inner.w_full();
+        }
 
         let driven = SmoothWheelDriver::new(driver_id, handle, inner)
             .with_reach_bottom(self.on_reach_bottom)
@@ -600,16 +698,11 @@ impl gpui_kit::RenderOnce for PersistentSmoothScroll {
             .with_reset_epoch(self.reset_epoch);
 
         let outer = match self.box_style {
-            Some(f) => f(div()),
+            Some(f) => f(div()).overflow_hidden(),
             None => div().flex_1().min_h(px(0.)).w_full().h_full(),
         };
 
-        outer
-            .id(wrap_id)
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .child(driven)
+        outer.id(wrap_id).flex().flex_col().child(driven)
     }
 }
 
@@ -712,6 +805,13 @@ struct OwnedSmoothScroll {
     on_reach_bottom: Option<ReachBottomCallback>,
     focus_anchor: Option<SmoothFocusAnchor>,
     reset_epoch: u64,
+    scroll_bottom_epoch: u64,
+    auto_stick_to_bottom: bool,
+    content_epoch: u64,
+    /// 滚动条向右外移像素数（`0.0` 表示保持在当前容器内部）
+    outset_px: f32,
+    /// 内容区右侧为滚动条预留的间距（等于 `outset_px` 时内容原版宽度不变）
+    content_pr_px: f32,
     content: AnyElement,
 }
 
@@ -735,35 +835,36 @@ impl gpui_kit::RenderOnce for OwnedSmoothScroll {
                     .flex_none()
                     .flex()
                     .flex_col()
-                    .pr(px(10.))
+                    .pr(px(self.content_pr_px))
                     .child(self.content),
             );
 
-        let inner = div()
+        let mut inner = div()
             .relative()
             .flex_1()
             .min_h(px(0.))
-            .size_full()
             .overflow_hidden()
             .child(scroll_area)
             .vertical_scrollbar(&handle);
+        if self.outset_px > 0.0 {
+            inner = inner.mr(px(-self.outset_px));
+        } else {
+            inner = inner.w_full();
+        }
 
         let driven = SmoothWheelDriver::new(driver_id, handle, inner)
             .with_reach_bottom(self.on_reach_bottom)
             .with_focus_anchor(self.focus_anchor)
-            .with_reset_epoch(self.reset_epoch);
+            .with_reset_epoch(self.reset_epoch)
+            .with_scroll_bottom_epoch(self.scroll_bottom_epoch)
+            .with_auto_stick_to_bottom(self.auto_stick_to_bottom, self.content_epoch);
 
         let outer = match self.box_style {
-            Some(f) => f(div()),
+            Some(f) => f(div()).overflow_hidden(),
             None => div().flex_1().min_h(px(0.)).w_full().h_full(),
         };
 
-        outer
-            .id(wrap_id)
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .child(driven)
+        outer.id(wrap_id).flex().flex_col().child(driven)
     }
 }
 
@@ -790,6 +891,90 @@ pub fn smooth_scroll_y_with_reset(
         on_reach_bottom: None,
         focus_anchor: None,
         reset_epoch,
+        scroll_bottom_epoch: 0,
+        auto_stick_to_bottom: false,
+        content_epoch: 0,
+        outset_px: PAGE_SCROLLBAR_OUTSET_PX,
+        content_pr_px: PAGE_SCROLLBAR_OUTSET_PX,
+        content: content.into_any_element(),
+    }
+}
+
+/// 使用页面自有 `ScrollHandle`、位于带边框大卡片内部的平滑滚动容器。
+///
+/// 滚动条向右外移 `card_pad_px + PAGE_SCROLLBAR_OUTSET_PX`，落在大卡片右边框外侧（与页面级滚动条处于同一基准线），
+/// 同时通过等量 `pr` 保持卡片内列表项与左右内边距完全对称不变（调用方大卡片需省略 `.overflow_hidden()`）。
+pub fn smooth_scroll_y_in_card(
+    id: impl Into<ElementId>,
+    handle: &ScrollHandle,
+    card_pad_px: f32,
+    content: impl IntoElement,
+) -> impl IntoElement {
+    let outset = card_pad_px + PAGE_SCROLLBAR_OUTSET_PX;
+    OwnedSmoothScroll {
+        id: id.into(),
+        handle: handle.clone(),
+        box_style: None,
+        on_reach_bottom: None,
+        focus_anchor: None,
+        reset_epoch: 0,
+        scroll_bottom_epoch: 0,
+        auto_stick_to_bottom: false,
+        content_epoch: 0,
+        outset_px: outset,
+        content_pr_px: outset,
+        content: content.into_any_element(),
+    }
+}
+
+/// 使用页面自有 `ScrollHandle`、位于带边框大卡片内且支持触底回调与回顶复位的滚动容器。
+pub fn smooth_scroll_y_in_card_with_reach_bottom_and_reset(
+    id: impl Into<ElementId>,
+    handle: &ScrollHandle,
+    card_pad_px: f32,
+    reset_epoch: u64,
+    on_reach_bottom: impl Fn(&mut App) + 'static,
+    content: impl IntoElement,
+) -> impl IntoElement {
+    let outset = card_pad_px + PAGE_SCROLLBAR_OUTSET_PX;
+    OwnedSmoothScroll {
+        id: id.into(),
+        handle: handle.clone(),
+        box_style: None,
+        on_reach_bottom: Some(Box::new(on_reach_bottom)),
+        focus_anchor: None,
+        reset_epoch,
+        scroll_bottom_epoch: 0,
+        auto_stick_to_bottom: false,
+        content_epoch: 0,
+        outset_px: outset,
+        content_pr_px: outset,
+        content: content.into_any_element(),
+    }
+}
+
+/// 使用页面自有 `ScrollHandle`、支持平滑滚底与「底部附近自动贴底」的平滑滚动容器（适合自动换行的日志终端）。
+pub fn smooth_scroll_y_with_bottom(
+    id: impl Into<ElementId>,
+    handle: &ScrollHandle,
+    scroll_bottom_epoch: u64,
+    auto_stick_to_bottom: bool,
+    content_epoch: u64,
+    content: impl IntoElement,
+) -> impl IntoElement {
+    let outset = TERMINAL_CARD_PAD_PX + PAGE_SCROLLBAR_OUTSET_PX;
+    OwnedSmoothScroll {
+        id: id.into(),
+        handle: handle.clone(),
+        box_style: None,
+        on_reach_bottom: None,
+        focus_anchor: None,
+        reset_epoch: 0,
+        scroll_bottom_epoch,
+        auto_stick_to_bottom,
+        content_epoch,
+        outset_px: outset,
+        content_pr_px: outset,
         content: content.into_any_element(),
     }
 }
@@ -808,6 +993,11 @@ pub fn smooth_scroll_y_with_focus_anchor(
         on_reach_bottom: None,
         focus_anchor: Some(focus_anchor),
         reset_epoch: 0,
+        scroll_bottom_epoch: 0,
+        auto_stick_to_bottom: false,
+        content_epoch: 0,
+        outset_px: PAGE_SCROLLBAR_OUTSET_PX,
+        content_pr_px: PAGE_SCROLLBAR_OUTSET_PX,
         content: content.into_any_element(),
     }
 }
@@ -827,6 +1017,11 @@ pub fn smooth_scroll_y_with_reach_bottom_and_reset(
         on_reach_bottom: Some(Box::new(on_reach_bottom)),
         focus_anchor: None,
         reset_epoch,
+        scroll_bottom_epoch: 0,
+        auto_stick_to_bottom: false,
+        content_epoch: 0,
+        outset_px: PAGE_SCROLLBAR_OUTSET_PX,
+        content_pr_px: PAGE_SCROLLBAR_OUTSET_PX,
         content: content.into_any_element(),
     }
 }
@@ -845,6 +1040,11 @@ pub fn smooth_scroll_y_box(
         on_reach_bottom: None,
         focus_anchor: None,
         reset_epoch: 0,
+        scroll_bottom_epoch: 0,
+        auto_stick_to_bottom: false,
+        content_epoch: 0,
+        outset_px: 0.0,
+        content_pr_px: BOX_SCROLLBAR_GUTTER_PX,
         content: content.into_any_element(),
     }
 }
@@ -864,6 +1064,11 @@ pub fn smooth_scroll_y_box_with_focus_anchor(
         on_reach_bottom: None,
         focus_anchor: Some(focus_anchor),
         reset_epoch: 0,
+        scroll_bottom_epoch: 0,
+        auto_stick_to_bottom: false,
+        content_epoch: 0,
+        outset_px: 0.0,
+        content_pr_px: BOX_SCROLLBAR_GUTTER_PX,
         content: content.into_any_element(),
     }
 }
@@ -884,16 +1089,26 @@ pub fn smooth_uniform_list_wrap_with_reset<H: ScrollbarHandle + Clone>(
     reset_epoch: u64,
     list: impl IntoElement,
 ) -> impl IntoElement {
-    let base_id: ElementId = id.into();
-    let inner = div()
-        .relative()
-        .size_full()
-        .overflow_hidden()
-        .child(list)
-        .vertical_scrollbar(handle);
+    smooth_uniform_list_wrap_outset(id, handle, PAGE_SCROLLBAR_OUTSET_PX, reset_epoch, 0, list)
+}
 
-    SmoothWheelDriver::new((base_id, "ul-smooth-driver"), handle.clone(), inner)
-        .with_reset_epoch(reset_epoch)
+/// 为位于带边框大卡片内的 `uniform_list` 虚拟列表包裹平滑滚动与回顶复位，
+/// 并将垂直滚动条向右外移至大卡片外侧 `6px` 留白槽（不压缩卡片内列表项原有边距）。
+pub fn smooth_uniform_list_wrap_in_card_with_reset<H: ScrollbarHandle + Clone>(
+    id: impl Into<ElementId>,
+    handle: &H,
+    card_pad_px: f32,
+    reset_epoch: u64,
+    list: impl IntoElement,
+) -> impl IntoElement {
+    smooth_uniform_list_wrap_outset(
+        id,
+        handle,
+        card_pad_px + PAGE_SCROLLBAR_OUTSET_PX,
+        reset_epoch,
+        0,
+        list,
+    )
 }
 
 /// 为 `uniform_list` 虚拟列表包裹平滑滚动与平滑滚底过渡能力（`scroll_bottom_epoch` 递增时以指数阻尼平滑滑到底部）。
@@ -903,14 +1118,47 @@ pub fn smooth_uniform_list_wrap_with_bottom<H: ScrollbarHandle + Clone>(
     scroll_bottom_epoch: u64,
     list: impl IntoElement,
 ) -> impl IntoElement {
+    smooth_uniform_list_wrap_outset(
+        id,
+        handle,
+        PAGE_SCROLLBAR_OUTSET_PX,
+        0,
+        scroll_bottom_epoch,
+        list,
+    )
+}
+
+fn smooth_uniform_list_wrap_outset<H: ScrollbarHandle + Clone>(
+    id: impl Into<ElementId>,
+    handle: &H,
+    outset_px: f32,
+    reset_epoch: u64,
+    scroll_bottom_epoch: u64,
+    list: impl IntoElement,
+) -> impl IntoElement {
     let base_id: ElementId = id.into();
+    let list_slot = div().size_full().pr(px(outset_px)).child(list);
     let inner = div()
         .relative()
-        .size_full()
+        .flex_1()
+        .min_h(px(0.))
         .overflow_hidden()
-        .child(list)
+        .mr(px(-outset_px))
+        .child(list_slot)
         .vertical_scrollbar(handle);
 
-    SmoothWheelDriver::new((base_id, "ul-smooth-driver"), handle.clone(), inner)
-        .with_scroll_bottom_epoch(scroll_bottom_epoch)
+    let driven =
+        SmoothWheelDriver::new((base_id.clone(), "ul-smooth-driver"), handle.clone(), inner)
+            .with_reset_epoch(reset_epoch)
+            .with_scroll_bottom_epoch(scroll_bottom_epoch);
+
+    div()
+        .id((base_id, "ul-smooth-wrap"))
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .h_full()
+        .flex()
+        .flex_col()
+        .child(driven)
 }
