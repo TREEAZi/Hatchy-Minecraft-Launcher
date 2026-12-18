@@ -581,7 +581,7 @@ pub fn render_skin_viewer_3d_card(
                             .text_size(px(10.5))
                             .text_color(colors.beak)
                             .truncate()
-                            .child(format!("当前：{name}")),
+                            .child(format!("预览：{name}")),
                     )
                 }),
         )

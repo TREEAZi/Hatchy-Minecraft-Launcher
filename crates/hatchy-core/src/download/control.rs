@@ -89,6 +89,33 @@ impl DownloadControl {
         }
     }
 
+    /// 在受控上下文中执行异步 Future：收到取消信号时立即中断并返回 `CoreError::Cancelled`。
+    pub async fn run_cancellable<T, F>(&self, fut: F) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>>,
+    {
+        if self.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        tokio::select! {
+            biased;
+            () = self.wait_cancelled() => Err(CoreError::Cancelled),
+            res = fut => res,
+        }
+    }
+
+    /// 可被取消信号毫秒级中断的异步睡眠（用于重试退避等待）。
+    pub async fn sleep_cancellable(&self, dur: std::time::Duration) -> Result<()> {
+        if self.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        tokio::select! {
+            biased;
+            () = self.wait_cancelled() => Err(CoreError::Cancelled),
+            () = tokio::time::sleep(dur) => Ok(()),
+        }
+    }
+
     /// 在下载检查点调用：若已取消立即报错，若已暂停则异步挂起直到恢复或取消。
     pub async fn checkpoint(&self) -> Result<()> {
         if self.is_cancelled() {

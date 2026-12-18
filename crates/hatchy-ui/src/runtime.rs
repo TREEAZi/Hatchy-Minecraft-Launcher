@@ -18,20 +18,20 @@ use hatchy_core::auth::{
     MinecraftCapeInfo, MinecraftProfile, SkinTextureData, StoredYggdrasilSecret,
     YggdrasilAuthSession, YggdrasilProfile, authenticate_yggdrasil, begin_microsoft_oauth,
     build_authlib_jvm_args, complete_minecraft_auth, complete_minecraft_auth_for_refresh,
-    download_mojang_texture_bytes, ensure_authlib_injector_jar, exchange_microsoft_code,
-    fetch_minecraft_profile, fetch_player_avatar_png, hide_active_minecraft_cape,
-    is_http_unauthorized_error, is_valid_png_file, refresh_microsoft_token,
-    render_cape_card_preview_png, resolve_yggdrasil_api_root, save_avatar_from_skin_bytes,
-    set_active_minecraft_cape, texture_url_cache_key, upload_minecraft_skin,
-    validate_or_refresh_yggdrasil, write_file_atomic,
+    download_mojang_texture_bytes, exchange_microsoft_code, fetch_minecraft_profile,
+    fetch_player_avatar_png, hide_active_minecraft_cape, is_http_unauthorized_error,
+    is_valid_png_file, refresh_microsoft_token, render_cape_card_preview_png,
+    resolve_yggdrasil_api_root, save_avatar_from_skin_bytes, set_active_minecraft_cape,
+    texture_url_cache_key, upload_minecraft_skin, validate_or_refresh_yggdrasil, write_file_atomic,
 };
 use hatchy_core::download::{
-    DownloadControl, DownloadEvent, DownloadScheduler, DownloadTask, HttpClient, MirrorSource,
-    build_http_client, install_version, test_http_proxy,
+    DownloadControl, DownloadEvent, HttpClient, MirrorSource, build_http_client, install_version,
+    test_http_proxy,
 };
 use hatchy_core::instance::{
-    ModFileEntry, ScannedVersion, VersionSettings, apply_shared_resource_links_to_version,
-    scan_game_dir_versions,
+    LocalModMetadata, ModFileEntry, ScannedVersion, VersionSettings,
+    apply_shared_resource_links_to_version, inspect_local_mod_jars_streaming,
+    merge_mod_meta_disk_cache, scan_game_dir_versions,
 };
 use hatchy_core::java::{
     AdoptiumMirrorSource, AdoptiumReleaseCatalog, JavaInstallation, discover_java_installations,
@@ -50,15 +50,16 @@ use hatchy_core::multiplayer::{
 };
 use hatchy_core::platform::{
     CurseForgeFile, CurseForgeModHit, DEFAULT_SEARCH_PAGE_SIZE, LocalModUpdateInfo,
-    MCMOD_CACHE_MAX_AGE_SECS, McmodDatabase, ModpackImportOptions, ModpackPreview,
-    ModpackStageEvent, ModrinthProjectType, ModrinthSearchHit, ModrinthVersion, RestrictedModInfo,
-    apply_local_mod_update, check_local_mods_updates, download_curseforge_file_with_dependencies,
+    MCMOD_CACHE_MAX_AGE_SECS, McmodDatabase, ModUpdateStreamEvent, ModUpdateTarget,
+    ModpackImportOptions, ModpackPreview, ModpackStageEvent, ModrinthProjectType,
+    ModrinthSearchHit, ModrinthVersion, RestrictedModInfo, apply_local_mod_update_target,
+    check_local_mods_updates_dual_streaming, download_curseforge_file_with_dependencies,
     fetch_cached_remote_icon, fetch_curseforge_mods_by_ids, fetch_project_meta_map,
     fetch_project_slug_title_map, import_modpack, import_mrpack, inspect_modpack,
     install_mod_version_with_dependencies, install_mod_with_dependencies, is_mcmod_cache_stale,
     list_curseforge_mod_files_page, list_project_versions, list_project_versions_filtered,
-    load_cached_mcmod_database, refresh_mcmod_database, runtime_curseforge_fallback_api_key,
-    search_curseforge_mods_page, search_modrinth_page,
+    load_cached_mcmod_database, lookup_local_mods_remote_meta_dual, refresh_mcmod_database,
+    runtime_curseforge_fallback_api_key, search_curseforge_mods_page, search_modrinth_page,
 };
 use hatchy_core::updater::{
     AvailableUpdate, DEFAULT_UPDATE_MANIFEST_URLS, UpdateDownloadProgress, check_for_update,
@@ -212,18 +213,24 @@ pub enum CoreCommand {
         mirror: DownloadMirror,
         concurrency: usize,
     },
-    /// 批量计算本地 Mod SHA1 并通过 Modrinth 反查项目信息与兼容更新
+    /// 后台异步解析本地 Mod `.jar` 元数据并提取缓存内置图标（不阻塞 UI 线程）
+    InspectLocalModMetadata {
+        paths: Vec<PathBuf>,
+        icon_cache_dir: PathBuf,
+    },
+    /// 并发在 Modrinth（SHA1）与 CurseForge（MurmurHash2 指纹）双源流式反查本地 Mod 更新
     CheckLocalModUpdates {
+        request_id: u64,
         version_dir: PathBuf,
         mods: Vec<ModFileEntry>,
         mc_version: String,
         loader_kind: LoaderKind,
     },
-    /// 执行单条或批量本地 Mod 更新替换（保留 `.disabled` 启停状态）
+    /// 执行单条或批量本地 Mod 双源更新替换（保留 `.disabled` 启停状态）
     UpdateLocalMods {
         game_dir: PathBuf,
         version_dir: PathBuf,
-        items: Vec<(PathBuf, ModrinthVersion)>,
+        items: Vec<(PathBuf, ModUpdateTarget)>,
         /// 是否启用 `[中文名]原文件名` 重命名
         rename_with_zh: bool,
         /// MC 百科词库快照（用于查询目标更新模组的中文译名）
@@ -337,6 +344,8 @@ pub enum CoreCommand {
         cache_dir: PathBuf,
         force_refresh: bool,
     },
+    /// 启动时加载本地 Schema，并向 `dl.cdn.hatchy.top` / `dl.hatchy.top` 检查 `.meta.json` 版本按需更新
+    SyncServerPropertiesSchema { schemas_dir: PathBuf },
     /// 同步全局共享资源目录策略给后台引擎（用于新版本安装、整合包导入与启动兜底自动建立 Junction）
     UpdateSharedResourcePolicy {
         enabled: bool,
@@ -556,9 +565,22 @@ pub enum CoreEvent {
         title: String,
         error: String,
     },
-    LocalModUpdatesChecked {
+    LocalModMetadataLoaded {
+        metadata: HashMap<PathBuf, LocalModMetadata>,
+    },
+    /// 双源 Mod 更新检查流式增量到达（每完成一小批或单个补查项立即刷新 UI）
+    LocalModUpdatesBatch {
+        request_id: u64,
         version_dir: PathBuf,
-        result: Result<HashMap<PathBuf, LocalModUpdateInfo>, String>,
+        updates: HashMap<PathBuf, LocalModUpdateInfo>,
+        checked_done: usize,
+        total: usize,
+    },
+    /// 双源 Mod 更新检查全部结束（`error` 为 `Some` 表示双源均失败）
+    LocalModUpdatesFinished {
+        request_id: u64,
+        version_dir: PathBuf,
+        error: Option<String>,
     },
     LocalModsUpdated {
         game_dir: PathBuf,
@@ -651,6 +673,11 @@ pub enum CoreEvent {
     McmodDatabaseFailed {
         error: String,
         manual: bool,
+    },
+    /// `server.properties` 动态元数据 Schema 加载或远程热更新完成
+    ServerPropertiesSchemaLoaded {
+        catalog: Arc<hatchy_core::server::properties::ServerPropertiesCatalog>,
+        from_network: bool,
     },
     LaunchStageChanged {
         stage: String,
@@ -1872,7 +1899,100 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                     }
                 });
             }
+            CoreCommand::InspectLocalModMetadata {
+                paths,
+                icon_cache_dir,
+            } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    // 1. 磁盘索引命中首包秒回 + 多线程分批流式推送本地 JAR 元数据与内嵌图标
+                    let (batch_tx, mut batch_rx) =
+                        mpsc::unbounded_channel::<HashMap<PathBuf, LocalModMetadata>>();
+                    let tx_stream = tx.clone();
+                    let forwarder = tokio::spawn(async move {
+                        while let Some(batch) = batch_rx.recv().await {
+                            if !batch.is_empty() {
+                                let _ = tx_stream
+                                    .send(CoreEvent::LocalModMetadataLoaded { metadata: batch })
+                                    .await;
+                            }
+                        }
+                    });
+
+                    let cache_dir_scan = icon_cache_dir.clone();
+                    let all_local = tokio::task::spawn_blocking(move || {
+                        inspect_local_mod_jars_streaming(&paths, &cache_dir_scan, |batch| {
+                            let _ = batch_tx.send(batch);
+                        })
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let _ = forwarder.await;
+
+                    // 2. 对无内嵌图标且尚未记录远程图标的 Mod，后台静默走 Modrinth + CurseForge 双源反查补齐
+                    let missing_icon_paths: Vec<PathBuf> = all_local
+                        .iter()
+                        .filter(|(_, m)| m.icon_path.is_none() && m.remote_icon_url.is_none())
+                        .map(|(p, _)| p.clone())
+                        .collect();
+                    if missing_icon_paths.is_empty() {
+                        return;
+                    }
+
+                    let Ok(client) = build_http_client() else {
+                        return;
+                    };
+                    let cf_key = runtime_curseforge_fallback_api_key().unwrap_or_default();
+                    let remote_metas =
+                        lookup_local_mods_remote_meta_dual(&client, &cf_key, &missing_icon_paths)
+                            .await;
+                    if remote_metas.is_empty() {
+                        return;
+                    }
+
+                    let mut enriched = HashMap::new();
+                    for (path, remote) in remote_metas {
+                        let mut meta = all_local.get(&path).cloned().unwrap_or_default();
+                        let mut updated = false;
+                        if let Some(url) = remote
+                            .icon_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            meta.remote_icon_url = Some(url.to_string());
+                            updated = true;
+                        }
+                        if !remote.slug.trim().is_empty() {
+                            meta.modrinth_slug = Some(remote.slug.trim().to_string());
+                            updated = true;
+                        }
+                        if meta.display_name.is_none() && !remote.title.trim().is_empty() {
+                            meta.display_name = Some(remote.title.trim().to_string());
+                            updated = true;
+                        }
+                        if updated {
+                            enriched.insert(path, meta);
+                        }
+                    }
+
+                    if !enriched.is_empty() {
+                        let _ = tx
+                            .send(CoreEvent::LocalModMetadataLoaded {
+                                metadata: enriched.clone(),
+                            })
+                            .await;
+                        // 将远程反查结果写回持久化磁盘索引，下次打开零网络开销直接复用
+                        let cache_dir_persist = icon_cache_dir.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            merge_mod_meta_disk_cache(&cache_dir_persist, &enriched);
+                        })
+                        .await;
+                    }
+                });
+            }
             CoreCommand::CheckLocalModUpdates {
+                request_id,
                 version_dir,
                 mods,
                 mc_version,
@@ -1880,18 +2000,55 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
             } => {
                 let tx = event_tx.clone();
                 tokio::spawn(async move {
-                    let result = match build_http_client() {
-                        Ok(client) => {
-                            check_local_mods_updates(&client, &mods, &mc_version, loader_kind)
-                                .await
-                                .map_err(|e| e.to_string())
+                    let cf_key = runtime_curseforge_fallback_api_key().unwrap_or_default();
+                    let client = match build_http_client() {
+                        Ok(c) => c,
+                        Err(err) => {
+                            let _ = tx
+                                .send(CoreEvent::LocalModUpdatesFinished {
+                                    request_id,
+                                    version_dir,
+                                    error: Some(err.to_string()),
+                                })
+                                .await;
+                            return;
                         }
-                        Err(err) => Err(err.to_string()),
                     };
+
+                    let (stream_tx, mut stream_rx) =
+                        mpsc::unbounded_channel::<ModUpdateStreamEvent>();
+                    let tx_forward = tx.clone();
+                    let dir_forward = version_dir.clone();
+                    let forwarder = tokio::spawn(async move {
+                        while let Some(ev) = stream_rx.recv().await {
+                            let _ = tx_forward
+                                .send(CoreEvent::LocalModUpdatesBatch {
+                                    request_id,
+                                    version_dir: dir_forward.clone(),
+                                    updates: ev.updates,
+                                    checked_done: ev.checked_done,
+                                    total: ev.total,
+                                })
+                                .await;
+                        }
+                    });
+
+                    let res = check_local_mods_updates_dual_streaming(
+                        &client,
+                        &cf_key,
+                        &mods,
+                        &mc_version,
+                        loader_kind,
+                        stream_tx,
+                    )
+                    .await;
+                    let _ = forwarder.await;
+
                     let _ = tx
-                        .send(CoreEvent::LocalModUpdatesChecked {
+                        .send(CoreEvent::LocalModUpdatesFinished {
+                            request_id,
                             version_dir,
-                            result,
+                            error: res.err().map(|e| e.to_string()),
                         })
                         .await;
                 });
@@ -1919,35 +2076,49 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                             return;
                         }
                     };
-                    // 若开启中文译名前缀，先批量获取待更新项目的 slug/title 查表匹配中文译名
+                    // 若开启中文译名前缀，先批量获取待更新 Modrinth 项目的 slug/title 查表匹配中文译名
                     let project_meta = if rename_with_zh && mcmod_db.is_some() {
                         let pids: Vec<String> = items
                             .iter()
-                            .map(|(_, ver)| ver.project_id.clone())
+                            .filter_map(|(_, target)| match target {
+                                ModUpdateTarget::Modrinth(ver) => Some(ver.project_id.clone()),
+                                ModUpdateTarget::CurseForge { .. } => None,
+                            })
                             .collect::<std::collections::HashSet<_>>()
                             .into_iter()
                             .collect();
-                        fetch_project_slug_title_map(&client, &pids).await
+                        if pids.is_empty() {
+                            HashMap::new()
+                        } else {
+                            fetch_project_slug_title_map(&client, &pids).await
+                        }
                     } else {
                         HashMap::new()
                     };
 
                     let mut updated_count = 0usize;
                     let mut failed = Vec::new();
-                    for (old_path, new_ver) in items {
+                    for (old_path, target) in items {
                         let zh_name = if rename_with_zh {
-                            mcmod_db.as_deref().and_then(|db| {
-                                let (slug, title) = project_meta.get(&new_ver.project_id)?;
-                                db.lookup_modrinth_mod(slug, title)
-                                    .and_then(|e| e.localized_zh_name())
+                            mcmod_db.as_deref().and_then(|db| match &target {
+                                ModUpdateTarget::Modrinth(ver) => {
+                                    let (slug, title) = project_meta.get(&ver.project_id)?;
+                                    db.lookup_modrinth_mod(slug, title)
+                                        .and_then(|e| e.localized_zh_name())
+                                }
+                                ModUpdateTarget::CurseForge {
+                                    mod_slug, mod_name, ..
+                                } => db
+                                    .lookup_curseforge_mod(mod_slug, mod_name)
+                                    .and_then(|e| e.localized_zh_name()),
                             })
                         } else {
                             None
                         };
-                        match apply_local_mod_update(
+                        match apply_local_mod_update_target(
                             &client,
                             &old_path,
-                            &new_ver,
+                            &target,
                             zh_name,
                             rename_with_zh,
                         )
@@ -2881,6 +3052,51 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                     }
                 });
             }
+            CoreCommand::SyncServerPropertiesSchema { schemas_dir } => {
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    // 1. 立即加载本地有效 Schema（内嵌基准 + 本地缓存 + 用户覆盖），零阻塞秒生效
+                    let local_dir = schemas_dir.clone();
+                    if let Ok(local_catalog) = tokio::task::spawn_blocking(move || {
+                        hatchy_core::server::properties::load_effective_catalog(&local_dir)
+                    })
+                    .await
+                    {
+                        let _ = tx
+                            .send(CoreEvent::ServerPropertiesSchemaLoaded {
+                                catalog: Arc::new(local_catalog),
+                                from_network: false,
+                            })
+                            .await;
+                    }
+
+                    // 2. 启动时静默检查远端 .meta.json 版本清单：有更新才下载并原子落盘，无更新沿用当前本地配置
+                    match hatchy_core::server::properties::check_and_update_remote_schema(
+                        &schemas_dir,
+                    )
+                    .await
+                    {
+                        Ok(hatchy_core::server::properties::SchemaUpdateCheckOutcome::Updated(
+                            remote_catalog,
+                        )) => {
+                            let _ = tx
+                                .send(CoreEvent::ServerPropertiesSchemaLoaded {
+                                    catalog: Arc::new(remote_catalog),
+                                    from_network: true,
+                                })
+                                .await;
+                        }
+                        Ok(hatchy_core::server::properties::SchemaUpdateCheckOutcome::UpToDate) => {
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "启动检查远程 server.properties Schema 版本失败，继续沿用本地/内嵌版本"
+                            );
+                        }
+                    }
+                });
+            }
             CoreCommand::UpdateSharedResourcePolicy {
                 enabled,
                 shared_dirs,
@@ -3006,9 +3222,12 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
 
                             // 阶段二：后台并发补全其余未命中本地缓存的披风预览卡片
                             if !pending_capes.is_empty() {
-                                let (more_previews, failed_count) =
-                                    load_remaining_cape_previews(&client, pending_capes, &cache_dir)
-                                        .await;
+                                let (more_previews, failed_count) = load_remaining_cape_previews(
+                                    &client,
+                                    pending_capes,
+                                    &cache_dir,
+                                )
+                                .await;
                                 if !more_previews.is_empty() || failed_count > 0 {
                                     let _ = tx
                                         .send(CoreEvent::WardrobeCapePreviewsUpdated {
@@ -3118,9 +3337,12 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                                 .await;
 
                             if !pending_capes.is_empty() {
-                                let (more_previews, failed_count) =
-                                    load_remaining_cape_previews(&client, pending_capes, &cache_dir)
-                                        .await;
+                                let (more_previews, failed_count) = load_remaining_cape_previews(
+                                    &client,
+                                    pending_capes,
+                                    &cache_dir,
+                                )
+                                .await;
                                 if !more_previews.is_empty() || failed_count > 0 {
                                     let _ = tx
                                         .send(CoreEvent::WardrobeCapePreviewsUpdated {
@@ -3206,9 +3428,12 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
                                 .await;
 
                             if !pending_capes.is_empty() {
-                                let (more_previews, failed_count) =
-                                    load_remaining_cape_previews(&client, pending_capes, &cache_dir)
-                                        .await;
+                                let (more_previews, failed_count) = load_remaining_cape_previews(
+                                    &client,
+                                    pending_capes,
+                                    &cache_dir,
+                                )
+                                .await;
                                 if !more_previews.is_empty() || failed_count > 0 {
                                     let _ = tx
                                         .send(CoreEvent::WardrobeCapePreviewsUpdated {
@@ -3490,7 +3715,8 @@ async fn run_command_loop(cmd_rx: Receiver<CoreCommand>, event_tx: Sender<CoreEv
 }
 
 /// 联机会话运行期间每 2 秒轮询 EasyTier 子进程健康状态、房主守卫实时指标，
-/// 并在房主模式下持续检测本机 Minecraft 端口是否仍然存活（连续 3 次探测失败则自动关闭联机房间）。
+/// 在房主模式下持续检测本机 Minecraft 端口是否仍然存活（连续 3 次探测失败则自动关闭联机房间），
+/// 在访客模式下实时监听房主关房广播、被踢通知与心跳/节点离线事件并自动清理退出。
 fn spawn_mp_health_poller(
     session_slot: Arc<tokio::sync::Mutex<Option<ActiveMultiplayerSession>>>,
     poll_slot: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
@@ -3501,6 +3727,10 @@ fn spawn_mp_health_poller(
         *g = Some(stop_tx);
     }
     tokio::spawn(async move {
+        let mut guest_disconnect_rx = {
+            let guard = session_slot.lock().await;
+            guard.as_ref().and_then(|s| s.guest_disconnect_receiver())
+        };
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.tick().await;
         let mut consecutive_mc_port_failures: u8 = 0;
@@ -3511,12 +3741,58 @@ fn spawn_mp_health_poller(
                         break;
                     }
                 }
+                guest_evt = async {
+                    match guest_disconnect_rx.as_mut() {
+                        Some(rx) => {
+                            let initial = rx.borrow().clone();
+                            if let Some(reason) = initial {
+                                return Some(reason);
+                            }
+                            while rx.changed().await.is_ok() {
+                                let updated = rx.borrow().clone();
+                                if let Some(reason) = updated {
+                                    return Some(reason);
+                                }
+                            }
+                            None
+                        }
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(reason) = guest_evt {
+                        let msg = reason.into_message();
+                        warn!("访客端检测到房间已结束，自动清理并退出: {msg}");
+                        let exited = session_slot.lock().await.take();
+                        if let Some(s) = exited {
+                            s.shutdown().await;
+                        }
+                        let _ = tx
+                            .send(CoreEvent::MultiplayerDisconnected { reason: Some(msg) })
+                            .await;
+                        break;
+                    } else {
+                        // 接收端关闭（例如访客主动退出），停止监听该分支避免空转
+                        guest_disconnect_rx = None;
+                    }
+                }
                 _ = tick.tick() => {
                     let host_mc_port = {
                         let mut guard = session_slot.lock().await;
                         let Some(session) = guard.as_mut() else {
                             break;
                         };
+                        if let Some(reason) = session.guest_disconnect_reason() {
+                            let msg = reason.into_message();
+                            let exited = guard.take();
+                            drop(guard);
+                            if let Some(s) = exited {
+                                s.shutdown().await;
+                            }
+                            let _ = tx
+                                .send(CoreEvent::MultiplayerDisconnected { reason: Some(msg) })
+                                .await;
+                            break;
+                        }
                         if let Some(err_reason) = session.check_process_health() {
                             let exited = guard.take();
                             drop(guard);
@@ -3536,7 +3812,7 @@ fn spawn_mp_health_poller(
                         session.host_local_mc_port()
                     };
 
-                    // 房主模式：确认本地 Minecraft 局域网端口仍然开放；若游戏已退出或关闭局域网则自动关房
+                    // 房主模式：确认本地 Minecraft 局域网端口仍然开放；若游戏已退出或关闭局域网则自动关房并广播通知访客
                     if let Some(mc_port) = host_mc_port {
                         let alive = tokio::time::timeout(
                             Duration::from_millis(800),
@@ -3553,7 +3829,8 @@ fn spawn_mp_health_poller(
                                 warn!("检测到本地 Minecraft 端口 {mc_port} 已关闭，自动关闭联机房间");
                                 let exited = session_slot.lock().await.take();
                                 if let Some(s) = exited {
-                                    s.shutdown().await;
+                                    s.shutdown_with_reason("房主已关闭游戏世界，房间已自动关闭")
+                                        .await;
                                 }
                                 let _ = tx
                                     .send(CoreEvent::MultiplayerDisconnected {
@@ -3706,10 +3983,12 @@ async fn load_wardrobe_primary_textures(
             return (Some(Arc::new(tex)), Some(local_bytes), false);
         }
         match active_skin.as_ref() {
-            Some(skin_info) => match load_or_fetch_skin_texture(client, &skin_info.url, cache_dir).await {
-                Some((tex, bytes)) => (Some(tex), Some(bytes), false),
-                None => (None, None, true),
-            },
+            Some(skin_info) => {
+                match load_or_fetch_skin_texture(client, &skin_info.url, cache_dir).await {
+                    Some((tex, bytes)) => (Some(tex), Some(bytes), false),
+                    None => (None, None, true),
+                }
+            }
             None => (None, None, false),
         }
     };
@@ -3717,7 +3996,8 @@ async fn load_wardrobe_primary_textures(
     let active_cape_fut = async {
         match active_cape.as_ref() {
             Some(cape_info) => {
-                let (tex, preview) = load_or_fetch_cape_assets(client, cape_info, cache_dir, true).await;
+                let (tex, preview) =
+                    load_or_fetch_cape_assets(client, cape_info, cache_dir, true).await;
                 let failed = tex.is_none();
                 (tex, preview.map(|p| (cape_info.id.clone(), p)), failed)
             }
@@ -3725,8 +4005,10 @@ async fn load_wardrobe_primary_textures(
         }
     };
 
-    let ((skin_texture, skin_png_bytes, skin_failed), (cape_texture, active_preview, active_cape_failed)) =
-        tokio::join!(skin_fut, active_cape_fut);
+    let (
+        (skin_texture, skin_png_bytes, skin_failed),
+        (cape_texture, active_preview, active_cape_failed),
+    ) = tokio::join!(skin_fut, active_cape_fut);
 
     let mut cape_previews = HashMap::new();
     if let Some((cid, path)) = active_preview {
@@ -3749,8 +4031,12 @@ async fn load_wardrobe_primary_textures(
     }
 
     let texture_warning = match (skin_failed, active_cape_failed) {
-        (true, true) => Some("当前云端皮肤与披风纹理拉取失败，可点击右上角「刷新云端档案」重试".to_string()),
-        (true, false) => Some("当前云端皮肤拉取失败（暂显示默认皮肤），可点击右上角刷新重试".to_string()),
+        (true, true) => {
+            Some("当前云端皮肤与披风纹理拉取失败，可点击右上角「刷新云端档案」重试".to_string())
+        }
+        (true, false) => {
+            Some("当前云端皮肤拉取失败（暂显示默认皮肤），可点击右上角刷新重试".to_string())
+        }
         (false, true) => Some("当前佩戴的披风纹理拉取失败，可点击右上角刷新重试".to_string()),
         (false, false) => None,
     };
@@ -4100,20 +4386,13 @@ async fn execute_mrpack_version_install(
         .await;
 
     let run_res: anyhow::Result<String> = async {
-        DownloadScheduler::new(client.clone(), 1)
-            .with_control(Some(control.clone()))
-            .run(
-                vec![DownloadTask {
-                    name: file.filename.clone(),
-                    url: file.url.clone(),
-                    fallback_url: None,
-                    dest: mrpack_path.clone(),
-                    sha1: file.hashes.get("sha1").cloned(),
-                    size: (file.size > 0).then_some(file.size),
-                }],
-                None,
-            )
-            .await?;
+        hatchy_core::platform::download_modrinth_file_to_path(
+            &client,
+            file,
+            &mrpack_path,
+            Some(&control),
+        )
+        .await?;
 
         let source = to_mirror_source(mirror);
         let (dl_tx, dl_rx) = mpsc::unbounded_channel();
@@ -4277,7 +4556,9 @@ async fn execute_launch_flow(
             })
             .await;
         let cache_dir = authlib_cache_dir.unwrap_or_else(|| mc_dir.join(".hatchy-authlib"));
-        let jar_path = ensure_authlib_injector_jar(&client, &cache_dir).await?;
+        let jar_path =
+            hatchy_core::auth::ensure_authlib_injector_jar_with_mirror(&client, &cache_dir, source)
+                .await?;
         let prefetched = resolve_yggdrasil_api_root(&client, &api_root)
             .await
             .ok()

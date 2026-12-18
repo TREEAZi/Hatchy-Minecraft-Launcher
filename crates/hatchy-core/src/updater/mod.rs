@@ -17,7 +17,7 @@ pub use bootstrap::{
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -25,10 +25,13 @@ use std::time::{Duration, Instant};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tracing::{info, warn};
 
+use crate::download::{
+    BytesDownloadRequest, Checksum, DownloadControl, DownloadEngine, FileDownloadOutcome,
+    FileDownloadRequest, SourceStrategy, TransferPolicy, TransferProgress,
+};
 use crate::{CoreError, Result};
 
 /// 默认更新清单拉取源列表（按优先级依次故障转移：CDN 加速优先，Cloudflare R2 备用，GitHub Releases 兜底）。
@@ -357,7 +360,7 @@ pub fn resolve_update_from_manifest(
     }))
 }
 
-/// 按优先级依次请求静态 `latest.json`（主源失败自动回退备用源），检查是否存在新版本。
+/// 按优先级依次请求静态 `latest.json`（经统一引擎拉取，主源失败或 JSON 无效自动回退备用源），检查是否存在新版本。
 pub async fn check_for_update(
     client: &Client,
     current_version: &str,
@@ -367,17 +370,27 @@ pub async fn check_for_update(
         return Err(CoreError::Config("未配置任何更新清单源地址".into()));
     }
 
+    let engine = DownloadEngine::with_client(client.clone());
     let mut last_error: Option<String> = None;
     for &url in manifest_urls {
         info!(url, "正在拉取启动器更新清单...");
-        let resp = match client
-            .get(url)
-            .header(reqwest::header::CACHE_CONTROL, "no-cache")
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-        {
-            Ok(r) => r,
+        let req = BytesDownloadRequest::new(
+            "updater/latest.json",
+            SourceStrategy::Direct {
+                url: url.to_string(),
+                max_retries: 0,
+            },
+            2 * 1024 * 1024,
+        )
+        .with_policy(
+            TransferPolicy::default()
+                .without_resume()
+                .with_timeouts(Duration::from_secs(15), Duration::from_secs(15))
+                .with_header("Cache-Control", "no-cache"),
+        );
+
+        let bytes = match engine.download_bytes(&req, None).await {
+            Ok(b) => b,
             Err(err) => {
                 warn!(url, error = %err, "拉取更新清单失败，尝试下一个备用源");
                 last_error = Some(err.to_string());
@@ -385,23 +398,7 @@ pub async fn check_for_update(
             }
         };
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            warn!(url, %status, "更新清单源返回非成功状态码，尝试下一个备用源");
-            last_error = Some(format!("HTTP {status}"));
-            continue;
-        }
-
-        let body = match resp.text().await {
-            Ok(text) => text,
-            Err(err) => {
-                warn!(url, error = %err, "读取更新清单响应体失败，尝试下一个备用源");
-                last_error = Some(err.to_string());
-                continue;
-            }
-        };
-
-        let manifest: UpdateManifest = match serde_json::from_str(&body) {
+        let manifest: UpdateManifest = match serde_json::from_slice(&bytes) {
             Ok(m) => m,
             Err(err) => {
                 warn!(url, error = %err, "解析更新清单 JSON 失败，尝试下一个备用源");
@@ -424,7 +421,7 @@ pub async fn check_for_update(
     )))
 }
 
-/// 下载更新压缩包（支持多源故障转移、断点复用已校验包与随时取消），
+/// 下载更新压缩包（经统一核心下载引擎执行多源故障转移、Range 断点续传、已校验包复用与毫秒级取消），
 /// 严格执行 `SHA-256` 校验并安全解压到 `.hatchy/updates/stage-{version}/`。
 pub async fn download_and_stage_update<F>(
     client: &Client,
@@ -439,92 +436,84 @@ where
     if cancel_flag.load(AtomicOrdering::Relaxed) {
         return Err(CoreError::Cancelled);
     }
-    fs::create_dir_all(updates_dir)?;
+    tokio::fs::create_dir_all(updates_dir).await?;
 
     let safe_ver = sanitize_version_for_filename(&update.version);
     let zip_path = updates_dir.join(format!("hatchy-{safe_ver}.zip"));
-    let part_path = updates_dir.join(format!("hatchy-{safe_ver}.zip.part"));
     let stage_dir = updates_dir.join(format!("stage-{safe_ver}"));
 
-    // 若本地已存在同版本压缩包且 SHA-256 已匹配，直接复用跳过重复下载
-    let already_valid = if zip_path.is_file() {
-        verify_file_sha256(&zip_path, &update.sha256).unwrap_or(false)
-    } else {
-        false
+    // 桥接外部 AtomicBool 取消标志至统一 DownloadControl，实现毫秒级中断底层流
+    let control = DownloadControl::new();
+    let cancel_bridge = {
+        let flag = Arc::clone(cancel_flag);
+        let ctrl = control.clone();
+        tokio::spawn(async move {
+            loop {
+                if flag.load(AtomicOrdering::Relaxed) {
+                    ctrl.cancel();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
     };
 
-    if already_valid {
+    on_progress(UpdateDownloadProgress {
+        downloaded: 0,
+        total: (update.size > 0).then_some(update.size),
+        speed_bps: 0,
+        stage: "正在校验本地缓存并连接更新源...".into(),
+    });
+
+    let engine = DownloadEngine::with_client(client.clone());
+    let req = FileDownloadRequest::new(
+        format!("updater/hatchy-{safe_ver}.zip"),
+        SourceStrategy::sequential(update.urls.clone(), 1),
+        zip_path.clone(),
+    )
+    .with_size((update.size > 0).then_some(update.size))
+    .with_checksum(Checksum::Sha256(update.sha256.clone()))
+    .with_skip_if_valid(true);
+
+    let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<TransferProgress>();
+    let dl_fut = async {
+        let res = engine.download_file(&req, Some(&control), Some(&ptx)).await;
+        drop(ptx);
+        res
+    };
+    let progress_fut = async {
+        while let Some(p) = prx.recv().await {
+            let source_label = if p.source_index == 0 {
+                "主下载源"
+            } else {
+                "备用下载源"
+            };
+            let stage = if p.verifying {
+                "下载完成，正在验证 SHA-256 完整性...".to_string()
+            } else {
+                format!("正在从{source_label}下载更新包...")
+            };
+            on_progress(UpdateDownloadProgress {
+                downloaded: p.downloaded,
+                total: p.total,
+                speed_bps: p.speed_bps,
+                stage,
+            });
+        }
+    };
+
+    let (dl_res, ()) = tokio::join!(dl_fut, progress_fut);
+    cancel_bridge.abort();
+
+    let outcome = dl_res?;
+    if let FileDownloadOutcome::Skipped(file_size) = outcome {
         info!(zip = %zip_path.display(), "检测到已校验通过的本地更新包，跳过重复下载");
-        let file_size = fs::metadata(&zip_path)
-            .map(|m| m.len())
-            .unwrap_or(update.size);
         on_progress(UpdateDownloadProgress {
             downloaded: file_size,
             total: Some(file_size),
             speed_bps: 0,
             stage: "本地更新包校验通过，正在解压...".into(),
         });
-    } else {
-        let mut downloaded_ok = false;
-        let mut last_err = String::new();
-
-        for (idx, url) in update.urls.iter().enumerate() {
-            if cancel_flag.load(AtomicOrdering::Relaxed) {
-                let _ = fs::remove_file(&part_path);
-                return Err(CoreError::Cancelled);
-            }
-
-            let source_label = if idx == 0 {
-                "主下载源"
-            } else {
-                "备用下载源"
-            };
-            info!(url, source_label, "开始下载启动器更新包...");
-            on_progress(UpdateDownloadProgress {
-                downloaded: 0,
-                total: (update.size > 0).then_some(update.size),
-                speed_bps: 0,
-                stage: format!("正在连接{source_label}..."),
-            });
-
-            match stream_download_and_verify(
-                client,
-                url,
-                &part_path,
-                update.size,
-                &update.sha256,
-                cancel_flag,
-                source_label,
-                &mut on_progress,
-            )
-            .await
-            {
-                Ok(()) => {
-                    downloaded_ok = true;
-                    break;
-                }
-                Err(CoreError::Cancelled) => {
-                    let _ = fs::remove_file(&part_path);
-                    return Err(CoreError::Cancelled);
-                }
-                Err(err) => {
-                    warn!(url, error = %err, "当前更新包下载源失败，清理临时文件并尝试下一源");
-                    let _ = fs::remove_file(&part_path);
-                    last_err = err.to_string();
-                }
-            }
-        }
-
-        if !downloaded_ok {
-            return Err(CoreError::Download(format!(
-                "更新包下载或校验失败: {last_err}"
-            )));
-        }
-
-        if zip_path.exists() {
-            let _ = fs::remove_file(&zip_path);
-        }
-        fs::rename(&part_path, &zip_path)?;
     }
 
     if cancel_flag.load(AtomicOrdering::Relaxed) {
@@ -532,8 +521,8 @@ where
     }
 
     on_progress(UpdateDownloadProgress {
-        downloaded: update.size,
-        total: (update.size > 0).then_some(update.size),
+        downloaded: outcome.bytes(),
+        total: Some(outcome.bytes()),
         speed_bps: 0,
         stage: "SHA-256 校验通过，正在安全解压更新包...".into(),
     });
@@ -554,114 +543,14 @@ where
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn stream_download_and_verify<F>(
-    client: &Client,
-    url: &str,
-    part_path: &Path,
-    expected_size: u64,
-    expected_sha256: &str,
-    cancel_flag: &Arc<AtomicBool>,
-    source_label: &str,
-    on_progress: &mut F,
-) -> Result<()>
-where
-    F: FnMut(UpdateDownloadProgress),
-{
-    let mut resp = client
-        .get(url)
-        .timeout(Duration::from_secs(300))
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        return Err(CoreError::Download(format!(
-            "下载响应异常: HTTP {}",
-            resp.status()
-        )));
-    }
-
-    let total = resp
-        .content_length()
-        .filter(|&len| len > 0)
-        .or_else(|| (expected_size > 0).then_some(expected_size));
-
-    let mut file = File::create(part_path)?;
-    let mut hasher = Sha256::new();
-    let mut downloaded = 0u64;
-    let mut window_bytes = 0u64;
-    let mut window_start = Instant::now();
-    let mut last_emit = Instant::now();
-    let mut speed_bps = 0u64;
-
-    while let Some(chunk) = resp.chunk().await? {
-        if cancel_flag.load(AtomicOrdering::Relaxed) {
-            return Err(CoreError::Cancelled);
-        }
-        file.write_all(&chunk)?;
-        hasher.update(&chunk);
-
-        let len = chunk.len() as u64;
-        downloaded = downloaded.saturating_add(len);
-        window_bytes = window_bytes.saturating_add(len);
-
-        let elapsed = window_start.elapsed().as_secs_f64();
-        if elapsed >= 0.4 {
-            speed_bps = (window_bytes as f64 / elapsed) as u64;
-            window_bytes = 0;
-            window_start = Instant::now();
-        }
-
-        if last_emit.elapsed().as_millis() >= 100 {
-            last_emit = Instant::now();
-            on_progress(UpdateDownloadProgress {
-                downloaded,
-                total,
-                speed_bps,
-                stage: format!("正在从{source_label}下载更新包..."),
-            });
-        }
-    }
-
-    file.flush()?;
-    drop(file);
-
-    on_progress(UpdateDownloadProgress {
-        downloaded,
-        total: total.or(Some(downloaded)),
-        speed_bps,
-        stage: "下载完成，正在验证 SHA-256 完整性...".into(),
-    });
-
-    let actual_hex = encode_hex_lower(&hasher.finalize());
-    if !actual_hex.eq_ignore_ascii_case(expected_sha256.trim()) {
-        return Err(CoreError::Download(format!(
-            "更新包 SHA-256 校验不一致（期望 {expected_sha256}，实际 {actual_hex}）"
-        )));
-    }
-
-    Ok(())
-}
-
-/// 计算指定文件的 SHA-256 小写十六进制摘要。
+/// 计算指定文件的 SHA-256 小写十六进制摘要（委托至统一校验模块）。
 pub fn compute_file_sha256(path: &Path) -> Result<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(encode_hex_lower(&hasher.finalize()))
+    crate::download::checksum::compute_file_sha256(path)
 }
 
-/// 校验文件 SHA-256 是否与预期摘要一致（忽略大小写）。
+/// 校验文件 SHA-256 是否与预期摘要一致（忽略大小写，委托至统一校验模块）。
 pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<bool> {
-    let actual = compute_file_sha256(path)?;
-    Ok(actual.eq_ignore_ascii_case(expected_hex.trim()))
+    crate::download::checksum::verify_file_sha256(path, expected_hex)
 }
 
 /// 安全解压更新压缩包到 `stage_dir`，严格拒绝路径穿越（Zip Slip），并返回内含 `hatchy.exe` 的路径。
@@ -1051,15 +940,7 @@ where
     }
 }
 
-fn encode_hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
+
 
 fn sanitize_version_for_filename(ver: &str) -> String {
     let clean = normalize_version_str(ver);

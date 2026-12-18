@@ -204,6 +204,12 @@ impl SkinTextureData {
         self.image.dimensions()
     }
 
+    /// 比较两份皮肤纹理在尺寸与逐像素 RGBA 上是否完全一致（忽略 PNG 压缩方式或元数据块差异）。
+    pub fn pixels_equal(&self, other: &Self) -> bool {
+        self.image.dimensions() == other.image.dimensions()
+            && self.image.as_raw() == other.image.as_raw()
+    }
+
     /// 将当前纹理编码为标准无元数据 PNG 字节（便于直接上传或缓存）。
     pub fn to_png_bytes(&self) -> Result<Vec<u8>> {
         let mut buf = Cursor::new(Vec::new());

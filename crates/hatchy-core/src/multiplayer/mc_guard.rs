@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,15 +25,34 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Notify, broadcast, watch};
 use tracing::{debug, info, warn};
 
+use crate::multiplayer::signaling::{RoomStatusCheck, SignalingClient};
 use crate::{CoreError, Result};
 
-/// TCP 魔数标识（Hatchy Multiplayer Protocol v1）。
+/// TCP 魔数标识（Hatchy Multiplayer Protocol v1，游戏数据通道）。
 pub const HMP_TCP_MAGIC: &[u8; 4] = b"HMP1";
 /// TCP 魔数认证头总长度：`4 + 4 + 8 + 32 = 48` 字节。
 pub const HMP_TCP_HEADER_LEN: usize = 48;
+
+/// 控制信道魔数标识（Hatchy Multiplayer Control v1，房主关房广播 / 踢人通知 / 心跳保活）。
+pub const HMC_CTRL_MAGIC: &[u8; 4] = b"HMC1";
+/// 控制信道魔数认证头总长度：`4 + 4 + 8 + 32 = 48` 字节。
+pub const HMC_CTRL_HEADER_LEN: usize = 48;
+
+/// 控制信道单帧负载上限（字节），防止恶意超大帧导致内存膨胀。
+const MAX_CTRL_PAYLOAD_LEN: usize = 512;
+/// 访客 -> 房主：心跳探测。
+const CTRL_OP_PING: u8 = 0x01;
+/// 房主 -> 访客：心跳应答。
+const CTRL_OP_PONG: u8 = 0x02;
+/// 房主 -> 访客：房间已关闭通知（负载为 UTF-8 原因文案）。
+const CTRL_OP_ROOM_CLOSED: u8 = 0x03;
+/// 房主 -> 访客：被房主移出/封禁通知（负载为 UTF-8 原因文案）。
+const CTRL_OP_KICKED: u8 = 0x04;
+/// 访客 -> 房主：访客主动退出通知。
+const CTRL_OP_GOODBYE: u8 = 0x05;
 
 /// UDP 魔数标识（Hatchy Multiplayer Voice/Datagram v1）。
 pub const HMV_UDP_MAGIC: &[u8; 4] = b"HMV1";
@@ -179,14 +198,15 @@ fn current_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// 构造 48 字节 TCP 魔数认证头。
-pub fn encode_tcp_magic_header(
+/// 构造 48 字节带指定魔数的 TCP 认证头。
+fn encode_magic_header_with_tag(
+    magic: &[u8; 4],
     hmac_key: &[u8],
     guest_ip: Ipv4Addr,
     timestamp_secs: i64,
 ) -> [u8; HMP_TCP_HEADER_LEN] {
     let mut header = [0u8; HMP_TCP_HEADER_LEN];
-    header[0..4].copy_from_slice(HMP_TCP_MAGIC);
+    header[0..4].copy_from_slice(magic);
     header[4..8].copy_from_slice(&guest_ip.octets());
     header[8..16].copy_from_slice(&timestamp_secs.to_be_bytes());
     let mac = hmac_sha256(hmac_key, &header[0..16]);
@@ -194,13 +214,14 @@ pub fn encode_tcp_magic_header(
     header
 }
 
-/// 校验 48 字节 TCP 魔数认证头，返回已认证的访客虚拟 IP。
-pub fn verify_tcp_magic_header(
+/// 校验 48 字节带指定魔数的 TCP 认证头，返回已认证的访客虚拟 IP。
+fn verify_magic_header_with_tag(
+    magic: &[u8; 4],
     hmac_key: &[u8],
     header: &[u8; HMP_TCP_HEADER_LEN],
     now_secs: i64,
 ) -> std::result::Result<Ipv4Addr, &'static str> {
-    if &header[0..4] != HMP_TCP_MAGIC {
+    if &header[0..4] != magic {
         return Err("无效的 Hatchy TCP 魔数");
     }
     let mut ts_bytes = [0u8; 8];
@@ -214,6 +235,77 @@ pub fn verify_tcp_magic_header(
         return Err("魔数 HMAC 校验失败");
     }
     Ok(Ipv4Addr::new(header[4], header[5], header[6], header[7]))
+}
+
+/// 构造 48 字节 TCP 游戏通道魔数认证头（`HMP1`）。
+pub fn encode_tcp_magic_header(
+    hmac_key: &[u8],
+    guest_ip: Ipv4Addr,
+    timestamp_secs: i64,
+) -> [u8; HMP_TCP_HEADER_LEN] {
+    encode_magic_header_with_tag(HMP_TCP_MAGIC, hmac_key, guest_ip, timestamp_secs)
+}
+
+/// 校验 48 字节 TCP 游戏通道魔数认证头（`HMP1`），返回已认证的访客虚拟 IP。
+pub fn verify_tcp_magic_header(
+    hmac_key: &[u8],
+    header: &[u8; HMP_TCP_HEADER_LEN],
+    now_secs: i64,
+) -> std::result::Result<Ipv4Addr, &'static str> {
+    verify_magic_header_with_tag(HMP_TCP_MAGIC, hmac_key, header, now_secs)
+}
+
+/// 构造 48 字节控制信道魔数认证头（`HMC1`）。
+pub fn encode_ctrl_magic_header(
+    hmac_key: &[u8],
+    guest_ip: Ipv4Addr,
+    timestamp_secs: i64,
+) -> [u8; HMC_CTRL_HEADER_LEN] {
+    encode_magic_header_with_tag(HMC_CTRL_MAGIC, hmac_key, guest_ip, timestamp_secs)
+}
+
+/// 校验 48 字节控制信道魔数认证头（`HMC1`），返回已认证的访客虚拟 IP。
+pub fn verify_ctrl_magic_header(
+    hmac_key: &[u8],
+    header: &[u8; HMC_CTRL_HEADER_LEN],
+    now_secs: i64,
+) -> std::result::Result<Ipv4Addr, &'static str> {
+    verify_magic_header_with_tag(HMC_CTRL_MAGIC, hmac_key, header, now_secs)
+}
+
+/// 写入一条轻量控制信道帧：`[op: u8][len: u16 big-endian][payload]`。
+async fn write_ctrl_frame(stream: &mut TcpStream, op: u8, payload: &[u8]) -> std::io::Result<()> {
+    let clamped_len = payload.len().min(MAX_CTRL_PAYLOAD_LEN);
+    let mut buf = Vec::with_capacity(3 + clamped_len);
+    buf.push(op);
+    buf.extend_from_slice(&(clamped_len as u16).to_be_bytes());
+    buf.extend_from_slice(&payload[..clamped_len]);
+    stream.write_all(&buf).await?;
+    stream.flush().await
+}
+
+/// 读取一条轻量控制信道帧：`[op: u8][len: u16 big-endian][payload]`。
+async fn read_ctrl_frame(
+    stream: &mut TcpStream,
+) -> std::result::Result<(u8, Vec<u8>), &'static str> {
+    let mut head = [0u8; 3];
+    stream
+        .read_exact(&mut head)
+        .await
+        .map_err(|_| "读取控制帧头失败")?;
+    let op = head[0];
+    let len = u16::from_be_bytes([head[1], head[2]]) as usize;
+    if len > MAX_CTRL_PAYLOAD_LEN {
+        return Err("控制帧负载超出安全上限");
+    }
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        stream
+            .read_exact(&mut payload)
+            .await
+            .map_err(|_| "读取控制帧负载不完整")?;
+    }
+    Ok((op, payload))
 }
 
 /// 封装 UDP 魔数报文：`HMV1 (4B) || guest_ip (4B) || mac[0..8] (8B) || payload`。
@@ -528,12 +620,16 @@ pub struct HostGuardHub {
     hmac_key: RwLock<Vec<u8>>,
     max_players: usize,
     active_mc_peers: RwLock<HashMap<Ipv4Addr, ActivePeerEntry>>,
-    /// 已通过 HMP1 认证连入 ET 房间的访客最近活跃时间（含尚未进服的访客）
+    /// 已通过 HMP1/HMC1 认证连入 ET 房间的访客最近活跃时间（含尚未进服的访客）
     room_peers: RwLock<HashMap<Ipv4Addr, Instant>>,
     banned_ips: RwLock<HashSet<Ipv4Addr>>,
     blocked_connections: AtomicU64,
     active_connections: AtomicU64,
+    active_ctrl_clients: AtomicUsize,
+    ctrl_drained_notify: Notify,
     kick_tx: broadcast::Sender<Ipv4Addr>,
+    /// 房主关闭房间广播通道（携带关闭原因；`watch` 确保晚到连接也能立即可见关闭状态）
+    room_close_tx: watch::Sender<Option<String>>,
 }
 
 /// 访客 ET 房间签到保活超时阈值（超过此时间未见探活且无活跃 MC 连接则视为离开房间）。
@@ -542,6 +638,7 @@ const ROOM_PEER_TTL: Duration = Duration::from_secs(18);
 impl HostGuardHub {
     pub fn new(hmac_key: Vec<u8>, max_players: usize) -> Arc<Self> {
         let (kick_tx, _) = broadcast::channel(64);
+        let (room_close_tx, _) = watch::channel(None);
         Arc::new(Self {
             hmac_key: RwLock::new(hmac_key),
             max_players: max_players.max(1),
@@ -550,8 +647,57 @@ impl HostGuardHub {
             banned_ips: RwLock::new(HashSet::new()),
             blocked_connections: AtomicU64::new(0),
             active_connections: AtomicU64::new(0),
+            active_ctrl_clients: AtomicUsize::new(0),
+            ctrl_drained_notify: Notify::new(),
             kick_tx,
+            room_close_tx,
         })
+    }
+
+    /// 向所有在线访客广播“房间已关闭”通知，并立即阻断新业务连接、断开现存转发连接。
+    pub fn notify_room_closed(&self, reason: impl Into<String>) {
+        let msg = reason.into();
+        let final_msg = if msg.trim().is_empty() {
+            "房主已关闭房间".to_string()
+        } else {
+            msg
+        };
+        let _ = self.room_close_tx.send(Some(final_msg));
+    }
+
+    /// 房间是否已进入关闭流程。
+    pub fn is_room_closing(&self) -> bool {
+        self.room_close_tx.borrow().is_some()
+    }
+
+    /// 读取当前房间关闭原因（若已触发关闭）。
+    pub fn close_reason(&self) -> Option<String> {
+        self.room_close_tx.borrow().clone()
+    }
+
+    /// 等待所有活跃访客控制信道把 `ROOM_CLOSED` 通知发送并 flush 完成（最多等待 `max_wait`）。
+    /// 无在线访客时立即返回（0ms）。
+    pub async fn wait_ctrl_clients_drained(&self, max_wait: Duration) {
+        if self.active_ctrl_clients.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            let notified = self.ctrl_drained_notify.notified();
+            if self.active_ctrl_clients.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// 主动移除指定访客的房间签到记录（用于收到访客 `GOODBYE` 帧时即时更新人数）。
+    pub fn remove_room_peer(&self, guest_ip: Ipv4Addr) {
+        if let Ok(mut room) = self.room_peers.write() {
+            room.remove(&guest_ip);
+        }
     }
 
     /// 注入 Worker 签发的房间级 HMAC 密钥（在 EasyTier 启动前调用）。
@@ -737,6 +883,26 @@ pub async fn start_host_mc_guard(
     })
 }
 
+/// RAII 计数器守卫：确保控制信道任务无论正常退出还是异常返回都能正确递减计数并唤醒排空等待。
+struct CtrlClientGuard {
+    hub: Arc<HostGuardHub>,
+}
+
+impl CtrlClientGuard {
+    fn enter(hub: Arc<HostGuardHub>) -> Self {
+        hub.active_ctrl_clients.fetch_add(1, Ordering::AcqRel);
+        Self { hub }
+    }
+}
+
+impl Drop for CtrlClientGuard {
+    fn drop(&mut self) {
+        if self.hub.active_ctrl_clients.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.hub.ctrl_drained_notify.notify_waiters();
+        }
+    }
+}
+
 async fn handle_host_mc_connection(
     mut inbound: TcpStream,
     local_mc_port: u16,
@@ -744,21 +910,14 @@ async fn handle_host_mc_connection(
 ) {
     let _ = inbound.set_nodelay(true);
 
-    // 并发连接数上限保护（给 Status Ping 预留余量）
-    let max_conns = (hub.max_players * 3 + 6) as u64;
-    if hub.active_connections.load(Ordering::Relaxed) >= max_conns {
-        hub.record_blocked();
-        return;
-    }
-
-    // 1. L2 门禁：5 秒内完成 48 字节 HMP1 魔数 + HMAC-SHA256 认证
+    // 1. L2 门禁：5 秒内完成 48 字节 HMP1 / HMC1 魔数 + HMAC-SHA256 认证
     let mut header = [0u8; HMP_TCP_HEADER_LEN];
     if tokio::time::timeout(Duration::from_secs(5), inbound.read_exact(&mut header))
         .await
         .map(|r| r.is_err())
         .unwrap_or(true)
     {
-        warn!("主 MC 守卫拦截连接：读取 HMP1 魔数头失败或超时");
+        warn!("主 MC 守卫拦截连接：读取魔数头失败或超时");
         hub.record_blocked();
         return;
     }
@@ -768,6 +927,24 @@ async fn handle_host_mc_connection(
         hub.record_blocked();
         return;
     }
+
+    // 分流：HMC1 为房主-访客长连接控制信道（房间关闭广播、踢人通知与心跳保活）
+    if &header[0..4] == HMC_CTRL_MAGIC {
+        handle_host_ctrl_connection(inbound, &header, &hmac_key, hub).await;
+        return;
+    }
+
+    if hub.is_room_closing() {
+        return;
+    }
+
+    // 并发连接数上限保护（给 Status Ping 预留余量）
+    let max_conns = (hub.max_players * 3 + 6) as u64;
+    if hub.active_connections.load(Ordering::Relaxed) >= max_conns {
+        hub.record_blocked();
+        return;
+    }
+
     let guest_ip = match verify_tcp_magic_header(&hmac_key, &header, current_unix_secs()) {
         Ok(ip) => ip,
         Err(reason) => {
@@ -856,6 +1033,7 @@ async fn handle_host_mc_connection(
         hub.register_mc_session(guest_ip, player_name);
     }
     let mut kick_rx = hub.kick_tx.subscribe();
+    let mut close_rx = hub.room_close_tx.subscribe();
 
     tokio::select! {
         _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
@@ -868,12 +1046,131 @@ async fn handle_host_mc_connection(
         } => {
             info!("房主已踢出访客 {guest_ip}，断开主 MC 连接");
         }
+        _ = async {
+            loop {
+                if close_rx.borrow().is_some() {
+                    break;
+                }
+                if close_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => {
+            info!("房间已关闭，断开访客 {guest_ip} 的主 MC 连接");
+        }
     }
 
     if is_login {
         hub.unregister_mc_session(guest_ip);
     }
     hub.active_connections.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// 房主端 `HMC1` 长连接控制信道处理器：
+/// - 响应访客 `PING` 心跳并实时保活在线访客列表；
+/// - 房主关闭房间时第一时间向所有访客下发 `ROOM_CLOSED` 通知帧；
+/// - 房主踢出访客时第一时间下发 `KICKED` 通知帧。
+async fn handle_host_ctrl_connection(
+    mut inbound: TcpStream,
+    header: &[u8; HMC_CTRL_HEADER_LEN],
+    hmac_key: &[u8],
+    hub: Arc<HostGuardHub>,
+) {
+    let max_ctrl = hub.max_players * 4 + 8;
+    if hub.active_ctrl_clients.load(Ordering::Relaxed) >= max_ctrl {
+        hub.record_blocked();
+        return;
+    }
+
+    let guest_ip = match verify_ctrl_magic_header(hmac_key, header, current_unix_secs()) {
+        Ok(ip) => ip,
+        Err(reason) => {
+            warn!("控制信道拦截非法连接: {reason}");
+            hub.record_blocked();
+            return;
+        }
+    };
+
+    if hub.is_banned(guest_ip) {
+        let _ = write_ctrl_frame(
+            &mut inbound,
+            CTRL_OP_KICKED,
+            "你已被房主移出房间".as_bytes(),
+        )
+        .await;
+        let _ = inbound.shutdown().await;
+        hub.record_blocked();
+        return;
+    }
+
+    if let Some(reason) = hub.close_reason() {
+        let _ = write_ctrl_frame(&mut inbound, CTRL_OP_ROOM_CLOSED, reason.as_bytes()).await;
+        let _ = inbound.shutdown().await;
+        return;
+    }
+
+    let _ctrl_guard = CtrlClientGuard::enter(Arc::clone(&hub));
+    hub.touch_room_peer(guest_ip);
+    debug!("访客 {guest_ip} 已建立 HMC1 控制信道");
+
+    let mut kick_rx = hub.kick_tx.subscribe();
+    let mut close_rx = hub.room_close_tx.subscribe();
+
+    loop {
+        let pending_close = close_rx.borrow().clone();
+        if let Some(reason) = pending_close {
+            let _ = write_ctrl_frame(&mut inbound, CTRL_OP_ROOM_CLOSED, reason.as_bytes()).await;
+            let _ = inbound.shutdown().await;
+            break;
+        }
+
+        tokio::select! {
+            changed = close_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let close_msg = close_rx.borrow().clone();
+                if let Some(reason) = close_msg {
+                    debug!("向访客 {guest_ip} 推送房间关闭通知: {reason}");
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        write_ctrl_frame(&mut inbound, CTRL_OP_ROOM_CLOSED, reason.as_bytes()),
+                    ).await;
+                    let _ = inbound.shutdown().await;
+                    break;
+                }
+            }
+            kicked = kick_rx.recv() => {
+                if matches!(kicked, Ok(ip) if ip == guest_ip) {
+                    debug!("向访客 {guest_ip} 推送被移出通知");
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        write_ctrl_frame(&mut inbound, CTRL_OP_KICKED, "你已被房主移出房间".as_bytes()),
+                    ).await;
+                    let _ = inbound.shutdown().await;
+                    break;
+                }
+            }
+            frame_res = tokio::time::timeout(Duration::from_secs(20), read_ctrl_frame(&mut inbound)) => {
+                match frame_res {
+                    Ok(Ok((CTRL_OP_PING, _))) => {
+                        hub.touch_room_peer(guest_ip);
+                        if write_ctrl_frame(&mut inbound, CTRL_OP_PONG, &[]).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Ok((CTRL_OP_GOODBYE, _))) => {
+                        debug!("访客 {guest_ip} 主动退出房间");
+                        hub.remove_room_peer(guest_ip);
+                        break;
+                    }
+                    _ => {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -1005,11 +1302,18 @@ async fn start_host_extra_tcp_guard(
                             Err(_) => return,
                         };
                         let mut kick_rx = hub.kick_tx.subscribe();
+                        let mut close_rx = hub.room_close_tx.subscribe();
                         tokio::select! {
                             _ = copy_rate_limited_bidirectional(&mut inbound, &mut outbound, EXTRA_TCP_BYTES_PER_SEC) => {}
                             _ = async {
                                 while let Ok(kicked) = kick_rx.recv().await {
                                     if kicked == guest_ip { break; }
+                                }
+                            } => {}
+                            _ = async {
+                                loop {
+                                    if close_rx.borrow().is_some() { break; }
+                                    if close_rx.changed().await.is_err() { break; }
                                 }
                             } => {}
                         }
@@ -1287,59 +1591,418 @@ pub async fn start_guest_mc_bridge(
     })
 }
 
-/// 访客端轻量房间签到保活任务：每 6 秒通过 EasyTier 隧道向房主发送一次标准 `HMP1` + MC SLP Status 请求，
-/// 让房主端在访客刚加入 ET 房间（尚未进入 MC 世界）时即可实时感知访客在线数量，同时预热 P2P 通道。
-pub fn spawn_guest_presence_beacon(
+/// 访客被动离开房间的原因（用于 UI 展示明确提示）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestDisconnectReason {
+    /// 房主主动关闭房间（收到控制信道 `ROOM_CLOSED` 或信令确认房间已注销）
+    HostClosed(String),
+    /// 被房主移出/封禁
+    Kicked(String),
+    /// 房主异常退出或网络失联超时
+    HostOffline(String),
+}
+
+impl GuestDisconnectReason {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::HostClosed(msg) | Self::Kicked(msg) | Self::HostOffline(msg) => msg,
+        }
+    }
+}
+
+/// 访客房间连接监控与心跳配置参数。
+#[derive(Debug, Clone, Copy)]
+pub struct GuestMonitorConfig {
+    /// 启动 EasyTier 后的首次连接延迟
+    pub initial_delay: Duration,
+    /// 在线心跳探测周期
+    pub heartbeat_interval: Duration,
+    /// 单次连接/心跳应答超时
+    pub heartbeat_timeout: Duration,
+    /// 断线后的重连重试间隔
+    pub reconnect_interval: Duration,
+    /// 已连上房主后，持续失联多久判定房主异常离线
+    pub host_offline_threshold: Duration,
+    /// 当 EasyTier 已报告虚拟局域网节点离线时，加速判定的失联阈值
+    pub peer_removed_offline_threshold: Duration,
+    /// 刚加入房间等待 P2P 打洞建立的初始宽限期
+    pub initial_connect_grace: Duration,
+    /// 失联期间查询信令房间状态的最小冷却间隔
+    pub signaling_check_cooldown: Duration,
+}
+
+impl Default for GuestMonitorConfig {
+    fn default() -> Self {
+        Self {
+            initial_delay: Duration::from_millis(800),
+            heartbeat_interval: Duration::from_secs(3),
+            heartbeat_timeout: Duration::from_secs(3),
+            reconnect_interval: Duration::from_secs(2),
+            host_offline_threshold: Duration::from_secs(12),
+            peer_removed_offline_threshold: Duration::from_secs(6),
+            initial_connect_grace: Duration::from_secs(30),
+            signaling_check_cooldown: Duration::from_secs(4),
+        }
+    }
+}
+
+/// 访客端房间保活与离线监控任务句柄。
+pub struct GuestMonitorHandle {
+    stop_tx: watch::Sender<bool>,
+    disconnect_rx: watch::Receiver<Option<GuestDisconnectReason>>,
+}
+
+impl GuestMonitorHandle {
+    pub fn stop(&self) {
+        let _ = self.stop_tx.send(true);
+    }
+
+    pub fn disconnect_receiver(&self) -> watch::Receiver<Option<GuestDisconnectReason>> {
+        self.disconnect_rx.clone()
+    }
+
+    pub fn current_disconnect_reason(&self) -> Option<GuestDisconnectReason> {
+        self.disconnect_rx.borrow().clone()
+    }
+}
+
+/// 构造标准 Minecraft SLP Status Ping 字节帧（用于向旧版房主兼容降级探活）。
+fn build_guest_slp_probe_frame() -> Vec<u8> {
+    let mut hs_body = Vec::with_capacity(32);
+    write_varint(&mut hs_body, 0x00);
+    write_varint(&mut hs_body, 763);
+    let host_bytes = b"hatchy.room";
+    write_varint(&mut hs_body, host_bytes.len() as i32);
+    hs_body.extend_from_slice(host_bytes);
+    hs_body.extend_from_slice(&25565u16.to_be_bytes());
+    write_varint(&mut hs_body, 1);
+
+    let mut slp_frame = Vec::with_capacity(hs_body.len() + 8);
+    write_varint(&mut slp_frame, hs_body.len() as i32);
+    slp_frame.extend_from_slice(&hs_body);
+    slp_frame.push(1);
+    slp_frame.push(0x00);
+    slp_frame
+}
+
+/// 通过原有 `HMP1` + MC SLP 执行一次单次探活（仅在兼容不支持 `HMC1` 的旧版房主时使用）。
+async fn probe_legacy_host_slp(
+    easytier_tunnel_port: u16,
+    guest_ip: Ipv4Addr,
+    hmac_key: &[u8],
+    slp_frame: &[u8],
+    timeout: Duration,
+) -> bool {
+    let Ok(Ok(mut stream)) = tokio::time::timeout(
+        timeout,
+        TcpStream::connect((Ipv4Addr::LOCALHOST, easytier_tunnel_port)),
+    )
+    .await
+    else {
+        return false;
+    };
+    let _ = stream.set_nodelay(true);
+    let header = encode_tcp_magic_header(hmac_key, guest_ip, current_unix_secs());
+    if stream.write_all(&header).await.is_err() || stream.write_all(slp_frame).await.is_err() {
+        return false;
+    }
+    let mut drain = [0u8; 64];
+    matches!(
+        tokio::time::timeout(timeout, stream.read(&mut drain)).await,
+        Ok(Ok(n)) if n > 0
+    )
+}
+
+/// 解析控制帧中的 UTF-8 原因文案，若为空则返回默认提示。
+fn decode_ctrl_reason(payload: &[u8], fallback: &str) -> String {
+    let text = String::from_utf8_lossy(payload).trim().to_string();
+    if text.is_empty() {
+        fallback.to_string()
+    } else {
+        text
+    }
+}
+
+/// 访客端房间连接监控与保活任务：
+/// 1. 优先与房主建立 `HMC1` 长连接控制信道：
+///    - 房主正常关闭房间时，毫秒级接收 `ROOM_CLOSED` 广播事件并立即通知退出；
+///    - 房主踢出访客时，立即接收 `KICKED` 事件并通知退出；
+///    - 每 3 秒发送 `PING` / 等待 `PONG`，同时响应 EasyTier 对等节点离线通知立即加速探测；
+/// 2. 房主异常崩溃或断网时：
+///    - 心跳超时/重连失败期间结合信令 `/status` 校验与 EasyTier 节点离线状态，
+///      一旦确认房间注销或持续失联超时即自动触发退出与资源清理；
+/// 3. 若连接到旧版房主（不支持 `HMC1`），自动无缝降级为 `HMP1` SLP 心跳探活。
+pub fn spawn_guest_room_monitor(
     easytier_tunnel_port: u16,
     guest_ip: Ipv4Addr,
     hmac_key: Vec<u8>,
-) -> watch::Sender<bool> {
+    signaling: Option<(SignalingClient, String)>,
+    peer_offline_notify: Arc<Notify>,
+    peer_removed_count: Arc<AtomicU64>,
+    config: GuestMonitorConfig,
+) -> GuestMonitorHandle {
     let (stop_tx, mut stop_rx) = watch::channel(false);
+    let (disconnect_tx, disconnect_rx) = watch::channel(None);
+
     tokio::spawn(async move {
-        // 构造标准 MC Status Ping 帧（Handshake next_state=1 + Status Request）
-        let mut hs_body = Vec::with_capacity(32);
-        write_varint(&mut hs_body, 0x00);
-        write_varint(&mut hs_body, 763);
-        let host_bytes = b"hatchy.room";
-        write_varint(&mut hs_body, host_bytes.len() as i32);
-        hs_body.extend_from_slice(host_bytes);
-        hs_body.extend_from_slice(&25565u16.to_be_bytes());
-        write_varint(&mut hs_body, 1);
-
-        let mut slp_frame = Vec::with_capacity(hs_body.len() + 8);
-        write_varint(&mut slp_frame, hs_body.len() as i32);
-        slp_frame.extend_from_slice(&hs_body);
-        slp_frame.push(1);
-        slp_frame.push(0x00);
-
-        // 等待 EasyTier 刚启动的 1.5 秒建连窗口后立即发起首次签到，之后每 6 秒一次
-        let mut tick = tokio::time::interval(Duration::from_secs(6));
+        // 等待 EasyTier 初始建连窗口
         tokio::select! {
             changed = stop_rx.changed() => {
                 if changed.is_err() || *stop_rx.borrow() {
                     return;
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+            _ = tokio::time::sleep(config.initial_delay) => {}
         }
 
+        let started_at = Instant::now();
+        let slp_frame = build_guest_slp_probe_frame();
+        let mut ever_connected = false;
+        let mut legacy_slp_mode = false;
+        let mut disconnected_since: Option<Instant> = None;
+        let mut consecutive_failures: u32 = 0;
+        let mut last_signaling_check: Option<Instant> = None;
+        let mut baseline_peer_removed = peer_removed_count.load(Ordering::Relaxed);
+
         loop {
-            let header = encode_tcp_magic_header(&hmac_key, guest_ip, current_unix_secs());
-            if let Ok(Ok(mut stream)) = tokio::time::timeout(
-                Duration::from_secs(3),
-                TcpStream::connect((Ipv4Addr::LOCALHOST, easytier_tunnel_port)),
-            )
-            .await
-            {
-                let _ = stream.set_nodelay(true);
-                if stream.write_all(&header).await.is_ok()
-                    && stream.write_all(&slp_frame).await.is_ok()
-                {
-                    // 读取少量响应字节确保房主守卫已完成握手处理
-                    let mut drain = [0u8; 64];
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(2), stream.read(&mut drain)).await;
+            if *stop_rx.borrow() {
+                break;
+            }
+
+            if legacy_slp_mode {
+                let alive = probe_legacy_host_slp(
+                    easytier_tunnel_port,
+                    guest_ip,
+                    &hmac_key,
+                    &slp_frame,
+                    config.heartbeat_timeout,
+                )
+                .await;
+                if alive {
+                    ever_connected = true;
+                    disconnected_since = None;
+                    consecutive_failures = 0;
+                    baseline_peer_removed = peer_removed_count.load(Ordering::Relaxed);
+                    tokio::select! {
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = peer_offline_notify.notified() => {}
+                        _ = tokio::time::sleep(config.heartbeat_interval) => {}
+                    }
+                    continue;
                 }
+            } else {
+                // 尝试建立 HMC1 长连接控制信道
+                enum CtrlAttemptOutcome {
+                    Disconnected(GuestDisconnectReason),
+                    Stopped,
+                    /// 曾成功建立并完成过心跳，随后连接断开
+                    LostAfterOnline,
+                    /// 对端立即关闭且未曾连通过 HMC1，可能是旧版房主
+                    ImmediateEofBeforeOnline,
+                    /// 连接或首帧握手失败/超时
+                    Failed,
+                }
+
+                let outcome = async {
+                    let Ok(Ok(mut stream)) = tokio::time::timeout(
+                        config.heartbeat_timeout,
+                        TcpStream::connect((Ipv4Addr::LOCALHOST, easytier_tunnel_port)),
+                    )
+                    .await
+                    else {
+                        return CtrlAttemptOutcome::Failed;
+                    };
+                    let _ = stream.set_nodelay(true);
+
+                    let header = encode_ctrl_magic_header(&hmac_key, guest_ip, current_unix_secs());
+                    if stream.write_all(&header).await.is_err()
+                        || write_ctrl_frame(&mut stream, CTRL_OP_PING, &[]).await.is_err()
+                    {
+                        return CtrlAttemptOutcome::Failed;
+                    }
+
+                    match tokio::time::timeout(config.heartbeat_timeout, read_ctrl_frame(&mut stream))
+                        .await
+                    {
+                        Ok(Ok((CTRL_OP_PONG, _))) => {
+                            // 首次握手成功，进入在线长连接保活循环
+                            ever_connected = true;
+                            disconnected_since = None;
+                            consecutive_failures = 0;
+                            baseline_peer_removed = peer_removed_count.load(Ordering::Relaxed);
+                            debug!("访客 HMC1 控制信道已建立（tunnel=127.0.0.1:{easytier_tunnel_port}）");
+
+                            let mut awaiting_pong = false;
+                            let mut pong_deadline =
+                                tokio::time::Instant::now() + config.heartbeat_interval;
+                            let mut next_ping =
+                                tokio::time::Instant::now() + config.heartbeat_interval;
+
+                            loop {
+                                tokio::select! {
+                                    changed = stop_rx.changed() => {
+                                        if changed.is_err() || *stop_rx.borrow() {
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(150),
+                                                write_ctrl_frame(&mut stream, CTRL_OP_GOODBYE, &[]),
+                                            ).await;
+                                            let _ = stream.shutdown().await;
+                                            return CtrlAttemptOutcome::Stopped;
+                                        }
+                                    }
+                                    _ = peer_offline_notify.notified(), if !awaiting_pong => {
+                                        // EasyTier 虚拟局域网节点变动时立即发送一次 PING 探测
+                                        if write_ctrl_frame(&mut stream, CTRL_OP_PING, &[]).await.is_err() {
+                                            return CtrlAttemptOutcome::LostAfterOnline;
+                                        }
+                                        awaiting_pong = true;
+                                        pong_deadline = tokio::time::Instant::now() + config.heartbeat_timeout;
+                                    }
+                                    _ = tokio::time::sleep_until(next_ping), if !awaiting_pong => {
+                                        if write_ctrl_frame(&mut stream, CTRL_OP_PING, &[]).await.is_err() {
+                                            return CtrlAttemptOutcome::LostAfterOnline;
+                                        }
+                                        awaiting_pong = true;
+                                        pong_deadline = tokio::time::Instant::now() + config.heartbeat_timeout;
+                                    }
+                                    _ = tokio::time::sleep_until(pong_deadline), if awaiting_pong => {
+                                        warn!("访客控制信道心跳 PONG 超时");
+                                        return CtrlAttemptOutcome::LostAfterOnline;
+                                    }
+                                    frame = read_ctrl_frame(&mut stream) => {
+                                        match frame {
+                                            Ok((CTRL_OP_PONG, _)) => {
+                                                awaiting_pong = false;
+                                                next_ping = tokio::time::Instant::now() + config.heartbeat_interval;
+                                            }
+                                            Ok((CTRL_OP_ROOM_CLOSED, payload)) => {
+                                                let msg = decode_ctrl_reason(&payload, "房主已关闭房间");
+                                                info!("收到房主关闭房间通知: {msg}");
+                                                return CtrlAttemptOutcome::Disconnected(
+                                                    GuestDisconnectReason::HostClosed(msg),
+                                                );
+                                            }
+                                            Ok((CTRL_OP_KICKED, payload)) => {
+                                                let msg = decode_ctrl_reason(&payload, "你已被房主移出房间");
+                                                info!("收到房主移出通知: {msg}");
+                                                return CtrlAttemptOutcome::Disconnected(
+                                                    GuestDisconnectReason::Kicked(msg),
+                                                );
+                                            }
+                                            _ => {
+                                                warn!("访客控制信道连接已断开");
+                                                return CtrlAttemptOutcome::LostAfterOnline;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Ok((CTRL_OP_ROOM_CLOSED, payload))) => {
+                            let msg = decode_ctrl_reason(&payload, "房主已关闭房间");
+                            CtrlAttemptOutcome::Disconnected(GuestDisconnectReason::HostClosed(msg))
+                        }
+                        Ok(Ok((CTRL_OP_KICKED, payload))) => {
+                            let msg = decode_ctrl_reason(&payload, "你已被房主移出房间");
+                            CtrlAttemptOutcome::Disconnected(GuestDisconnectReason::Kicked(msg))
+                        }
+                        Ok(Err(_)) if !ever_connected => CtrlAttemptOutcome::ImmediateEofBeforeOnline,
+                        _ => CtrlAttemptOutcome::Failed,
+                    }
+                }
+                .await;
+
+                match outcome {
+                    CtrlAttemptOutcome::Disconnected(reason) => {
+                        let _ = disconnect_tx.send(Some(reason));
+                        break;
+                    }
+                    CtrlAttemptOutcome::Stopped => break,
+                    CtrlAttemptOutcome::ImmediateEofBeforeOnline => {
+                        // 尝试兼容旧版房主（仅识别 HMP1 + MC SLP）
+                        if probe_legacy_host_slp(
+                            easytier_tunnel_port,
+                            guest_ip,
+                            &hmac_key,
+                            &slp_frame,
+                            config.heartbeat_timeout,
+                        )
+                        .await
+                        {
+                            info!("检测到旧版房主协议，切换为 HMP1 SLP 兼容保活模式");
+                            legacy_slp_mode = true;
+                            ever_connected = true;
+                            disconnected_since = None;
+                            consecutive_failures = 0;
+                            baseline_peer_removed = peer_removed_count.load(Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                    CtrlAttemptOutcome::LostAfterOnline | CtrlAttemptOutcome::Failed => {}
+                }
+            }
+
+            // 走到这里说明本次探活/连接失败或在线后断连：结合信令状态与超时阈值判断是否退出
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            let now = Instant::now();
+            if ever_connected {
+                disconnected_since.get_or_insert(now);
+            }
+
+            // 1. 查询信令服务确认房间是否已被注销（带冷却间隔，避免频繁请求）
+            if let Some((ref client, ref code)) = signaling {
+                let should_check = last_signaling_check
+                    .map(|t| now.duration_since(t) >= config.signaling_check_cooldown)
+                    .unwrap_or(true);
+                if should_check {
+                    last_signaling_check = Some(now);
+                    if client.check_room_status(code).await == RoomStatusCheck::Closed {
+                        info!("信令确认房间 {code} 已关闭，自动退出访客会话");
+                        let _ = disconnect_tx.send(Some(GuestDisconnectReason::HostClosed(
+                            "房主已关闭房间".to_string(),
+                        )));
+                        break;
+                    }
+                }
+            }
+
+            // 2. 判断是否超过房主离线超时阈值（EasyTier 报节点移除时加速判定）
+            if ever_connected {
+                let lost_elapsed = disconnected_since
+                    .map(|t| now.duration_since(t))
+                    .unwrap_or_default();
+                let peer_was_removed =
+                    peer_removed_count.load(Ordering::Relaxed) > baseline_peer_removed;
+                let threshold = if peer_was_removed && consecutive_failures >= 2 {
+                    config.peer_removed_offline_threshold
+                } else {
+                    config.host_offline_threshold
+                };
+                if lost_elapsed >= threshold {
+                    warn!(
+                        "房主失联超过 {} 秒（连续失败 {} 次，EasyTier 节点离线事件={}），自动退出房间",
+                        lost_elapsed.as_secs(),
+                        consecutive_failures,
+                        peer_was_removed
+                    );
+                    let _ = disconnect_tx.send(Some(GuestDisconnectReason::HostOffline(
+                        "与房主失去连接，房主可能已关闭房间或断开网络".to_string(),
+                    )));
+                    break;
+                }
+            } else if now.duration_since(started_at) >= config.initial_connect_grace {
+                warn!(
+                    "加入房间超过 {} 秒仍无法连接房主，自动退出房间",
+                    config.initial_connect_grace.as_secs()
+                );
+                let _ = disconnect_tx.send(Some(GuestDisconnectReason::HostOffline(
+                    "连接房主超时，房间可能已关闭或 P2P 直连受限".to_string(),
+                )));
+                break;
             }
 
             tokio::select! {
@@ -1348,11 +2011,16 @@ pub fn spawn_guest_presence_beacon(
                         break;
                     }
                 }
-                _ = tick.tick() => {}
+                _ = peer_offline_notify.notified() => {}
+                _ = tokio::time::sleep(config.reconnect_interval) => {}
             }
         }
     });
-    stop_tx
+
+    GuestMonitorHandle {
+        stop_tx,
+        disconnect_rx,
+    }
 }
 
 /// 访客端附加端口代理句柄。
@@ -1723,5 +2391,243 @@ mod tests {
         assert_eq!(resp_payload, b"hello-voice");
 
         extra.stop();
+    }
+
+    #[tokio::test]
+    async fn host_room_close_notifies_guest_immediately() {
+        let key = b"ctrl-close-room-key".to_vec();
+        let hub = HostGuardHub::new(key.clone(), 4);
+        let guard = start_host_mc_guard(1, Arc::clone(&hub)).await.unwrap();
+
+        let guest_ip = Ipv4Addr::new(10, 144, 144, 5);
+        let peer_notify = Arc::new(Notify::new());
+        let peer_removed = Arc::new(AtomicU64::new(0));
+        let monitor = spawn_guest_room_monitor(
+            guard.guard_port,
+            guest_ip,
+            key,
+            None,
+            peer_notify,
+            peer_removed,
+            GuestMonitorConfig {
+                initial_delay: Duration::from_millis(20),
+                heartbeat_interval: Duration::from_millis(200),
+                heartbeat_timeout: Duration::from_secs(1),
+                reconnect_interval: Duration::from_millis(100),
+                host_offline_threshold: Duration::from_secs(3),
+                peer_removed_offline_threshold: Duration::from_secs(1),
+                initial_connect_grace: Duration::from_secs(3),
+                signaling_check_cooldown: Duration::from_secs(1),
+            },
+        );
+
+        // 等待访客控制信道上线（房主侧可观测到在线访客）
+        let mut online = false;
+        for _ in 0..30 {
+            if hub
+                .snapshot()
+                .connected_peers
+                .iter()
+                .any(|p| p.guest_ip == guest_ip)
+            {
+                online = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(online, "访客应通过 HMC1 控制信道在房主侧自动签到上线");
+
+        // 房主主动关闭房间并广播关闭通知
+        let mut disconnect_rx = monitor.disconnect_receiver();
+        hub.notify_room_closed("房主已关闭房间");
+        hub.wait_ctrl_clients_drained(Duration::from_millis(400))
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(1), disconnect_rx.changed())
+            .await
+            .expect("访客应在 1 秒内收到房主关房通知")
+            .unwrap();
+        assert_eq!(
+            disconnect_rx.borrow().clone(),
+            Some(GuestDisconnectReason::HostClosed("房主已关闭房间".into()))
+        );
+
+        monitor.stop();
+        guard.stop();
+    }
+
+    #[tokio::test]
+    async fn host_crash_detected_by_guest_heartbeat_timeout() {
+        let guest_ip = Ipv4Addr::new(10, 144, 144, 6);
+        let key = b"ctrl-crash-room-key".to_vec();
+
+        // 模拟房主接受 HMC1 握手回复一次 PONG 后进程异常崩溃（无 ROOM_CLOSED 帧直接断连且不再监听）
+        let crash_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let crash_port = crash_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = crash_listener.accept().await {
+                let mut hdr = [0u8; HMC_CTRL_HEADER_LEN];
+                if s.read_exact(&mut hdr).await.is_ok() && read_ctrl_frame(&mut s).await.is_ok() {
+                    let _ = write_ctrl_frame(&mut s, CTRL_OP_PONG, &[]).await;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+            }
+        });
+
+        let peer_notify = Arc::new(Notify::new());
+        let peer_removed = Arc::new(AtomicU64::new(0));
+        let monitor = spawn_guest_room_monitor(
+            crash_port,
+            guest_ip,
+            key,
+            None,
+            Arc::clone(&peer_notify),
+            Arc::clone(&peer_removed),
+            GuestMonitorConfig {
+                initial_delay: Duration::from_millis(10),
+                heartbeat_interval: Duration::from_millis(100),
+                heartbeat_timeout: Duration::from_millis(200),
+                reconnect_interval: Duration::from_millis(60),
+                host_offline_threshold: Duration::from_millis(450),
+                peer_removed_offline_threshold: Duration::from_millis(150),
+                initial_connect_grace: Duration::from_secs(2),
+                signaling_check_cooldown: Duration::from_secs(1),
+            },
+        );
+        let mut rx = monitor.disconnect_receiver();
+
+        // 模拟 EasyTier 随后上报虚拟局域网节点离线事件，加速访客检出房主掉线
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            peer_removed.fetch_add(1, Ordering::Relaxed);
+            peer_notify.notify_waiters();
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("房主异常崩溃后，访客应在超时后自动检出离线")
+            .unwrap();
+        assert!(matches!(
+            rx.borrow().clone(),
+            Some(GuestDisconnectReason::HostOffline(_))
+        ));
+        monitor.stop();
+    }
+
+    #[tokio::test]
+    async fn guest_exits_when_signaling_reports_room_closed() {
+        // 启动一个轻量本地 HTTP 模拟信令服务，对 /status 返回 404 ROOM_NOT_FOUND
+        let mock_worker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let worker_port = mock_worker.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = mock_worker.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req).await;
+                let body = r#"{"error":"房间不存在或已关闭","code":"ROOM_NOT_FOUND"}"#;
+                let resp = format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // 预留一个无人监听的本地端口，确保访客隧道连接必然失败并触发信令状态确认
+        let unused_port = {
+            let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let signaling =
+            SignalingClient::new(Some(&format!("http://127.0.0.1:{worker_port}"))).unwrap();
+
+        let monitor = spawn_guest_room_monitor(
+            unused_port,
+            Ipv4Addr::new(10, 144, 144, 10),
+            b"signaling-closed-key".to_vec(),
+            Some((signaling, "ABC234".to_string())),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicU64::new(0)),
+            GuestMonitorConfig {
+                initial_delay: Duration::from_millis(10),
+                heartbeat_interval: Duration::from_millis(200),
+                heartbeat_timeout: Duration::from_millis(200),
+                reconnect_interval: Duration::from_millis(100),
+                host_offline_threshold: Duration::from_secs(10),
+                peer_removed_offline_threshold: Duration::from_secs(5),
+                initial_connect_grace: Duration::from_secs(10),
+                signaling_check_cooldown: Duration::from_millis(50),
+            },
+        );
+        let mut rx = monitor.disconnect_receiver();
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("信令返回 ROOM_NOT_FOUND 后访客应立即退出房间")
+            .unwrap();
+        assert_eq!(
+            rx.borrow().clone(),
+            Some(GuestDisconnectReason::HostClosed("房主已关闭房间".into()))
+        );
+        monitor.stop();
+    }
+
+    #[tokio::test]
+    async fn host_kick_notifies_guest_immediately() {
+        let key = b"ctrl-kick-room-key".to_vec();
+        let hub = HostGuardHub::new(key.clone(), 4);
+        let guard = start_host_mc_guard(1, Arc::clone(&hub)).await.unwrap();
+
+        let guest_ip = Ipv4Addr::new(10, 144, 144, 8);
+        let monitor = spawn_guest_room_monitor(
+            guard.guard_port,
+            guest_ip,
+            key,
+            None,
+            Arc::new(Notify::new()),
+            Arc::new(AtomicU64::new(0)),
+            GuestMonitorConfig {
+                initial_delay: Duration::from_millis(20),
+                heartbeat_interval: Duration::from_millis(200),
+                heartbeat_timeout: Duration::from_secs(1),
+                reconnect_interval: Duration::from_millis(100),
+                host_offline_threshold: Duration::from_secs(3),
+                peer_removed_offline_threshold: Duration::from_secs(1),
+                initial_connect_grace: Duration::from_secs(3),
+                signaling_check_cooldown: Duration::from_secs(1),
+            },
+        );
+
+        for _ in 0..30 {
+            if hub
+                .snapshot()
+                .connected_peers
+                .iter()
+                .any(|p| p.guest_ip == guest_ip)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            hub.snapshot()
+                .connected_peers
+                .iter()
+                .any(|p| p.guest_ip == guest_ip)
+        );
+
+        let mut rx = monitor.disconnect_receiver();
+        hub.kick_and_ban(guest_ip);
+
+        tokio::time::timeout(Duration::from_secs(1), rx.changed())
+            .await
+            .expect("访客被踢后应立即收到通知")
+            .unwrap();
+        assert!(matches!(
+            rx.borrow().clone(),
+            Some(GuestDisconnectReason::Kicked(_))
+        ));
+
+        monitor.stop();
+        guard.stop();
     }
 }

@@ -6,6 +6,7 @@ use serde::Deserialize;
 use tracing::{debug, info};
 
 use crate::download::source::DownloadSource;
+use crate::download::{BytesDownloadRequest, DownloadEngine, SourceStrategy, write_file_atomic};
 use crate::error::{CoreError, Result};
 use crate::loader::LoaderVersionOption;
 
@@ -55,14 +56,15 @@ pub async fn write_fabric_version_json(
     let official_url = format!(
         "{FABRIC_META_ORIGIN}/v2/versions/loader/{mc_version}/{loader_version}/profile/json"
     );
-    let url = source.rewrite_url(&official_url);
 
-    let resp = match client.get(&url).send().await {
-        Ok(r) if r.status().is_success() => r,
-        _ => client.get(&official_url).send().await?.error_for_status()?,
-    };
-
-    let mut json_val: serde_json::Value = resp.json().await?;
+    let engine = DownloadEngine::with_client(client.clone());
+    let req = BytesDownloadRequest::new(
+        format!("fabric/{mc_version}-{loader_version}.json"),
+        SourceStrategy::from_download_source(source, &official_url),
+        8 * 1024 * 1024,
+    );
+    let raw_bytes = engine.download_bytes(&req, None).await?;
+    let mut json_val: serde_json::Value = serde_json::from_slice(&raw_bytes)?;
     let obj = json_val
         .as_object_mut()
         .ok_or_else(|| CoreError::Loader("Fabric Profile JSON 根结构无效".to_string()))?;
@@ -89,9 +91,9 @@ pub async fn write_fabric_version_json(
     );
 
     let version_dir = mc_dir.join("versions").join(instance_name);
-    tokio::fs::create_dir_all(&version_dir).await?;
     let dest = version_dir.join(format!("{instance_name}.json"));
-    tokio::fs::write(&dest, serde_json::to_string_pretty(&json_val)?).await?;
+    let pretty = serde_json::to_string_pretty(&json_val)?;
+    write_file_atomic(&dest, pretty.as_bytes()).await?;
 
     info!(
         instance = instance_name,

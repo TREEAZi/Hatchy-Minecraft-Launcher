@@ -8,18 +8,21 @@
 //! - 切换左侧子菜单时在事件回调中按需重建目标子页并丢弃旧子页态，绝不在 `render()` 中创建实体，
 //!   也绝不在视图结构体中持有任何后台异步 `Task`。
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight,
     Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled, Subscription, UniformListScrollHandle,
-    Window, div, prelude::FluentBuilder as _, px, relative, uniform_list,
+    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, relative, uniform_list,
 };
 use hatchy_core::download::DownloadSource as _;
 use hatchy_core::meta::{VersionSummary, VersionType};
@@ -27,7 +30,13 @@ use hatchy_core::multiplayer::{
     ExtraPortProtocol, ExtraPortSpec, MAX_EXTRA_PORTS, format_room_code_display,
     validate_extra_ports,
 };
-use hatchy_core::server::{self, Core, CoreCategory, Instance, Settings, properties};
+use hatchy_core::server::{
+    self, Core, CoreCategory, Instance, Settings,
+    properties::{
+        self, ADVANCED_CATEGORY_ID, PropertySchemaEntry, PropertyValueKind, PropertyVersionState,
+        ServerPropertiesCatalog,
+    },
+};
 
 use crate::components::motion::{
     SegmentedItem, SegmentedStyle, animated_chevron, animated_ratio, animated_switch_pill,
@@ -179,17 +188,67 @@ struct SettingsSubState {
     args: Entity<TextareaState>,
 }
 
+/// `server.properties` 自动保存状态指示。
+#[derive(Clone, PartialEq, Eq)]
+enum PropAutoSaveStatus {
+    /// 已与磁盘同步
+    Saved,
+    /// 等待防抖或正在落盘
+    Saving,
+    /// 部分字段格式不合法（已跳过无效项写入，合法项已落盘）
+    ValidationBlocked(usize),
+    /// 磁盘写入失败
+    Failed(String),
+}
+
 struct PropertiesSubState {
     sub_id: u64,
     scroll_handle: ScrollHandle,
-    fields: Vec<Entity<InputState>>,
+    /// 当前服务器实例目录
+    instance_path: PathBuf,
+    /// 当前生效的动态元数据 Schema（内嵌基准 + 远程热更新 + 用户覆盖）
+    catalog: Arc<ServerPropertiesCatalog>,
+    /// 顶部搜索/筛选输入框（按中文名、key 或说明模糊匹配）
+    search: Entity<InputState>,
+    /// 顶部快速分类筛选（`None` 为全部分组，值为 `CategoryMeta.id`）
+    category_filter: Option<String>,
+    /// 是否显示全版本配置项（关闭时按当前服务器 MC 版本智能隐藏未引入或未残留的废弃项）
+    show_all_versions: bool,
+    /// 磁盘 `server.properties` 中实际已存在的键集合（已存在键即使版本不匹配也必展示）
+    present_in_file: HashSet<String>,
+    /// 布尔字段实时状态（key -> bool）
+    bool_values: HashMap<String, bool>,
+    /// 枚举字段下拉选择框实体（key -> SelectState）
+    enum_selects: HashMap<String, Entity<SelectState<SearchableVec<SharedString>>>>,
+    /// 枚举字段选项映射表（key -> Vec<(写入原值, 展示文案)>）
+    enum_options: HashMap<String, Vec<(String, SharedString)>>,
+    /// 枚举字段当前原始值（key -> 写入原值）
+    enum_values: HashMap<String, String>,
+    /// 整数 / 字符串 / 未知自定义字段输入框（key -> InputState）
+    text_inputs: HashMap<String, Entity<InputState>>,
+    /// 原文件中存在但不在 Schema 中的未知/自定义键名（按文件原顺序）
+    unknown_keys: Vec<String>,
+    /// 最近一次已同步到磁盘（或初始加载）的键值快照
+    committed_values: BTreeMap<String, String>,
+    /// 待落盘的修改键集合
+    dirty_keys: HashSet<String>,
+    /// 字段级内联校验错误提示（key -> 中文错误信息）
+    field_errors: HashMap<String, String>,
+    /// 程序批量更新控件时屏蔽事件回调，防止触发多余防抖保存
+    suppress_change: bool,
+    /// 文本/数字输入防抖保存定时任务（随新输入覆盖或子页销毁自动取消）
+    debounce_task: Option<Task<()>>,
+    /// 顶部轻量保存状态指示
+    save_status: PropAutoSaveStatus,
+    /// 源码编辑器状态
     raw: Entity<TextareaState>,
+    /// 最近一次与磁盘同步的 `server.properties` 原文
     source: String,
+    /// 是否处于源码视图模式
     raw_mode: bool,
-    et_password: Entity<InputState>,
-    et_extra_port_input: Entity<InputState>,
-    et_extra_port_proto: ExtraPortProtocol,
-    et_extra_ports: Vec<ExtraPortSpec>,
+    /// 源码编辑器是否有未落盘修改
+    raw_dirty: bool,
+    _subs: Vec<Subscription>,
 }
 
 struct FilesSubState {
@@ -204,6 +263,11 @@ struct FilesSubState {
 struct RoomSubState {
     sub_id: u64,
     scroll_handle: ScrollHandle,
+    /// EasyTier 联机密码与附加端口编辑态（未开启联机时在联机页直接配置，开启后切换展示房间码）
+    et_password: Entity<InputState>,
+    et_extra_port_input: Entity<InputState>,
+    et_extra_port_proto: ExtraPortProtocol,
+    et_extra_ports: Vec<ExtraPortSpec>,
 }
 
 /// 开服工作区当前唯一激活子页的局部视图状态枚举。
@@ -213,7 +277,7 @@ enum ActiveServerSubPage {
     Directory(DirectorySubState),
     Console(ConsoleSubState),
     Settings(SettingsSubState),
-    Properties(PropertiesSubState),
+    Properties(Box<PropertiesSubState>),
     Files(FilesSubState),
     Room(RoomSubState),
 }
@@ -416,8 +480,9 @@ impl ServersWorkspacePage {
     fn make_input(
         window: &mut Window,
         cx: &mut Context<Self>,
-        hint: &'static str,
+        hint: impl Into<SharedString>,
     ) -> Entity<InputState> {
+        let hint = hint.into();
         cx.new(|cx| InputState::new(window, cx).placeholder(hint))
     }
 
@@ -595,47 +660,217 @@ impl ServersWorkspacePage {
     }
 
     fn build_properties_sub(
+        &self,
         inst: &Instance,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<PropertiesSubState> {
+        let catalog = self.servers.read(cx).properties_catalog.clone();
         let source = properties::read(&inst.path)?;
-        let raw = cx.new(|cx| TextareaState::new(window, cx).rows(18));
-        raw.update(cx, |input, cx| input.set_value(source.clone(), window, cx));
+        let parsed = properties::parse_all(&source);
+        let present_in_file: HashSet<String> = parsed.keys().cloned().collect();
+        let unknown_keys = catalog.extract_unknown_keys(&source);
 
-        let fields: Vec<Entity<InputState>> = properties::FIELDS
-            .iter()
-            .map(|f| Self::make_input(window, cx, f.1))
-            .collect();
-        for (field, value) in fields.iter().zip(properties::values(&source)) {
-            set_input(field, value, window, cx);
-        }
-
-        let et_password = cx.new(|cx| {
-            let mut s =
-                InputState::new(window, cx).placeholder("留空则公开加入，填写后好友需输入密码");
-            s.set_masked(true, window, cx);
-            s
-        });
-        set_input(
-            &et_password,
-            inst.settings.easytier_password.as_deref().unwrap_or(""),
+        let mut subs = Vec::new();
+        let search = Self::make_input(
             window,
             cx,
+            "搜索配置项（中文名、键名如 view-distance 或说明）...",
         );
-        let et_extra_port_input = Self::make_input(window, cx, "端口号（1024~65535，如 24454）");
+        subs.push(cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
+
+        let raw = cx.new(|cx| TextareaState::new(window, cx));
+        raw.update(cx, |input, cx| input.set_value(source.clone(), window, cx));
+        subs.push(
+            cx.subscribe(&raw, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => this.on_raw_properties_changed(cx),
+                InputEvent::Blur => this.flush_properties_save(cx),
+                _ => {}
+            }),
+        );
+
+        let mut bool_values = HashMap::new();
+        let mut enum_selects = HashMap::new();
+        let mut enum_options: HashMap<String, Vec<(String, SharedString)>> = HashMap::new();
+        let mut enum_values = HashMap::new();
+        let mut text_inputs = HashMap::new();
+        let mut committed_values = BTreeMap::new();
+
+        // 1. 按动态 Schema 构造全部配置控件并绑定事件
+        for schema in &catalog.properties {
+            let key = schema.key.clone();
+            let cur_val = parsed
+                .get(&schema.key)
+                .cloned()
+                .unwrap_or_else(|| schema.default.clone());
+            committed_values.insert(key.clone(), cur_val.clone());
+
+            match &schema.value_type {
+                PropertyValueKind::Bool => {
+                    bool_values.insert(key, cur_val.trim().eq_ignore_ascii_case("true"));
+                }
+                PropertyValueKind::Enum { options, .. } => {
+                    let normalized = properties::normalize_legacy_enum_value(&schema.key, &cur_val);
+                    let mut pairs: Vec<(String, SharedString)> = options
+                        .iter()
+                        .map(|opt| {
+                            (
+                                opt.value.clone(),
+                                SharedString::from(format!("{} ({})", opt.label, opt.value)),
+                            )
+                        })
+                        .collect();
+                    if !pairs.iter().any(|(v, _)| v == &normalized) && !normalized.is_empty() {
+                        pairs.push((
+                            normalized.clone(),
+                            SharedString::from(format!("自定义 ({normalized})")),
+                        ));
+                    }
+                    let selected_label = pairs
+                        .iter()
+                        .find(|(v, _)| v == &normalized)
+                        .or_else(|| pairs.first())
+                        .map(|(_, lbl)| lbl.clone())
+                        .unwrap_or_default();
+                    let items: Vec<SharedString> =
+                        pairs.iter().map(|(_, lbl)| lbl.clone()).collect();
+                    let sel = cx.new(|cx| {
+                        let mut state =
+                            SelectState::new(SearchableVec::new(items), None, window, cx)
+                                .searchable(pairs.len() > 5);
+                        if !selected_label.is_empty() {
+                            state.set_selected_value(&selected_label, window, cx);
+                        }
+                        state
+                    });
+                    let key_for_sub = key.clone();
+                    subs.push(cx.subscribe(
+                        &sel,
+                        move |this, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                            let SelectEvent::Confirm(opt_label) = event;
+                            if let Some(chosen_label) = opt_label {
+                                this.on_enum_property_selected(&key_for_sub, chosen_label, cx);
+                            }
+                        },
+                    ));
+                    enum_values.insert(key.clone(), normalized);
+                    enum_options.insert(key.clone(), pairs);
+                    enum_selects.insert(key, sel);
+                }
+                PropertyValueKind::Int { min, max, .. } => {
+                    let placeholder = format!("默认 {}（范围 {min}~{max}）", schema.default);
+                    let input = Self::make_input(window, cx, placeholder);
+                    set_input(&input, cur_val, window, cx);
+                    let key_for_sub = key.clone();
+                    subs.push(
+                        cx.subscribe(&input, move |this, entity, event: &InputEvent, cx| {
+                            let val = entity.read(cx).value().to_string();
+                            match event {
+                                InputEvent::Change => {
+                                    this.on_text_property_changed(&key_for_sub, val, cx);
+                                }
+                                InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                                    this.on_text_property_commit_now(&key_for_sub, val, cx);
+                                }
+                                _ => {}
+                            }
+                        }),
+                    );
+                    text_inputs.insert(key, input);
+                }
+                PropertyValueKind::String { secret } => {
+                    let placeholder = if schema.default.is_empty() {
+                        if *secret {
+                            "留空未设置（已启用掩码保护）".to_string()
+                        } else {
+                            "留空表示未设置".to_string()
+                        }
+                    } else {
+                        format!("默认 {}", schema.default)
+                    };
+                    let is_secret = *secret;
+                    let input = cx.new(|cx| {
+                        let mut s = InputState::new(window, cx).placeholder(placeholder);
+                        if is_secret {
+                            s.set_masked(true, window, cx);
+                        }
+                        s
+                    });
+                    set_input(&input, cur_val, window, cx);
+                    let key_for_sub = key.clone();
+                    subs.push(
+                        cx.subscribe(&input, move |this, entity, event: &InputEvent, cx| {
+                            let val = entity.read(cx).value().to_string();
+                            match event {
+                                InputEvent::Change => {
+                                    this.on_text_property_changed(&key_for_sub, val, cx);
+                                }
+                                InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                                    this.on_text_property_commit_now(&key_for_sub, val, cx);
+                                }
+                                _ => {}
+                            }
+                        }),
+                    );
+                    text_inputs.insert(key, input);
+                }
+            }
+        }
+
+        // 2. 为文件中不在 Schema 内的未知/自定义键创建通用文本输入控件（无损兜底）
+        for key in &unknown_keys {
+            let cur_val = parsed.get(key).cloned().unwrap_or_default();
+            committed_values.insert(key.clone(), cur_val.clone());
+            let input = Self::make_input(window, cx, format!("自定义项 {key}"));
+            set_input(&input, cur_val, window, cx);
+            let key_for_sub = key.clone();
+            subs.push(
+                cx.subscribe(&input, move |this, entity, event: &InputEvent, cx| {
+                    let val = entity.read(cx).value().to_string();
+                    match event {
+                        InputEvent::Change => {
+                            this.on_text_property_changed(&key_for_sub, val, cx);
+                        }
+                        InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                            this.on_text_property_commit_now(&key_for_sub, val, cx);
+                        }
+                        _ => {}
+                    }
+                }),
+            );
+            text_inputs.insert(key.clone(), input);
+        }
 
         Ok(PropertiesSubState {
             sub_id: next_page_instance_id(),
             scroll_handle: ScrollHandle::new(),
-            fields,
+            instance_path: inst.path.clone(),
+            catalog,
+            search,
+            category_filter: None,
+            show_all_versions: false,
+            present_in_file,
+            bool_values,
+            enum_selects,
+            enum_options,
+            enum_values,
+            text_inputs,
+            unknown_keys,
+            committed_values,
+            dirty_keys: HashSet::new(),
+            field_errors: HashMap::new(),
+            suppress_change: false,
+            debounce_task: None,
+            save_status: PropAutoSaveStatus::Saved,
             raw,
             source,
             raw_mode: false,
-            et_password,
-            et_extra_port_input,
-            et_extra_port_proto: ExtraPortProtocol::Udp,
-            et_extra_ports: inst.settings.easytier_extra_ports.clone(),
+            raw_dirty: false,
+            _subs: subs,
         })
     }
 
@@ -655,10 +890,31 @@ impl ServersWorkspacePage {
         }
     }
 
-    fn build_room_sub() -> RoomSubState {
+    fn build_room_sub(
+        inst: &Instance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> RoomSubState {
+        let et_password = cx.new(|cx| {
+            let mut s =
+                InputState::new(window, cx).placeholder("留空则公开加入，填写后好友需输入密码");
+            s.set_masked(true, window, cx);
+            s
+        });
+        set_input(
+            &et_password,
+            inst.settings.easytier_password.as_deref().unwrap_or(""),
+            window,
+            cx,
+        );
+        let et_extra_port_input = Self::make_input(window, cx, "端口号（1024~65535，如 24454）");
         RoomSubState {
             sub_id: next_page_instance_id(),
             scroll_handle: ScrollHandle::new(),
+            et_password,
+            et_extra_port_input,
+            et_extra_port_proto: ExtraPortProtocol::Udp,
+            et_extra_ports: inst.settings.easytier_extra_ports.clone(),
         }
     }
 
@@ -726,6 +982,10 @@ impl ServersWorkspacePage {
         if self.active_subpage.kind() == page {
             return;
         }
+        // 离开服务器配置页前，先把防抖队列中尚未落盘的合法配置立即写入磁盘
+        if matches!(self.active_subpage, ActiveServerSubPage::Properties(_)) {
+            self.flush_properties_save(cx);
+        }
         self.clear_server_error(cx);
         match page {
             Page::List => {
@@ -766,9 +1026,9 @@ impl ServersWorkspacePage {
             }
             Page::Properties => {
                 if let Some(inst) = self.current_instance(cx) {
-                    match Self::build_properties_sub(&inst, window, cx) {
+                    match self.build_properties_sub(&inst, window, cx) {
                         Ok(sub) => {
-                            self.active_subpage = ActiveServerSubPage::Properties(sub);
+                            self.active_subpage = ActiveServerSubPage::Properties(Box::new(sub));
                         }
                         Err(e) => {
                             self.set_server_error(format!("{e:#}"), cx);
@@ -792,8 +1052,9 @@ impl ServersWorkspacePage {
                 }
             }
             Page::Room => {
-                if self.current_instance(cx).is_some() {
-                    self.active_subpage = ActiveServerSubPage::Room(Self::build_room_sub());
+                if let Some(inst) = self.current_instance(cx) {
+                    self.active_subpage =
+                        ActiveServerSubPage::Room(Self::build_room_sub(&inst, window, cx));
                 } else {
                     self.selected = None;
                     self.active_subpage =
@@ -811,6 +1072,9 @@ impl ServersWorkspacePage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        if matches!(self.active_subpage, ActiveServerSubPage::Properties(_)) {
+            self.flush_properties_save(cx);
+        }
         self.clear_server_error(cx);
         self.selected = Some(instance.path.clone());
         // 顺手统计一次该实例的模组与插件数量供侧边栏徽章显示
@@ -1108,14 +1372,14 @@ impl ServersWorkspacePage {
     }
 
     fn save_instance_easytier_settings(&self, path: &Path, cx: &mut Context<Self>) -> Result<()> {
-        let ActiveServerSubPage::Properties(props) = &self.active_subpage else {
+        let ActiveServerSubPage::Room(room_st) = &self.active_subpage else {
             return Ok(());
         };
         let password = {
-            let raw = props.et_password.read(cx).value().trim().to_owned();
+            let raw = room_st.et_password.read(cx).value().trim().to_owned();
             (!raw.is_empty()).then_some(raw)
         };
-        let extra_ports = props.et_extra_ports.clone();
+        let extra_ports = room_st.et_extra_ports.clone();
         validate_extra_ports(&extra_ports).map_err(|e| anyhow::anyhow!("{e}"))?;
 
         let inst = self
@@ -1135,25 +1399,491 @@ impl ServersWorkspacePage {
     }
 
     fn add_server_extra_port(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        let ActiveServerSubPage::Properties(props) = &mut self.active_subpage else {
+        let ActiveServerSubPage::Room(room_st) = &mut self.active_subpage else {
             return Ok(());
         };
         ensure!(
-            props.et_extra_ports.len() < MAX_EXTRA_PORTS,
+            room_st.et_extra_ports.len() < MAX_EXTRA_PORTS,
             "附加模组端口最多允许配置 {MAX_EXTRA_PORTS} 个"
         );
-        let raw = props.et_extra_port_input.read(cx).value().trim().to_owned();
+        let raw = room_st
+            .et_extra_port_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
         let port: u16 = raw.parse().context("请输入 1024~65535 之间的有效端口号")?;
         let spec = ExtraPortSpec {
-            protocol: props.et_extra_port_proto,
+            protocol: room_st.et_extra_port_proto,
             service_port: port,
         };
-        let mut next = props.et_extra_ports.clone();
+        let mut next = room_st.et_extra_ports.clone();
         next.push(spec);
         validate_extra_ports(&next).map_err(|e| anyhow::anyhow!("{e}"))?;
-        props.et_extra_ports = next;
-        let input = props.et_extra_port_input.clone();
+        room_st.et_extra_ports = next;
+        let input = room_st.et_extra_port_input.clone();
         set_input(&input, "", window, cx);
+        Ok(())
+    }
+
+    // ========================================================================
+    // server.properties 自动保存、校验与重置控制方法
+    // ========================================================================
+
+    /// 布尔开关变更：立即更新内存态并触发原子保存。
+    fn on_bool_property_toggled(&mut self, key: &str, cx: &mut Context<Self>) {
+        let ActiveServerSubPage::Properties(props) = &mut self.active_subpage else {
+            return;
+        };
+        let next = !props.bool_values.get(key).copied().unwrap_or(false);
+        props.bool_values.insert(key.to_string(), next);
+        props.dirty_keys.insert(key.to_string());
+        props.field_errors.remove(key);
+        self.flush_properties_save(cx);
+    }
+
+    /// 枚举下拉框确认变更：立即更新内存态并触发原子保存。
+    fn on_enum_property_selected(
+        &mut self,
+        key: &str,
+        chosen_label: &SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        let ActiveServerSubPage::Properties(props) = &mut self.active_subpage else {
+            return;
+        };
+        if props.suppress_change {
+            return;
+        }
+        let Some(raw_val) = props
+            .enum_options
+            .get(key)
+            .and_then(|pairs| pairs.iter().find(|(_, lbl)| lbl == chosen_label))
+            .map(|(v, _)| v.clone())
+        else {
+            return;
+        };
+        props.enum_values.insert(key.to_string(), raw_val);
+        props.dirty_keys.insert(key.to_string());
+        props.field_errors.remove(key);
+        self.flush_properties_save(cx);
+    }
+
+    /// 整数步进器按钮（`-` / `+`）点击：调整并钳位后立即保存。
+    fn on_int_property_step(
+        &mut self,
+        key: &str,
+        delta: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (input_entity, bounds_and_default) = {
+            let ActiveServerSubPage::Properties(props) = &self.active_subpage else {
+                return;
+            };
+            let Some(schema) = props.catalog.find(key) else {
+                return;
+            };
+            let PropertyValueKind::Int { min, max, .. } = schema.value_type else {
+                return;
+            };
+            (
+                props.text_inputs.get(key).cloned(),
+                (min, max, schema.default.clone()),
+            )
+        };
+        let Some(input) = input_entity else {
+            return;
+        };
+        let (min, max, default_val) = bounds_and_default;
+        let fallback = default_val.parse::<i64>().unwrap_or(min).clamp(min, max);
+        let cur = input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<i64>()
+            .unwrap_or(fallback);
+        let next = cur.saturating_add(delta).clamp(min, max).to_string();
+
+        if let ActiveServerSubPage::Properties(props) = &mut self.active_subpage {
+            props.suppress_change = true;
+        }
+        set_input(&input, next, window, cx);
+        if let ActiveServerSubPage::Properties(props) = &mut self.active_subpage {
+            props.suppress_change = false;
+            props.dirty_keys.insert(key.to_string());
+            props.field_errors.remove(key);
+        }
+        self.flush_properties_save(cx);
+    }
+
+    /// 文本/数字输入框内容变更：实时内联校验并启动 500ms 防抖保存。
+    fn on_text_property_changed(&mut self, key: &str, val: String, cx: &mut Context<Self>) {
+        let ActiveServerSubPage::Properties(props) = &mut self.active_subpage else {
+            return;
+        };
+        if props.suppress_change {
+            return;
+        }
+        props.dirty_keys.insert(key.to_string());
+        match props.catalog.validate_value(key, &val) {
+            Ok(()) => {
+                props.field_errors.remove(key);
+            }
+            Err(err) => {
+                props.field_errors.insert(key.to_string(), err);
+            }
+        }
+        props.save_status = PropAutoSaveStatus::Saving;
+        self.schedule_properties_autosave(cx);
+        cx.notify();
+    }
+
+    /// 文本/数字输入框失焦或回车：取消等待防抖并立即执行校验与落盘。
+    fn on_text_property_commit_now(&mut self, key: &str, val: String, cx: &mut Context<Self>) {
+        let should_flush = {
+            let ActiveServerSubPage::Properties(props) = &mut self.active_subpage else {
+                return;
+            };
+            if props.suppress_change {
+                return;
+            }
+            let changed = props.committed_values.get(key).map(String::as_str) != Some(val.as_str())
+                || props.dirty_keys.contains(key);
+            if changed {
+                props.dirty_keys.insert(key.to_string());
+            }
+            changed
+        };
+        if should_flush {
+            self.flush_properties_save(cx);
+        }
+    }
+
+    /// 源码编辑器内容变更：启动 500ms 防抖自动保存。
+    fn on_raw_properties_changed(&mut self, cx: &mut Context<Self>) {
+        let ActiveServerSubPage::Properties(props) = &mut self.active_subpage else {
+            return;
+        };
+        if props.suppress_change || !props.raw_mode {
+            return;
+        }
+        props.raw_dirty = true;
+        props.save_status = PropAutoSaveStatus::Saving;
+        self.schedule_properties_autosave(cx);
+        cx.notify();
+    }
+
+    /// 启动 500ms 防抖定时任务（新输入到来自动取消上一次定时任务）。
+    fn schedule_properties_autosave(&mut self, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                page.flush_properties_save(cx);
+            });
+        });
+        if let ActiveServerSubPage::Properties(props) = &mut self.active_subpage {
+            props.debounce_task = Some(task);
+        }
+    }
+
+    /// 立即校验并原子写入所有合法的待保存 `server.properties` 变更（跳过非法值，绝不破坏磁盘配置）。
+    fn flush_properties_save(&mut self, cx: &mut Context<Self>) {
+        let (inst_path, catalog, raw_mode, raw_dirty, raw_text, dirty_snapshot) = {
+            let ActiveServerSubPage::Properties(props) = &mut self.active_subpage else {
+                return;
+            };
+            props.debounce_task = None;
+            let mut snapshot: Vec<(String, String)> = Vec::new();
+            if !props.raw_mode {
+                let keys: Vec<String> = props.dirty_keys.iter().cloned().collect();
+                for k in keys {
+                    let val = if let Some(&b) = props.bool_values.get(&k) {
+                        if b {
+                            "true".to_string()
+                        } else {
+                            "false".to_string()
+                        }
+                    } else if let Some(v) = props.enum_values.get(&k) {
+                        v.clone()
+                    } else if let Some(input) = props.text_inputs.get(&k) {
+                        input.read(cx).value().to_string()
+                    } else {
+                        continue;
+                    };
+                    snapshot.push((k, val));
+                }
+            }
+            (
+                props.instance_path.clone(),
+                Arc::clone(&props.catalog),
+                props.raw_mode,
+                props.raw_dirty,
+                props.raw.read(cx).value().to_string(),
+                snapshot,
+            )
+        };
+
+        // 1. 源码视图模式：直接原子写回源码内容
+        if raw_mode {
+            if !raw_dirty {
+                if let ActiveServerSubPage::Properties(props) = &mut self.active_subpage {
+                    props.save_status = PropAutoSaveStatus::Saved;
+                }
+                cx.notify();
+                return;
+            }
+            match properties::save_atomic(&inst_path, &raw_text) {
+                Ok(()) => {
+                    let new_port = properties::value(&raw_text, "server-port")
+                        .filter(|p| !p.trim().is_empty())
+                        .unwrap_or_else(|| "25565".to_string());
+                    self.servers.update(cx, |srv, cx| {
+                        srv.update_cached_port(inst_path.clone(), new_port, cx);
+                    });
+                    if let ActiveServerSubPage::Properties(props) = &mut self.active_subpage {
+                        props.source = raw_text;
+                        props.raw_dirty = false;
+                        props.save_status = PropAutoSaveStatus::Saved;
+                    }
+                }
+                Err(e) => {
+                    if let ActiveServerSubPage::Properties(props) = &mut self.active_subpage {
+                        props.save_status = PropAutoSaveStatus::Failed(format!("{e:#}"));
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        // 2. 可视化模式：逐项校验，仅写入合法改动，拦截并保留非法项内联提示
+        let mut valid_changes: BTreeMap<String, String> = BTreeMap::new();
+        let mut invalid_map: HashMap<String, String> = HashMap::new();
+        for (k, raw_val) in dirty_snapshot {
+            let normalized_val = match catalog.find(&k).map(|s| &s.value_type) {
+                Some(PropertyValueKind::Int { .. }) => raw_val.trim().to_string(),
+                _ => raw_val,
+            };
+            match catalog.validate_value(&k, &normalized_val) {
+                Ok(()) => {
+                    valid_changes.insert(k, normalized_val);
+                }
+                Err(msg) => {
+                    invalid_map.insert(k, msg);
+                }
+            }
+        }
+
+        // 过滤掉与磁盘快照一致、实际无变化的键
+        let actual_changes: BTreeMap<String, String> = {
+            let ActiveServerSubPage::Properties(props) = &mut self.active_subpage else {
+                return;
+            };
+            for k in valid_changes.keys() {
+                props.field_errors.remove(k);
+            }
+            for (k, err) in &invalid_map {
+                props.field_errors.insert(k.clone(), err.clone());
+            }
+            valid_changes
+                .into_iter()
+                .filter(|(k, v)| {
+                    props.committed_values.get(k).map(String::as_str) != Some(v.as_str())
+                })
+                .collect()
+        };
+
+        let mut write_err: Option<String> = None;
+        if !actual_changes.is_empty() {
+            let base_raw = properties::read(&inst_path).unwrap_or_else(|_| {
+                if let ActiveServerSubPage::Properties(props) = &self.active_subpage {
+                    props.source.clone()
+                } else {
+                    String::new()
+                }
+            });
+            match catalog
+                .apply_changes(&base_raw, &actual_changes)
+                .and_then(|updated| properties::save_atomic(&inst_path, &updated).map(|()| updated))
+            {
+                Ok(updated) => {
+                    if let Some(port) = actual_changes.get("server-port") {
+                        self.servers.update(cx, |srv, cx| {
+                            srv.update_cached_port(inst_path.clone(), port.clone(), cx);
+                        });
+                    }
+                    if let ActiveServerSubPage::Properties(props) = &mut self.active_subpage {
+                        props.source = updated;
+                        for (k, v) in actual_changes {
+                            props.present_in_file.insert(k.clone());
+                            props.committed_values.insert(k.clone(), v);
+                            props.dirty_keys.remove(&k);
+                        }
+                    }
+                }
+                Err(e) => {
+                    write_err = Some(format!("{e:#}"));
+                }
+            }
+        } else if let ActiveServerSubPage::Properties(props) = &mut self.active_subpage {
+            let invalid_keys: HashSet<&String> = invalid_map.keys().collect();
+            props.dirty_keys.retain(|k| invalid_keys.contains(k));
+        }
+
+        if let ActiveServerSubPage::Properties(props) = &mut self.active_subpage {
+            props.save_status = if let Some(err) = write_err {
+                PropAutoSaveStatus::Failed(err)
+            } else if !props.field_errors.is_empty() {
+                PropAutoSaveStatus::ValidationBlocked(props.field_errors.len())
+            } else {
+                PropAutoSaveStatus::Saved
+            };
+        }
+        cx.notify();
+    }
+
+    /// 将当前服务器版本生效的 Schema 配置项恢复为默认值并立即自动保存（保留注释与未知/自定义字段）。
+    fn reset_properties_to_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let server_ver = self
+            .current_instance(cx)
+            .map(|i| i.settings.version)
+            .unwrap_or_default();
+        let (bool_updates, enum_updates, text_updates) = {
+            let ActiveServerSubPage::Properties(props) = &mut self.active_subpage else {
+                return;
+            };
+            props.suppress_change = true;
+            props.field_errors.clear();
+            let mut b_up = Vec::new();
+            let mut e_up = Vec::new();
+            let mut t_up = Vec::new();
+            for schema in &props.catalog.properties {
+                // 仅重置当前版本生效或原文件中已存在的键，避免把未引入/已废弃的新旧键强行写入文件
+                let in_file = props.present_in_file.contains(&schema.key);
+                if !in_file
+                    && !matches!(
+                        schema.version_state(&server_ver),
+                        PropertyVersionState::Active
+                    )
+                {
+                    continue;
+                }
+                let key = schema.key.clone();
+                let def = schema.default.clone();
+                match schema.value_type {
+                    PropertyValueKind::Bool => {
+                        b_up.push((key, def == "true"));
+                    }
+                    PropertyValueKind::Enum { .. } => {
+                        if let Some(sel) = props.enum_selects.get(&key).cloned()
+                            && let Some(lbl) = props
+                                .enum_options
+                                .get(&key)
+                                .and_then(|pairs| pairs.iter().find(|(v, _)| v == &def))
+                                .map(|(_, lbl)| lbl.clone())
+                        {
+                            e_up.push((key, def, sel, lbl));
+                        }
+                    }
+                    PropertyValueKind::Int { .. } | PropertyValueKind::String { .. } => {
+                        if let Some(input) = props.text_inputs.get(&key).cloned() {
+                            t_up.push((key, def, input));
+                        }
+                    }
+                }
+            }
+            (b_up, e_up, t_up)
+        };
+
+        for (_, _, sel, lbl) in &enum_updates {
+            sel.update(cx, |state, cx| {
+                state.set_selected_value(lbl, window, cx);
+            });
+        }
+        for (_, def, input) in &text_updates {
+            set_input(input, def.clone(), window, cx);
+        }
+
+        if let ActiveServerSubPage::Properties(props) = &mut self.active_subpage {
+            for (k, v) in bool_updates {
+                props.bool_values.insert(k.clone(), v);
+                props.dirty_keys.insert(k);
+            }
+            for (k, def, _, _) in enum_updates {
+                props.enum_values.insert(k.clone(), def);
+                props.dirty_keys.insert(k);
+            }
+            for (k, _, _) in text_updates {
+                props.dirty_keys.insert(k);
+            }
+            props.suppress_change = false;
+        }
+
+        self.flush_properties_save(cx);
+        if let ActiveServerSubPage::Properties(props) = &self.active_subpage
+            && props.raw_mode
+        {
+            let source = props.source.clone();
+            let raw = props.raw.clone();
+            if let ActiveServerSubPage::Properties(p) = &mut self.active_subpage {
+                p.suppress_change = true;
+            }
+            raw.update(cx, |ta, cx| ta.set_value(source, window, cx));
+            if let ActiveServerSubPage::Properties(p) = &mut self.active_subpage {
+                p.suppress_change = false;
+                p.raw_dirty = false;
+            }
+        }
+        self.show_toast("已恢复默认配置并自动保存", cx);
+    }
+
+    /// 在可视化配置与 `server.properties` 源码视图之间无缝切换（切换前自动落盘并重解析未知字段）。
+    fn toggle_properties_raw_mode(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.flush_properties_save(cx);
+        let (was_raw, inst_path, raw_entity, latest_source, prev_filter, prev_search, prev_all_ver) = {
+            let ActiveServerSubPage::Properties(props) = &self.active_subpage else {
+                return Ok(());
+            };
+            (
+                props.raw_mode,
+                props.instance_path.clone(),
+                props.raw.clone(),
+                props.source.clone(),
+                props.category_filter.clone(),
+                props.search.read(cx).value().to_string(),
+                props.show_all_versions,
+            )
+        };
+
+        if was_raw {
+            if let Some(inst) = self.servers.read(cx).instance_by_path(&inst_path).cloned() {
+                let mut rebuilt = self.build_properties_sub(&inst, window, cx)?;
+                rebuilt.category_filter = prev_filter;
+                rebuilt.show_all_versions = prev_all_ver;
+                if !prev_search.is_empty() {
+                    set_input(&rebuilt.search, prev_search, window, cx);
+                }
+                self.active_subpage = ActiveServerSubPage::Properties(Box::new(rebuilt));
+            }
+        } else {
+            if let ActiveServerSubPage::Properties(props) = &mut self.active_subpage {
+                props.suppress_change = true;
+            }
+            raw_entity.update(cx, |ta, cx| ta.set_value(latest_source, window, cx));
+            if let ActiveServerSubPage::Properties(props) = &mut self.active_subpage {
+                props.suppress_change = false;
+                props.raw_mode = true;
+                props.raw_dirty = false;
+            }
+        }
+        cx.notify();
         Ok(())
     }
 
@@ -1163,24 +1893,25 @@ impl ServersWorkspacePage {
         room_name: String,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let (password, extra_ports) = if self.selected.as_deref() == Some(path)
-            && let ActiveServerSubPage::Properties(props) = &self.active_subpage
+        // 若当前在「联机与房间码」页，先自动保存已编辑的 EasyTier 密码与附加端口配置
+        if self.selected.as_deref() == Some(path)
+            && matches!(self.active_subpage, ActiveServerSubPage::Room(_))
         {
-            let pw = props.et_password.read(cx).value().trim().to_owned();
-            let ports = props.et_extra_ports.clone();
-            validate_extra_ports(&ports).map_err(|e| anyhow::anyhow!("{e}"))?;
-            ((!pw.is_empty()).then_some(pw), ports)
-        } else if let Some(inst) = self.servers.read(cx).instance_by_path(path) {
-            (
-                inst.settings
-                    .easytier_password
-                    .clone()
-                    .filter(|s| !s.trim().is_empty()),
-                inst.settings.easytier_extra_ports.clone(),
-            )
-        } else {
-            (None, Vec::new())
-        };
+            self.save_instance_easytier_settings(path, cx)?;
+        }
+
+        let (password, extra_ports) =
+            if let Some(inst) = self.servers.read(cx).instance_by_path(path) {
+                (
+                    inst.settings
+                        .easytier_password
+                        .clone()
+                        .filter(|s| !s.trim().is_empty()),
+                    inst.settings.easytier_extra_ports.clone(),
+                )
+            } else {
+                (None, Vec::new())
+            };
 
         let (max_players, signaling_url, runtime_dir) = {
             let store = self.store.read(cx);
@@ -2112,7 +2843,7 @@ impl Render for ServersWorkspacePage {
                 .child(smooth_scroll_y(
                     ("server-room-scroll", st.sub_id),
                     &st.scroll_handle,
-                    room(self, cx, inst),
+                    room(self, st, cx, inst),
                 ))
                 .into_any_element(),
             _ => div().size_full().into_any_element(),
@@ -3556,8 +4287,44 @@ fn settings(
 }
 
 // ============================================================================
-// 七、实例子页 3：服务器配置（server.properties + EasyTier 密码与附加端口 + 右侧概览）
+// 七、实例子页 3：服务器配置（动态 Schema 驱动渲染 + 自动保存 + 版本感知 + 右侧概览）
 // ============================================================================
+
+/// 判断某条动态 Schema 配置项是否匹配当前搜索关键词（支持中文名、键名、中文说明与分组名）。
+fn schema_matches_query(
+    catalog: &ServerPropertiesCatalog,
+    schema: &PropertySchemaEntry,
+    query_lower: &str,
+) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    let cat_label = catalog
+        .categories
+        .iter()
+        .find(|m| m.id == schema.category)
+        .map(|m| m.label.as_str())
+        .unwrap_or(schema.category.as_str());
+    schema.key.to_ascii_lowercase().contains(query_lower)
+        || schema.label.to_lowercase().contains(query_lower)
+        || schema.description.to_lowercase().contains(query_lower)
+        || cat_label.to_lowercase().contains(query_lower)
+}
+
+/// 判断字段在当前 MC 版本下是否应显示（开启「全版本」或磁盘文件已存在该键时强制显示）。
+fn schema_version_visibility<'a>(
+    schema: &'a PropertySchemaEntry,
+    mc_version: &str,
+    show_all_versions: bool,
+    present_in_file: &HashSet<String>,
+) -> (bool, PropertyVersionState<'a>) {
+    let state = schema.version_state(mc_version);
+    if show_all_versions || present_in_file.contains(&schema.key) {
+        return (true, state);
+    }
+    let visible = matches!(state, PropertyVersionState::Active);
+    (visible, state)
+}
 
 fn properties_view(
     page: &ServersWorkspacePage,
@@ -3582,556 +4349,859 @@ fn properties_view(
             .unwrap_or_else(|| "未开启".to_string());
         (is_running, label, online, room_str, room_opt.is_some())
     };
-    let path_save = inst.path.clone();
-    let path_et_save = inst.path.clone();
     let path_open = inst.path.clone();
+    let mc_version = inst.settings.version.as_str();
+    let query_raw = st.search.read(cx).value().trim().to_string();
+    let query_lower = query_raw.to_lowercase();
 
-    // EasyTier 密码与附加端口配置卡片（无论可视化还是源码模式均可管理）
-    let easytier_config_card = {
-        let can_add = st.et_extra_ports.len() < MAX_EXTRA_PORTS;
-        let proto = st.et_extra_port_proto;
-        let extra_ports = st.et_extra_ports.clone();
+    // 顶部轻量自动保存状态徽章
+    let save_status_badge = match &st.save_status {
+        PropAutoSaveStatus::Saved => div()
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(999.))
+            .bg(c.mint_soft)
+            .border_1()
+            .border_color(c.mint.opacity(0.45))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c.mint)
+            .child(Icon::new(IconName::Check).xsmall())
+            .child("已自动保存"),
+        PropAutoSaveStatus::Saving => div()
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(999.))
+            .bg(c.accent_soft)
+            .border_1()
+            .border_color(c.accent.opacity(0.5))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c.accent_fg)
+            .child("保存中..."),
+        PropAutoSaveStatus::ValidationBlocked(count) => div()
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(999.))
+            .bg(c.wattle.opacity(0.14))
+            .border_1()
+            .border_color(c.wattle)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c.wattle)
+            .child(format!("{count} 项格式有误，已跳过写入")),
+        PropAutoSaveStatus::Failed(err) => div()
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(999.))
+            .bg(c.wattle.opacity(0.14))
+            .border_1()
+            .border_color(c.wattle)
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c.wattle)
+            .child(format!("保存失败：{err}")),
+    };
 
-        card(&c)
-            .child(
+    // 顶部固定工具栏：搜索筛选 + 自动保存状态指示 + 全版本切换 + 恢复默认 + 源码切换 + 分类筛选胶囊
+    let mut category_pills = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.));
+    let matched_unknown_count = st
+        .unknown_keys
+        .iter()
+        .filter(|k| {
+            query_lower.is_empty()
+                || k.to_ascii_lowercase().contains(&query_lower)
+                || "自定义".contains(&query_lower)
+                || "未知".contains(&query_lower)
+        })
+        .count();
+    let total_matched_count: usize = st
+        .catalog
+        .properties
+        .iter()
+        .filter(|s| {
+            let (vis, _) =
+                schema_version_visibility(s, mc_version, st.show_all_versions, &st.present_in_file);
+            vis && schema_matches_query(&st.catalog, s, &query_lower)
+        })
+        .count()
+        + matched_unknown_count;
+
+    let all_active = st.category_filter.is_none();
+    category_pills = category_pills.child(
+        div()
+            .id("prop-cat-all")
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(999.))
+            .bg(if all_active { c.accent } else { c.sidebar })
+            .border_1()
+            .border_color(if all_active { c.accent } else { c.border })
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if all_active { c.accent_fg } else { c.muted })
+            .cursor_pointer()
+            .hover(|el| el.opacity(0.9))
+            .on_click(cx.listener(|p, _, _, cx| {
+                if let ActiveServerSubPage::Properties(props) = &mut p.active_subpage {
+                    props.category_filter = None;
+                    cx.notify();
+                }
+            }))
+            .child(format!("全部 ({total_matched_count})")),
+    );
+
+    for (idx, cat) in st.catalog.categories.iter().enumerate() {
+        let mut count = st
+            .catalog
+            .properties
+            .iter()
+            .filter(|s| {
+                if s.category != cat.id {
+                    return false;
+                }
+                let (vis, _) = schema_version_visibility(
+                    s,
+                    mc_version,
+                    st.show_all_versions,
+                    &st.present_in_file,
+                );
+                vis && schema_matches_query(&st.catalog, s, &query_lower)
+            })
+            .count();
+        if cat.id == ADVANCED_CATEGORY_ID {
+            count += matched_unknown_count;
+        }
+        let active = st.category_filter.as_deref() == Some(cat.id.as_str());
+        let cat_id_click = cat.id.clone();
+        category_pills = category_pills.child(
+            div()
+                .id(("prop-cat-tab", idx))
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(px(999.))
+                .bg(if active { c.accent } else { c.sidebar })
+                .border_1()
+                .border_color(if active { c.accent } else { c.border })
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if active { c.accent_fg } else { c.muted })
+                .cursor_pointer()
+                .hover(|el| el.opacity(0.9))
+                .on_click(cx.listener(move |p, _, _, cx| {
+                    if let ActiveServerSubPage::Properties(props) = &mut p.active_subpage {
+                        props.category_filter = Some(cat_id_click.clone());
+                        cx.notify();
+                    }
+                }))
+                .child(format!("{} ({count})", cat.label)),
+        );
+    }
+
+    let top_toolbar = div()
+        .flex_shrink_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .when(!st.raw_mode, |row| {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .child(Input::new(&st.search)),
+                    )
+                })
+                .when(st.raw_mode, |row| {
+                    row.child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.text)
+                            .child("server.properties 源码编辑（自动防抖保存）"),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(save_status_badge)
+                        .when(!st.raw_mode, |row| {
+                            row.child(action_btn(
+                                page,
+                                cx,
+                                "prop-toggle-all-ver",
+                                if st.show_all_versions {
+                                    "显示：全版本"
+                                } else {
+                                    "显示：适配当前版本"
+                                },
+                                None,
+                                if st.show_all_versions {
+                                    BtnVariant::OutlineAccent
+                                } else {
+                                    BtnVariant::Secondary
+                                },
+                                false,
+                                |p, _, cx| {
+                                    if let ActiveServerSubPage::Properties(props) =
+                                        &mut p.active_subpage
+                                    {
+                                        props.show_all_versions = !props.show_all_versions;
+                                        cx.notify();
+                                    }
+                                    Ok(())
+                                },
+                            ))
+                        })
+                        .child(action_btn(
+                            page,
+                            cx,
+                            "prop-reset-default",
+                            "恢复默认",
+                            Some(IconName::RefreshCw),
+                            BtnVariant::Secondary,
+                            false,
+                            |p, w, cx| {
+                                p.reset_properties_to_defaults(w, cx);
+                                Ok(())
+                            },
+                        ))
+                        .child(action_btn(
+                            page,
+                            cx,
+                            "prop-toggle-raw",
+                            if st.raw_mode {
+                                "返回可视化配置"
+                            } else {
+                                "</> 源码视图"
+                            },
+                            None,
+                            BtnVariant::Secondary,
+                            false,
+                            |p, w, cx| p.toggle_properties_raw_mode(w, cx),
+                        )),
+                ),
+        )
+        .when(!st.raw_mode, |bar| bar.child(category_pills))
+        .when(is_running, |bar| {
+            bar.child(
                 div()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(c.accent_soft)
+                    .border_1()
+                    .border_color(c.accent.opacity(0.45))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
                     .gap(px(8.))
+                    .text_size(px(12.))
+                    .text_color(c.text)
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(c.text)
-                                    .child("EasyTier 联机设置"),
-                            )
-                            .child(div().text_size(px(11.5)).text_color(c.muted).child(
-                                "设置当前服务器的联机房间密码与附加模组端口（下次开启联机生效）",
-                            )),
+                            .w(px(7.))
+                            .h(px(7.))
+                            .rounded(px(999.))
+                            .bg(c.accent)
+                            .flex_shrink_0(),
                     )
-                    .child(action_btn(
-                        page,
-                        cx,
-                        "prop-save-easytier-only",
-                        "保存联机配置",
-                        Some(IconName::Check),
-                        BtnVariant::OutlineAccent,
-                        false,
-                        move |p, _, cx| {
-                            p.save_instance_easytier_settings(&path_et_save, cx)?;
-                            p.show_toast("EasyTier 联机配置已保存", cx);
-                            Ok(())
-                        },
-                    )),
+                    .child("服务器正在运行中：配置修改会自动写入 server.properties，重启服务器后生效。"),
             )
-            .child(labeled_field(
-                "EasyTier 联机密码",
-                Some("可选 · 留空公开加入"),
-                &st.et_password,
-                &c,
-            ))
-            .child(div().w_full().h(px(1.)).bg(c.border))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c.text)
-                                    .child(format!(
-                                        "附加模组端口（{}/{MAX_EXTRA_PORTS}）",
-                                        extra_ports.len()
-                                    )),
-                            )
-                            .child(
-                                div().text_size(px(11.)).text_color(c.muted).child(
-                                    "用于语音等额外端口模组（如 24454/UDP），仅向进服访客放行",
-                                ),
-                            ),
-                    )
-                    .when(can_add, |el| {
-                        el.child(
+        });
+
+    // 左侧动态渲染区：
+    // - 源码模式：绝不包裹 smooth_scroll_y（避免 Capture 阶段拦截滚轮），让 Textarea 占满剩余高度原生滚动
+    // - 可视化模式：由外层 smooth_scroll_y 承接平滑滚动
+    let left_region: AnyElement =
+        if st.raw_mode {
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(
+                    card(&c)
+                        .flex_1()
+                        .min_h(px(0.))
+                        .w_full()
+                        .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
-                                .gap(px(6.))
+                                .justify_between()
+                                .gap(px(8.))
                                 .child(
                                     div()
-                                        .id("srv-et-proto-toggle")
-                                        .px(px(10.))
-                                        .py(px(6.))
-                                        .rounded(px(8.))
-                                        .bg(c.sidebar)
-                                        .border_1()
-                                        .border_color(c.border)
-                                        .text_size(px(12.))
+                                        .text_size(px(14.))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(c.text)
-                                        .cursor_pointer()
-                                        .hover(|st| st.bg(c.card_hover))
-                                        .on_click(cx.listener(|p, _, _, cx| {
-                                            if let ActiveServerSubPage::Properties(props) =
-                                                &mut p.active_subpage
-                                            {
-                                                props.et_extra_port_proto =
-                                                    match props.et_extra_port_proto {
-                                                        ExtraPortProtocol::Udp => {
-                                                            ExtraPortProtocol::Tcp
-                                                        }
-                                                        ExtraPortProtocol::Tcp => {
-                                                            ExtraPortProtocol::Udp
-                                                        }
-                                                    };
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(proto.as_str().to_uppercase()),
+                                        .child("server.properties 源码编辑器"),
+                                )
+                                .child(div().text_size(px(11.5)).text_color(c.muted).child(
+                                    "支持直接编辑与滚动查看原始键值对，停止输入后自动原子保存",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .w_full()
+                                .child(Textarea::new(&st.raw).h_full()),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            let mut container = div().w_full().flex().flex_col().gap(px(12.));
+            let mut rendered_any_group = false;
+
+            for cat in &st.catalog.categories {
+                if let Some(selected_cat) = st.category_filter.as_deref()
+                    && selected_cat != cat.id
+                {
+                    continue;
+                }
+
+                let matched_schemas: Vec<(&PropertySchemaEntry, PropertyVersionState)> = st
+                    .catalog
+                    .properties
+                    .iter()
+                    .filter_map(|s| {
+                        if s.category != cat.id {
+                            return None;
+                        }
+                        let (vis, ver_state) = schema_version_visibility(
+                            s,
+                            mc_version,
+                            st.show_all_versions,
+                            &st.present_in_file,
+                        );
+                        if vis && schema_matches_query(&st.catalog, s, &query_lower) {
+                            Some((s, ver_state))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+
+                let matched_unknowns: Vec<&String> = if cat.id == ADVANCED_CATEGORY_ID {
+                    st.unknown_keys
+                        .iter()
+                        .filter(|k| {
+                            query_lower.is_empty()
+                                || k.to_ascii_lowercase().contains(&query_lower)
+                                || "自定义".contains(&query_lower)
+                                || "未知".contains(&query_lower)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+                let item_count = matched_schemas.len() + matched_unknowns.len();
+                if item_count == 0 {
+                    continue;
+                }
+                rendered_any_group = true;
+
+                let mut group_card = card(&c).child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(c.text)
+                                        .child(cat.label.clone()),
                                 )
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .child(Input::new(&st.et_extra_port_input)),
-                                )
-                                .child(action_btn(
-                                    page,
-                                    cx,
-                                    "srv-et-add-port",
-                                    "添加端口",
-                                    None,
-                                    BtnVariant::Primary,
-                                    false,
-                                    |p, w, cx| p.add_server_extra_port(w, cx),
-                                )),
+                                        .text_size(px(11.5))
+                                        .text_color(c.muted)
+                                        .child(cat.description.clone()),
+                                ),
                         )
-                    })
-                    .when(!extra_ports.is_empty(), |el| {
-                        let mut tags = div().flex().flex_row().flex_wrap().gap(px(6.));
-                        for (idx, spec) in extra_ports.iter().enumerate() {
-                            let label = format!(
-                                "{}/{}",
-                                spec.service_port,
-                                spec.protocol.as_str().to_uppercase()
-                            );
-                            tags = tags.child(
-                                div()
-                                    .id(("srv-et-port-tag", idx))
-                                    .px(px(10.))
-                                    .py(px(4.))
-                                    .rounded(px(8.))
-                                    .bg(c.sidebar)
-                                    .border_1()
-                                    .border_color(c.border)
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(c.text)
-                                    .child(label)
-                                    .child(
-                                        div()
-                                            .id(("srv-et-port-rm", idx))
-                                            .cursor_pointer()
-                                            .text_color(c.wattle)
-                                            .on_click(cx.listener(move |p, _, _, cx| {
-                                                if let ActiveServerSubPage::Properties(props) =
-                                                    &mut p.active_subpage
-                                                    && idx < props.et_extra_ports.len()
-                                                {
-                                                    props.et_extra_ports.remove(idx);
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .child(Icon::new(IconName::X).xsmall()),
-                                    ),
-                            );
+                        .child(
+                            div()
+                                .px(px(8.))
+                                .py(px(2.5))
+                                .rounded(px(999.))
+                                .bg(c.sidebar)
+                                .border_1()
+                                .border_color(c.border)
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.muted)
+                                .child(format!("{item_count} 项")),
+                        ),
+                );
+
+                for (row_idx, (schema, ver_state)) in matched_schemas.iter().enumerate() {
+                    if row_idx > 0 {
+                        group_card =
+                            group_card.child(div().w_full().h(px(1.)).bg(c.border.opacity(0.6)));
+                    }
+                    let err_msg = st.field_errors.get(&schema.key).cloned();
+                    let control: AnyElement = match &schema.value_type {
+                        PropertyValueKind::Bool => {
+                            let checked = st.bool_values.get(&schema.key).copied().unwrap_or(false);
+                            let key_str = schema.key.clone();
+                            let pill_id = SharedString::from(format!("prop-bool-{}", schema.key));
+                            let on_toggle = cx.listener(move |p, _, _, cx| {
+                                p.on_bool_property_toggled(&key_str, cx);
+                            });
+                            animated_switch_pill(
+                                pill_id,
+                                checked,
+                                "已开启",
+                                "已关闭",
+                                &c,
+                                window,
+                                cx,
+                                on_toggle,
+                            )
+                            .into_any_element()
                         }
-                        el.child(tags)
-                    }),
-            )
-    };
-
-    // 左侧配置表单或源码视图
-    let left_panel = if st.raw_mode {
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(
-                card(&c)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
+                        PropertyValueKind::Enum { .. } => {
+                            if let Some(sel) = st.enum_selects.get(&schema.key) {
                                 div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(c.text)
-                                    .child("server.properties 源码编辑器"),
-                            )
-                            .child(
+                                    .w(px(220.))
+                                    .flex_shrink_0()
+                                    .child(Select::new(sel).small())
+                                    .into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }
+                        }
+                        PropertyValueKind::Int { min, max, step } => {
+                            let (min, max, step) = (*min, *max, *step);
+                            if let Some(input) = st.text_inputs.get(&schema.key) {
+                                let key_dec = schema.key.clone();
+                                let key_inc = schema.key.clone();
                                 div()
-                                    .text_size(px(11.5))
-                                    .text_color(c.muted)
-                                    .child("直接编辑原始键值对，保存后下次启动生效"),
-                            ),
-                    )
-                    .child(Textarea::new(&st.raw)),
-            )
-            .child(easytier_config_card)
-            .into_any_element()
-    } else {
-        // properties::FIELDS 顺序：
-        // 0: server-port, 1: max-players, 2: online-mode, 3: gamemode, 4: difficulty, 5: motd, 6: white-list
-        let port_field = &st.fields[0];
-        let max_players_field = &st.fields[1];
-        let online_field = &st.fields[2];
-        let gamemode_field = &st.fields[3];
-        let difficulty_field = &st.fields[4];
-        let motd_field = &st.fields[5];
-        let whitelist_field = &st.fields[6];
-
-        let online_checked = online_field.read(cx).value().trim() == "true";
-        let whitelist_checked = whitelist_field.read(cx).value().trim() == "true";
-        let online_f_click = online_field.clone();
-        let whitelist_f_click = whitelist_field.clone();
-
-        let on_toggle_online = cx.listener(move |_, _, w, cx| {
-            let next = if online_checked { "false" } else { "true" };
-            set_input(&online_f_click, next, w, cx);
-            cx.notify();
-        });
-        let online_switch = animated_switch_pill(
-            "prop-online-mode-switch",
-            online_checked,
-            "正版验证",
-            "离线允许",
-            &c,
-            window,
-            cx,
-            on_toggle_online,
-        );
-
-        let on_toggle_whitelist = cx.listener(move |_, _, w, cx| {
-            let next = if whitelist_checked { "false" } else { "true" };
-            set_input(&whitelist_f_click, next, w, cx);
-            cx.notify();
-        });
-        let whitelist_switch = animated_switch_pill(
-            "prop-whitelist-switch",
-            whitelist_checked,
-            "已启用",
-            "已关闭",
-            &c,
-            window,
-            cx,
-            on_toggle_whitelist,
-        );
-
-        let max_p_dec = max_players_field.clone();
-        let max_p_inc = max_players_field.clone();
-
-        let choice_row = |key: &'static str,
-                          field_ref: &Entity<InputState>,
-                          choices: &[(&'static str, &'static str)],
-                          cx: &mut Context<ServersWorkspacePage>| {
-            let current = field_ref.read(cx).value().to_string();
-            let mut row = div().flex().flex_row().flex_wrap().gap(px(6.));
-            for &(val, title) in choices {
-                let f = field_ref.clone();
-                let active = current == val;
-                row = row.child(action_btn(
-                    page,
-                    cx,
-                    format!("prop-{key}-{val}"),
-                    title,
-                    None,
-                    if active {
-                        BtnVariant::Primary
-                    } else {
-                        BtnVariant::Secondary
-                    },
-                    false,
-                    move |_, w, cx| {
-                        set_input(&f, val, w, cx);
-                        Ok(())
-                    },
-                ));
-            }
-            row
-        };
-
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            // 分组 1：网络与连接
-            .child(
-                card(&c)
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c.text)
-                            .child("网络与连接"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(12.))
-                            .child(
-                                div().flex_1().min_w(px(150.)).child(labeled_field(
-                                    "监听端口 (server-port)",
-                                    Some("默认 25565"),
-                                    port_field,
-                                    &c,
-                                )),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(180.))
+                                    .w(px(220.))
+                                    .flex_shrink_0()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(5.))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(c.text)
-                                            .child("最大玩家数 (max-players)"),
-                                    )
+                                    .gap(px(4.))
                                     .child(
                                         div()
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap(px(6.))
+                                            .gap(px(5.))
                                             .child(action_btn(
                                                 page,
                                                 cx,
-                                                "prop-maxp-dec",
+                                                format!("prop-dec-{}", schema.key),
                                                 "-",
                                                 None,
                                                 BtnVariant::Secondary,
                                                 false,
-                                                move |_, w, cx| {
-                                                    let cur: u32 = max_p_dec
-                                                        .read(cx)
-                                                        .value()
-                                                        .trim()
-                                                        .parse()
-                                                        .unwrap_or(20);
-                                                    let next = cur.saturating_sub(1).max(1);
-                                                    set_input(&max_p_dec, next.to_string(), w, cx);
+                                                move |p, w, cx| {
+                                                    p.on_int_property_step(&key_dec, -step, w, cx);
                                                     Ok(())
                                                 },
                                             ))
-                                            .child(div().flex_1().child(Input::new(max_players_field)))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .rounded(px(8.))
+                                                    .when(err_msg.is_some(), |el| {
+                                                        el.border_1().border_color(c.wattle)
+                                                    })
+                                                    .child(Input::new(input)),
+                                            )
                                             .child(action_btn(
                                                 page,
                                                 cx,
-                                                "prop-maxp-inc",
+                                                format!("prop-inc-{}", schema.key),
                                                 "+",
                                                 None,
                                                 BtnVariant::Secondary,
                                                 false,
-                                                move |_, w, cx| {
-                                                    let cur: u32 = max_p_inc
-                                                        .read(cx)
-                                                        .value()
-                                                        .trim()
-                                                        .parse()
-                                                        .unwrap_or(20);
-                                                    let next = cur.saturating_add(1).min(1000);
-                                                    set_input(&max_p_inc, next.to_string(), w, cx);
+                                                move |p, w, cx| {
+                                                    p.on_int_property_step(&key_inc, step, w, cx);
                                                     Ok(())
                                                 },
                                             )),
-                                    ),
+                                    )
+                                    .child(div().text_size(px(10.5)).text_color(c.muted).child(
+                                        format!("范围 {min}~{max} · 默认 {}", schema.default),
+                                    ))
+                                    .into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }
+                        }
+                        PropertyValueKind::String { .. } => {
+                            if let Some(input) = st.text_inputs.get(&schema.key) {
+                                div()
+                                    .w(px(260.))
+                                    .flex_shrink_0()
+                                    .rounded(px(8.))
+                                    .when(err_msg.is_some(), |el| {
+                                        el.border_1().border_color(c.wattle)
+                                    })
+                                    .child(Input::new(input))
+                                    .into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }
+                        }
+                    };
+
+                    let is_secret = matches!(
+                        schema.value_type,
+                        PropertyValueKind::String { secret: true }
+                    );
+                    let (version_badge, deprecation_hint): (Option<AnyElement>, Option<String>) =
+                        match ver_state {
+                            PropertyVersionState::Active => (None, None),
+                            PropertyVersionState::NotYetIntroduced(since) => (
+                                Some(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(5.))
+                                        .bg(c.accent_soft)
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c.accent_fg)
+                                        .child(format!("MC {since}+"))
+                                        .into_any_element(),
+                                ),
+                                None,
                             ),
-                    )
-                    .child(div().w_full().h(px(1.)).bg(c.border))
-                    .child(
+                            PropertyVersionState::Deprecated { removed_in, note } => (
+                                Some(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(5.))
+                                        .bg(c.wattle.opacity(0.14))
+                                        .border_1()
+                                        .border_color(c.wattle.opacity(0.5))
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c.wattle)
+                                        .child(format!("MC {removed_in} 已移除"))
+                                        .into_any_element(),
+                                ),
+                                note.map(str::to_owned),
+                            ),
+                        };
+
+                    group_card = group_card.child(
                         div()
+                            .w_full()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.))
+                            .flex_col()
+                            .gap(px(4.))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w(px(0.))
+                                    .w_full()
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.))
                                     .child(
                                         div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(c.text)
-                                            .child("正版验证 (online-mode)"),
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(c.text)
+                                                            .child(schema.label.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px(px(6.))
+                                                            .py(px(1.))
+                                                            .rounded(px(5.))
+                                                            .bg(c.sidebar)
+                                                            .border_1()
+                                                            .border_color(c.border)
+                                                            .text_size(px(10.5))
+                                                            .text_color(c.muted)
+                                                            .child(schema.key.clone()),
+                                                    )
+                                                    .when(is_secret, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .px(px(6.))
+                                                                .py(px(1.))
+                                                                .rounded(px(5.))
+                                                                .bg(c.wattle.opacity(0.12))
+                                                                .text_size(px(10.))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(c.wattle)
+                                                                .child("敏感"),
+                                                        )
+                                                    })
+                                                    .when_some(version_badge, |row, badge| {
+                                                        row.child(badge)
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(c.muted)
+                                                    .child(schema.description.clone()),
+                                            )
+                                            .when_some(deprecation_hint, |col, note| {
+                                                col.child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(c.wattle)
+                                                        .child(note),
+                                                )
+                                            }),
+                                    )
+                                    .child(control),
+                            )
+                            .when_some(err_msg, |row, msg| {
+                                row.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c.wattle)
+                                        .child(msg),
+                                )
+                            }),
+                    );
+                }
+
+                // 未知/自定义字段（兜底文本输入，归入「高级 / 其他」分组）
+                if !matched_unknowns.is_empty() {
+                    if !matched_schemas.is_empty() {
+                        group_card = group_card.child(div().w_full().h(px(1.)).bg(c.border));
+                    }
+                    group_card = group_card.child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.muted)
+                            .child("文件内额外自定义 / 核心扩展项（原样无损保留）"),
+                    );
+
+                    for (u_idx, key) in matched_unknowns.iter().enumerate() {
+                        if u_idx > 0 {
+                            group_card = group_card
+                                .child(div().w_full().h(px(1.)).bg(c.border.opacity(0.6)));
+                        }
+                        let err_msg = st.field_errors.get(key.as_str()).cloned();
+                        let Some(input) = st.text_inputs.get(key.as_str()) else {
+                            continue;
+                        };
+                        group_card = group_card.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(c.text)
+                                                            .child((*key).clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px(px(6.))
+                                                            .py(px(1.))
+                                                            .rounded(px(5.))
+                                                            .bg(c.accent_soft)
+                                                            .text_size(px(10.))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(c.accent_fg)
+                                                            .child("自定义项"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div().text_size(px(11.)).text_color(c.muted).child(
+                                                    "来自 server.properties 的非标准或新版本配置项",
+                                                ),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.))
-                                            .text_color(c.muted)
-                                            .child("若好友使用离线账号通过 EasyTier 联机，请关闭此项"),
+                                            .w(px(260.))
+                                            .flex_shrink_0()
+                                            .rounded(px(8.))
+                                            .when(err_msg.is_some(), |el| {
+                                                el.border_1().border_color(c.wattle)
+                                            })
+                                            .child(Input::new(input)),
                                     ),
                             )
-                            .child(online_switch),
-                    )
-                    .child(div().w_full().h(px(1.)).bg(c.border))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(c.text)
-                                            .child("白名单限制 (white-list)"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(c.muted)
-                                            .child("默认关闭；开启后仅白名单内玩家可进入服务器"),
-                                    ),
-                            )
-                            .child(whitelist_switch),
-                    ),
-            )
-            // 分组 2：EasyTier 联机安全与附加端口
-            .child(easytier_config_card)
-            // 分组 3：游戏规则与模式
-            .child(
+                            .when_some(err_msg, |row, msg| {
+                                row.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c.wattle)
+                                        .child(msg),
+                                )
+                            }),
+                    );
+                    }
+                }
+
+                container = container.child(group_card);
+            }
+
+            if !rendered_any_group {
+                let search_clear = st.search.clone();
+                container = container.child(
                 card(&c)
+                    .items_center()
+                    .py(px(28.))
+                    .gap(px(10.))
                     .child(
                         div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.text)
-                            .child("游戏规则与模式"),
+                            .child("未找到匹配的配置项"),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c.text)
-                                    .child("默认游戏模式 (gamemode)"),
-                            )
-                            .child(choice_row(
-                                "gamemode",
-                                gamemode_field,
-                                &[
-                                    ("survival", "生存"),
-                                    ("creative", "创造"),
-                                    ("adventure", "冒险"),
-                                    ("spectator", "旁观"),
-                                ],
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c.text)
-                                    .child("游戏难度 (difficulty)"),
-                            )
-                            .child(choice_row(
-                                "difficulty",
-                                difficulty_field,
-                                &[
-                                    ("peaceful", "和平"),
-                                    ("easy", "简单"),
-                                    ("normal", "普通"),
-                                    ("hard", "困难"),
-                                ],
-                                cx,
-                            )),
-                    ),
-            )
-            // 分组 4：服务器信息与标语
-            .child(
-                card(&c)
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(c.text)
-                            .child("服务器信息与标语"),
-                    )
-                    .child(labeled_field(
-                        "服务器标语 (motd)",
-                        Some("显示在多人游戏列表中的欢迎语"),
-                        motd_field,
-                        &c,
+                    .child(div().text_size(px(12.)).text_color(c.muted).child(
+                        "试试搜索英文键名（如 pvp、view-distance、motd），或切换「显示：全版本」",
+                    ))
+                    .child(action_btn(
+                        page,
+                        cx,
+                        "prop-clear-filter",
+                        "清空筛选",
+                        None,
+                        BtnVariant::Secondary,
+                        false,
+                        move |p, w, cx| {
+                            set_input(&search_clear, "", w, cx);
+                            if let ActiveServerSubPage::Properties(props) = &mut p.active_subpage {
+                                props.category_filter = None;
+                            }
+                            Ok(())
+                        },
                     )),
-            )
-            .into_any_element()
-    };
+            );
+            }
+
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .child(smooth_scroll_y(
+                    ("server-props-left-scroll", st.sub_id),
+                    &st.scroll_handle,
+                    container,
+                ))
+                .into_any_element()
+        };
 
     // 右侧「实例概览」常驻监控卡片
-    let cur_port = st.fields[0].read(cx).value().to_string();
-    let pw_status = if st.et_password.read(cx).value().trim().is_empty() {
+    let cur_port = st
+        .text_inputs
+        .get("server-port")
+        .map(|i| i.read(cx).value().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "25565".to_string());
+    let pw_status = if inst
+        .settings
+        .easytier_password
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
         "公开（无密码）"
     } else {
         "已设密码保护"
     };
-    let extra_port_summary = if st.et_extra_ports.is_empty() {
+    let extra_port_summary = if inst.settings.easytier_extra_ports.is_empty() {
         "无".to_string()
     } else {
-        st.et_extra_ports
+        inst.settings
+            .easytier_extra_ports
             .iter()
             .map(|p| format!("{}/{}", p.service_port, p.protocol.as_str().to_uppercase()))
             .collect::<Vec<_>>()
@@ -4208,6 +5278,19 @@ fn properties_view(
                         .child(action_btn(
                             page,
                             cx,
+                            "overview-to-room",
+                            "前往联机与房间码",
+                            Some(IconName::Zap),
+                            BtnVariant::Secondary,
+                            false,
+                            |p, w, cx| {
+                                p.navigate_server(Page::Room, w, cx);
+                                Ok(())
+                            },
+                        ))
+                        .child(action_btn(
+                            page,
+                            cx,
                             "overview-to-console",
                             "前往实时控制台",
                             Some(IconName::SquareTerminal),
@@ -4234,163 +5317,13 @@ fn properties_view(
                 ),
         );
 
-    // 底部固定操作栏
-    let footer_bar = div()
-        .flex_shrink_0()
-        .pt(px(10.))
-        .border_t_1()
-        .border_color(c.border)
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .child(action_btn(
-                    page,
-                    cx,
-                    "prop-save-btn",
-                    "保存全部配置（下次启动生效）",
-                    Some(IconName::Check),
-                    BtnVariant::Primary,
-                    is_running,
-                    move |p, w, cx| {
-                        ensure!(
-                            !p.servers
-                                .read(cx)
-                                .live
-                                .get(&path_save)
-                                .is_some_and(ServerLiveState::is_active),
-                            "请先停止服务器再保存 server.properties（EasyTier 配置可点击上方按钮单独保存）"
-                        );
-                        p.save_instance_easytier_settings(&path_save, cx)?;
-                        let (source, raw_mode, raw_entity, raw_text, field_vals) = {
-                            let ActiveServerSubPage::Properties(props) = &p.active_subpage else {
-                                return Ok(());
-                            };
-                            (
-                                props.source.clone(),
-                                props.raw_mode,
-                                props.raw.clone(),
-                                props.raw.read(cx).value().to_string(),
-                                props
-                                    .fields
-                                    .iter()
-                                    .map(|f| f.read(cx).value().to_string())
-                                    .collect::<Vec<_>>(),
-                            )
-                        };
-                        ensure!(
-                            properties::read(&path_save)? == source,
-                            "文件已被外部修改，请重新进入管理页读取最新内容"
-                        );
-                        let text = if raw_mode {
-                            raw_text
-                        } else {
-                            properties::update(&raw_text, &field_vals)?
-                        };
-                        server::atomic_write(&path_save.join("server.properties"), &text)?;
-                        raw_entity.update(cx, |input, cx| input.set_value(text.clone(), w, cx));
-                        if let ActiveServerSubPage::Properties(props) = &mut p.active_subpage {
-                            props.source = text.clone();
-                        }
-                        let new_port = properties::value(&text, "server-port")
-                            .unwrap_or_else(|| "25565".to_string());
-                        p.servers.update(cx, |srv, cx| {
-                            srv.update_cached_port(path_save.clone(), new_port, cx);
-                        });
-                        p.show_toast("服务器与联机配置已全部保存", cx);
-                        Ok(())
-                    },
-                ))
-                .child(action_btn(
-                    page,
-                    cx,
-                    "prop-reset-default",
-                    "恢复默认",
-                    Some(IconName::RefreshCw),
-                    BtnVariant::Secondary,
-                    false,
-                    |p, w, cx| {
-                        let (fields, raw_mode, raw_entity) = {
-                            let ActiveServerSubPage::Properties(props) = &p.active_subpage else {
-                                return Ok(());
-                            };
-                            (props.fields.clone(), props.raw_mode, props.raw.clone())
-                        };
-                        for (f, (_, _, default_val)) in fields.iter().zip(properties::FIELDS) {
-                            set_input(f, default_val, w, cx);
-                        }
-                        if raw_mode {
-                            let vals: Vec<String> = properties::FIELDS
-                                .iter()
-                                .map(|(_, _, d)| (*d).to_string())
-                                .collect();
-                            let raw = raw_entity.read(cx).value().to_string();
-                            let updated = properties::update(&raw, &vals)?;
-                            raw_entity.update(cx, |input, cx| input.set_value(updated, w, cx));
-                        }
-                        p.show_toast("已恢复表单默认值（尚未保存）", cx);
-                        Ok(())
-                    },
-                )),
-        )
-        .child(action_btn(
-            page,
-            cx,
-            "prop-toggle-raw",
-            if st.raw_mode {
-                "返回可视化配置"
-            } else {
-                "</> 切换到源码视图"
-            },
-            None,
-            BtnVariant::Secondary,
-            false,
-            |p, w, cx| {
-                let (raw_mode, fields, raw_entity) = {
-                    let ActiveServerSubPage::Properties(props) = &p.active_subpage else {
-                        return Ok(());
-                    };
-                    (props.raw_mode, props.fields.clone(), props.raw.clone())
-                };
-                if raw_mode {
-                    let raw_text = raw_entity.read(cx).value().to_string();
-                    for (f, v) in fields.iter().zip(properties::values(&raw_text)) {
-                        set_input(f, v, w, cx);
-                    }
-                } else {
-                    let vals = fields
-                        .iter()
-                        .map(|f| f.read(cx).value().to_string())
-                        .collect::<Vec<_>>();
-                    let raw = raw_entity.read(cx).value().to_string();
-                    let raw = if properties::values(&raw) == vals {
-                        raw
-                    } else {
-                        properties::update(&raw, &vals)?
-                    };
-                    raw_entity.update(cx, |input, cx| input.set_value(raw, w, cx));
-                }
-                if let ActiveServerSubPage::Properties(props) = &mut p.active_subpage {
-                    props.raw_mode = !props.raw_mode;
-                }
-                Ok(())
-            },
-        ));
-
     div()
         .size_full()
         .flex()
         .flex_col()
-        .gap(px(12.))
+        .gap(px(10.))
         .overflow_hidden()
+        .child(top_toolbar)
         .child(
             div()
                 .flex_1()
@@ -4400,14 +5333,9 @@ fn properties_view(
                 .flex_row()
                 .gap(px(14.))
                 .overflow_hidden()
-                .child(div().flex_1().min_w(px(0.)).h_full().child(smooth_scroll_y(
-                    ("server-props-left-scroll", st.sub_id),
-                    &st.scroll_handle,
-                    left_panel,
-                )))
+                .child(left_region)
                 .child(overview_sidebar),
         )
-        .child(footer_bar)
         .into_any_element()
 }
 
@@ -4727,6 +5655,7 @@ fn files(
 
 fn room(
     page: &ServersWorkspacePage,
+    st: &RoomSubState,
     cx: &mut Context<ServersWorkspacePage>,
     inst: &Instance,
 ) -> AnyElement {
@@ -4744,11 +5673,15 @@ fn room(
         (ready, connecting, room_info, room_error)
     };
 
+    // 是否已启动联机或正在建立联机：启动后隐藏 EasyTier 配置表单并切换为房间码视图
+    let is_sharing_or_connecting = is_connecting || room_info.is_some();
+
     let path_share = inst.path.clone();
     let path_unshare = inst.path.clone();
+    let path_et_save = inst.path.clone();
     let name_share = inst.name.clone();
 
-    let status_panel: AnyElement = if is_ready {
+    let status_panel: AnyElement =
         if is_connecting {
             div()
                 .w_full()
@@ -4866,7 +5799,7 @@ fn room(
                         )),
                 )
                 .into_any_element()
-        } else {
+        } else if is_ready {
             div()
                 .w_full()
                 .p(px(16.))
@@ -4890,14 +5823,11 @@ fn room(
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(c.text)
-                                .child("服务器已就绪，尚未开启远程联机"),
+                                .child("服务器已就绪，可随时开启远程联机"),
                         )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(c.muted)
-                                .child("开启后将通过 EasyTier P2P 隧道生成 6 位房间码，自动应用已配置的密码与附加端口。"),
-                        ),
+                        .child(div().text_size(px(12.)).text_color(c.muted).child(
+                            "开启时会自动保存下方联机密码与附加端口，并切换展示 6 位房间码。",
+                        )),
                 )
                 .child(action_btn(
                     page,
@@ -4910,41 +5840,51 @@ fn room(
                     move |p, _, cx| p.share_server_instance(&path_share, name_share.clone(), cx),
                 ))
                 .into_any_element()
-        }
-    } else {
-        div()
-            .w_full()
-            .p(px(16.))
-            .rounded(px(12.))
-            .bg(c.sidebar)
-            .border_1()
-            .border_color(c.border)
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .child(
-                div().text_size(px(13.)).text_color(c.muted).child(
-                    "请先启动服务器并等待控制台输出 Done 就绪后，再开启 EasyTier 房间码联机。",
-                ),
-            )
-            .child(action_btn(
-                page,
-                cx,
-                "room-goto-console",
-                "前往控制台",
-                Some(IconName::SquareTerminal),
-                BtnVariant::Primary,
-                false,
-                |p, w, cx| {
-                    p.navigate_server(Page::Console, w, cx);
-                    Ok(())
-                },
-            ))
-            .into_any_element()
-    };
+        } else {
+            div()
+                .w_full()
+                .p(px(16.))
+                .rounded(px(12.))
+                .bg(c.sidebar)
+                .border_1()
+                .border_color(c.border)
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.text)
+                                .child("服务器尚未就绪，可先在下方预设 EasyTier 联机策略"),
+                        )
+                        .child(div().text_size(px(12.)).text_color(c.muted).child(
+                            "请先启动服务器并等待控制台输出 Done 就绪后，再开启联机生成房间码。",
+                        )),
+                )
+                .child(action_btn(
+                    page,
+                    cx,
+                    "room-goto-console",
+                    "前往控制台",
+                    Some(IconName::SquareTerminal),
+                    BtnVariant::Primary,
+                    false,
+                    |p, w, cx| {
+                        p.navigate_server(Page::Console, w, cx);
+                        Ok(())
+                    },
+                ))
+                .into_any_element()
+        };
 
     let pw_hint = if inst
         .settings
@@ -4967,6 +5907,196 @@ fn room(
             .collect::<Vec<_>>()
             .join("、");
         format!("附加模组端口：{list}")
+    };
+
+    // 未开启联机时渲染 EasyTier 联机配置表单；开启后自动隐藏，聚焦房间码展示
+    let easytier_config_card: Option<AnyElement> = if is_sharing_or_connecting {
+        None
+    } else {
+        let can_add = st.et_extra_ports.len() < MAX_EXTRA_PORTS;
+        let proto = st.et_extra_port_proto;
+        let extra_ports = st.et_extra_ports.clone();
+
+        Some(
+            card(&c)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(c.text)
+                                        .child("EasyTier 联机设置"),
+                                )
+                                .child(div().text_size(px(11.5)).text_color(c.muted).child(
+                                    "配置房间密码与语音/模组附加端口；开启联机后将自动应用并切换为房间码视图",
+                                )),
+                        )
+                        .child(action_btn(
+                            page,
+                            cx,
+                            "room-save-easytier",
+                            "保存联机配置",
+                            Some(IconName::Check),
+                            BtnVariant::OutlineAccent,
+                            false,
+                            move |p, _, cx| {
+                                p.save_instance_easytier_settings(&path_et_save, cx)?;
+                                p.show_toast("EasyTier 联机配置已保存", cx);
+                                Ok(())
+                            },
+                        )),
+                )
+                .child(labeled_field(
+                    "EasyTier 联机密码",
+                    Some("可选 · 留空公开加入"),
+                    &st.et_password,
+                    &c,
+                ))
+                .child(div().w_full().h(px(1.)).bg(c.border))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c.text)
+                                        .child(format!(
+                                            "附加模组端口（{}/{MAX_EXTRA_PORTS}）",
+                                            extra_ports.len()
+                                        )),
+                                )
+                                .child(div().text_size(px(11.)).text_color(c.muted).child(
+                                    "用于语音等额外端口模组（如 24454/UDP），仅向进服访客放行",
+                                )),
+                        )
+                        .when(can_add, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .id("room-et-proto-toggle")
+                                            .px(px(10.))
+                                            .py(px(6.))
+                                            .rounded(px(8.))
+                                            .bg(c.sidebar)
+                                            .border_1()
+                                            .border_color(c.border)
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(c.text)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(c.card_hover))
+                                            .on_click(cx.listener(|p, _, _, cx| {
+                                                if let ActiveServerSubPage::Room(room_st) =
+                                                    &mut p.active_subpage
+                                                {
+                                                    room_st.et_extra_port_proto =
+                                                        match room_st.et_extra_port_proto {
+                                                            ExtraPortProtocol::Udp => {
+                                                                ExtraPortProtocol::Tcp
+                                                            }
+                                                            ExtraPortProtocol::Tcp => {
+                                                                ExtraPortProtocol::Udp
+                                                            }
+                                                        };
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(proto.as_str().to_uppercase()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .child(Input::new(&st.et_extra_port_input)),
+                                    )
+                                    .child(action_btn(
+                                        page,
+                                        cx,
+                                        "room-et-add-port",
+                                        "添加端口",
+                                        None,
+                                        BtnVariant::Primary,
+                                        false,
+                                        |p, w, cx| p.add_server_extra_port(w, cx),
+                                    )),
+                            )
+                        })
+                        .when(!extra_ports.is_empty(), |el| {
+                            let mut tags = div().flex().flex_row().flex_wrap().gap(px(6.));
+                            for (idx, spec) in extra_ports.iter().enumerate() {
+                                let label = format!(
+                                    "{}/{}",
+                                    spec.service_port,
+                                    spec.protocol.as_str().to_uppercase()
+                                );
+                                tags = tags.child(
+                                    div()
+                                        .id(("room-et-port-tag", idx))
+                                        .px(px(10.))
+                                        .py(px(4.))
+                                        .rounded(px(8.))
+                                        .bg(c.sidebar)
+                                        .border_1()
+                                        .border_color(c.border)
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c.text)
+                                        .child(label)
+                                        .child(
+                                            div()
+                                                .id(("room-et-port-rm", idx))
+                                                .cursor_pointer()
+                                                .text_color(c.wattle)
+                                                .on_click(cx.listener(move |p, _, _, cx| {
+                                                    if let ActiveServerSubPage::Room(room_st) =
+                                                        &mut p.active_subpage
+                                                        && idx < room_st.et_extra_ports.len()
+                                                    {
+                                                        room_st.et_extra_ports.remove(idx);
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(Icon::new(IconName::X).xsmall()),
+                                        ),
+                                );
+                            }
+                            el.child(tags)
+                        }),
+                )
+                .into_any_element(),
+        )
     };
 
     div()
@@ -5004,34 +6134,16 @@ fn room(
                         ),
                 )
                 .child(status_panel)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(c.muted)
-                                .child(format!("当前联机策略：{pw_hint} · {ports_hint}")),
-                        )
-                        .child(action_btn(
-                            page,
-                            cx,
-                            "room-goto-et-config",
-                            "修改密码与附加端口",
-                            Some(IconName::Settings),
-                            BtnVariant::Secondary,
-                            false,
-                            |p, w, cx| {
-                                p.navigate_server(Page::Properties, w, cx);
-                                Ok(())
-                            },
-                        )),
-                )
+                .when(is_sharing_or_connecting, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(c.muted)
+                            .child(format!(
+                                "当前生效联机策略：{pw_hint} · {ports_hint}（关闭联机后可重新修改配置）"
+                            )),
+                    )
+                })
                 .when_some(room_error, |el, err| {
                     el.child(
                         div()
@@ -5047,6 +6159,7 @@ fn room(
                     )
                 }),
         )
+        .when_some(easytier_config_card, |col, cfg| col.child(cfg))
         .child(
             card(&c)
                 .child(
@@ -5066,7 +6179,7 @@ fn room(
                         .child("1. 复制上方 6 位房间码并发送给好友（若设置了密码请一并告知）。")
                         .child("2. 好友在 Hatchy「游玩 → 联机 → 加入房间」中输入房间码。")
                         .child("3. 加入成功后，好友在游戏多人列表中使用页面提供的 127.0.0.1 端口直连即可。")
-                        .child("4. 关闭联机仅停止远程共享，本机服务端会继续运行；停止服务器将自动注销房间。"),
+                        .child("4. 关闭联机仅停止远程共享，本机服务端会继续运行并恢复显示联机配置；停止服务器将自动注销房间。"),
                 ),
         )
         .into_any_element()

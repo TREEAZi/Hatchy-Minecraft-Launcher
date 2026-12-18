@@ -15,8 +15,9 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, ScrollHandle, StatefulInteractiveElement as _, Styled,
-    Subscription, Window, div, prelude::FluentBuilder as _, px, relative,
+    IntoElement, ObjectFit, ParentElement, Render, ScrollHandle, StatefulInteractiveElement as _,
+    Styled, StyledImage as _, Subscription, Window, div, img, prelude::FluentBuilder as _, px,
+    relative,
 };
 use hatchy_core::instance::{
     ModFileEntry, ResourceLinkStatus, ScannedVersion, SharedResourceKind, VersionJavaMode,
@@ -24,7 +25,7 @@ use hatchy_core::instance::{
 };
 use hatchy_core::java::required_java_major;
 use hatchy_core::loader::LoaderKind;
-use hatchy_core::platform::ModrinthVersion;
+use hatchy_core::platform::{ModUpdateTarget, mcmod_search_url};
 
 use crate::components::motion::{animated_ratio, loading_spinner, reveal_panel};
 use crate::components::pixel_art::loader_icon_badge;
@@ -708,6 +709,11 @@ impl VersionManagePage {
         } else {
             Vec::new()
         };
+        if active_tab == VersionManageTab::Mods && !current_mod_files.is_empty() {
+            store.update(cx, |s, _| {
+                s.request_local_mod_metadata(&current_mod_files);
+            });
+        }
 
         let init_mem_mb = settings
             .max_memory_mb
@@ -773,6 +779,9 @@ impl VersionManagePage {
             cx.notify();
         });
 
+        let download_entity = store.read(cx).download.clone();
+        let sub_download = cx.observe(&download_entity, |_, _, cx| cx.notify());
+
         Self {
             page_id: next_page_instance_id(),
             store,
@@ -797,7 +806,7 @@ impl VersionManagePage {
             last_slider_max_mb: alloc_max_mb,
             last_versions_rev: versions_rev,
             last_mem_epoch: mem_epoch,
-            _subscriptions: vec![sub_store],
+            _subscriptions: vec![sub_store, sub_download],
         }
     }
 
@@ -816,6 +825,12 @@ impl VersionManagePage {
         match self.active_tab {
             VersionManageTab::Mods => {
                 self.current_mod_files = list_mods(&ver.version_dir);
+                if !self.current_mod_files.is_empty() {
+                    let mods_ref = self.current_mod_files.clone();
+                    self.store.update(cx, |s, _| {
+                        s.request_local_mod_metadata(&mods_ref);
+                    });
+                }
             }
             VersionManageTab::Content => {
                 self.content_snapshot = Some(
@@ -1162,14 +1177,18 @@ impl VersionManagePage {
     fn update_single_local_mod(
         &mut self,
         mod_path: PathBuf,
-        latest: ModrinthVersion,
+        latest: ModUpdateTarget,
         cx: &mut Context<Self>,
     ) {
         let Some(ver) = self.current_version(cx) else {
             return;
         };
         let game_dir = self.game_dir.clone();
-        let toast = format!("正在更新 Mod 至 v{}...", latest.version_number);
+        let toast = format!(
+            "正在从 {} 更新 Mod 至 {}...",
+            latest.source().display_name(),
+            latest.version_label()
+        );
         self.store.update(cx, |s, cx| {
             s.update_local_mods(
                 game_dir,
@@ -1185,7 +1204,7 @@ impl VersionManagePage {
         let Some(ver) = self.current_version(cx) else {
             return;
         };
-        let items: Vec<(PathBuf, ModrinthVersion)> = self
+        let items: Vec<(PathBuf, ModUpdateTarget)> = self
             .store
             .read(cx)
             .state
@@ -1600,12 +1619,19 @@ fn render_ver_mods_tab(
     let enabled_count = mods.iter().filter(|m| m.enabled).count();
     let disabled_count = mods.len().saturating_sub(enabled_count);
     let checking_updates = store.state.checking_mod_updates;
+    let check_progress = store.state.mod_update_check_progress;
+    let is_same_updates_ver =
+        store.local_mod_updates_version_dir.as_deref() == Some(&ver.version_dir);
+    let checking_this_ver = checking_updates && is_same_updates_ver;
     let updating_mods = store.state.updating_local_mods;
-    let mod_updates = if store.local_mod_updates_version_dir.as_deref() == Some(&ver.version_dir) {
+    let mod_updates = if is_same_updates_ver {
         store.state.local_mod_updates.clone()
     } else {
         std::collections::HashMap::new()
     };
+    let local_mod_meta = store.local_mod_meta_cache.clone();
+    let mcmod_db = store.state.mcmod_db.clone();
+    let remote_icon_cache = store.download.read(cx).mod_icon_cache.clone();
     let updatable_count = mod_updates.values().filter(|u| u.has_update()).count();
 
     div()
@@ -1736,9 +1762,14 @@ fn render_ver_mods_tab(
                                     Icon::new(IconName::ArrowDown).xsmall().into_any_element()
                                 })
                                 .child(if checking_updates {
-                                    "正在检查更新..."
+                                    match check_progress {
+                                        Some((done, total)) if total > 0 && checking_this_ver => {
+                                            format!("检查中 ({done}/{total})...")
+                                        }
+                                        _ => "正在检查更新...".to_string(),
+                                    }
                                 } else {
-                                    "检查 Mod 更新"
+                                    "检查 Mod 更新".to_string()
                                 }),
                         )
                         .when(updatable_count > 0, |this| {
@@ -1831,18 +1862,123 @@ fn render_ver_mods_tab(
                                 let path_update = entry.path.clone();
                                 let size_str = format_file_size(entry.size_bytes);
                                 let update_info = mod_updates.get(&entry.path).cloned();
+                                let jar_meta = local_mod_meta.get(&entry.path);
+
+                                // 优先显示 Modrinth 反查项目名 → JAR 元数据声明名 → 本地文件名
                                 let title_display = update_info
                                     .as_ref()
                                     .map(|u| u.project_title.clone())
+                                    .or_else(|| jar_meta.and_then(|m| m.display_name.clone()))
                                     .unwrap_or_else(|| entry.display_name.clone());
+
+                                // 图标优先级：本地 JAR 内嵌图标 → Modrinth 远程缓存图标（自动反查或更新检查） → 默认方块占位图标
+                                let remote_icon_url = update_info
+                                    .as_ref()
+                                    .and_then(|u| u.icon_url.as_deref())
+                                    .or_else(|| {
+                                        jar_meta.and_then(|m| m.remote_icon_url.as_deref())
+                                    })
+                                    .map(str::trim)
+                                    .filter(|u| !u.is_empty());
+                                let icon_path: Option<PathBuf> = jar_meta
+                                    .and_then(|m| m.icon_path.as_ref())
+                                    .filter(|p| p.is_file())
+                                    .cloned()
+                                    .or_else(|| {
+                                        remote_icon_url
+                                            .and_then(|u| remote_icon_cache.get(u))
+                                            .filter(|p| p.is_file())
+                                            .cloned()
+                                    });
+
+                                // 多级匹配 MC 百科词条（JAR modid → Modrinth slug/title → JAR 名称 → 文件名兜底）
+                                let modrinth_slug = update_info
+                                    .as_ref()
+                                    .map(|u| u.project_slug.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| {
+                                        jar_meta
+                                            .and_then(|m| m.modrinth_slug.as_deref())
+                                            .filter(|s| !s.is_empty())
+                                    });
+                                let mcmod_entry = mcmod_db.as_deref().and_then(|db| {
+                                    db.lookup_local_mod(
+                                        jar_meta.and_then(|m| m.mod_id.as_deref()),
+                                        modrinth_slug,
+                                        update_info
+                                            .as_ref()
+                                            .map(|u| u.project_title.as_str())
+                                            .or_else(|| {
+                                                jar_meta.and_then(|m| m.display_name.as_deref())
+                                            }),
+                                        &entry.display_name,
+                                    )
+                                });
+                                let mcmod_zh_badge = mcmod_entry
+                                    .and_then(|e| e.localized_zh_name())
+                                    .filter(|zh| !title_display.contains(zh))
+                                    .map(str::to_string);
+                                let (mcmod_url, mcmod_exact, mcmod_tooltip) =
+                                    if let Some(mc_entry) = mcmod_entry {
+                                        let label = mc_entry
+                                            .localized_zh_name()
+                                            .unwrap_or(&mc_entry.en_name);
+                                        let tip = if label.is_empty() {
+                                            "前往 MC 百科查看模组词条".to_string()
+                                        } else {
+                                            format!("前往 MC 百科查看「{label}」")
+                                        };
+                                        (mc_entry.page_url(), true, tip)
+                                    } else {
+                                        let keyword = jar_meta
+                                            .and_then(|m| m.display_name.as_deref())
+                                            .or_else(|| {
+                                                update_info
+                                                    .as_ref()
+                                                    .map(|u| u.project_title.as_str())
+                                            })
+                                            .or_else(|| jar_meta.and_then(|m| m.mod_id.as_deref()))
+                                            .unwrap_or(&entry.display_name);
+                                        (
+                                            mcmod_search_url(keyword),
+                                            false,
+                                            format!("未精确匹配词条，点击在 MC 百科搜索「{keyword}」"),
+                                        )
+                                    };
+
                                 let latest_ver_opt =
                                     update_info.as_ref().and_then(|u| u.latest_version.clone());
+                                let source_badge = update_info
+                                    .as_ref()
+                                    .map(|u| u.source.display_name());
                                 let cur_ver_label = update_info
                                     .as_ref()
-                                    .map(|u| format!("v{}", u.current_version_number));
+                                    .map(|u| {
+                                        let v = u.current_version_number.trim();
+                                        if v.starts_with('v')
+                                            || v.starts_with('V')
+                                            || v.chars().any(|c| c.is_ascii_alphabetic())
+                                        {
+                                            v.to_string()
+                                        } else {
+                                            format!("v{v}")
+                                        }
+                                    })
+                                    .or_else(|| {
+                                        jar_meta
+                                            .and_then(|m| m.version.as_deref())
+                                            .map(|v| {
+                                                if v.starts_with('v') || v.starts_with('V') {
+                                                    v.to_string()
+                                                } else {
+                                                    format!("v{v}")
+                                                }
+                                            })
+                                    });
                                 let is_latest = update_info
                                     .as_ref()
                                     .is_some_and(|u| u.latest_version.is_none());
+                                let is_queued_check = checking_this_ver && update_info.is_none();
 
                                 div()
                                     .id(("mod-entry-row", idx))
@@ -1862,6 +1998,35 @@ fn render_ver_mods_tab(
                                     .items_center()
                                     .justify_between()
                                     .gap(px(10.))
+                                    // 左侧 Mod 图标（JAR 内置优先 → Modrinth 远程缓存 → 默认占位）
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w(px(34.))
+                                            .h(px(34.))
+                                            .rounded(px(8.))
+                                            .bg(colors.card)
+                                            .border_1()
+                                            .border_color(colors.border)
+                                            .overflow_hidden()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(!entry.enabled, |el| el.opacity(0.55))
+                                            .child(if let Some(path) = icon_path {
+                                                img(path)
+                                                    .w(px(34.))
+                                                    .h(px(34.))
+                                                    .rounded(px(8.))
+                                                    .object_fit(ObjectFit::Cover)
+                                                    .into_any_element()
+                                            } else {
+                                                Icon::new(IconName::Blocks)
+                                                    .small()
+                                                    .text_color(colors.muted)
+                                                    .into_any_element()
+                                            }),
+                                    )
                                     .child(
                                         div()
                                             .flex_1()
@@ -1891,6 +2056,19 @@ fn render_ver_mods_tab(
                                                             .truncate()
                                                             .child(title_display),
                                                     )
+                                                    .when_some(mcmod_zh_badge, |el, zh| {
+                                                        el.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .px(px(6.))
+                                                                .py(px(1.))
+                                                                .rounded(px(5.))
+                                                                .bg(colors.card)
+                                                                .text_size(px(10.5))
+                                                                .text_color(colors.muted)
+                                                                .child(zh),
+                                                        )
+                                                    })
                                                     .child(
                                                         div()
                                                             .flex_shrink_0()
@@ -1915,6 +2093,32 @@ fn render_ver_mods_tab(
                                                                 "已禁用"
                                                             }),
                                                     )
+                                                    .when(is_queued_check, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .px(px(6.))
+                                                                .py(px(1.))
+                                                                .rounded(px(5.))
+                                                                .bg(colors.card)
+                                                                .text_size(px(10.))
+                                                                .text_color(colors.muted)
+                                                                .child("检查中…"),
+                                                        )
+                                                    })
+                                                    .when_some(source_badge, |el, src| {
+                                                        el.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .px(px(6.))
+                                                                .py(px(1.))
+                                                                .rounded(px(5.))
+                                                                .bg(colors.card)
+                                                                .text_size(px(10.))
+                                                                .text_color(colors.muted)
+                                                                .child(src),
+                                                        )
+                                                    })
                                                     .when_some(cur_ver_label, |el, v| {
                                                         el.child(
                                                             div()
@@ -1955,7 +2159,7 @@ fn render_ver_mods_tab(
                                                                 .text_color(colors.beak)
                                                                 .child(format!(
                                                                     "可更新 → {}",
-                                                                    lv.version_number
+                                                                    lv.version_label()
                                                                 )),
                                                         )
                                                     }),
@@ -2002,6 +2206,53 @@ fn render_ver_mods_tab(
                                                         .child("更新"),
                                                 )
                                             })
+                                            .child(
+                                                div()
+                                                    .id(("mod-mcmod-btn", idx))
+                                                    .px(px(9.))
+                                                    .py(px(5.))
+                                                    .rounded(px(8.))
+                                                    .bg(colors.card)
+                                                    .border_1()
+                                                    .border_color(colors.border)
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .text_size(px(11.5))
+                                                    .font_weight(if mcmod_exact {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(if mcmod_exact {
+                                                        colors.text
+                                                    } else {
+                                                        colors.muted
+                                                    })
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(colors.accent_soft)
+                                                            .border_color(colors.accent)
+                                                    })
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(mcmod_tooltip.clone())
+                                                            .build(window, cx)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.store.update(cx, |s, cx| {
+                                                                s.open_external_url(&mcmod_url, cx);
+                                                            });
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        Icon::new(IconName::Globe)
+                                                            .xsmall()
+                                                            .text_color(colors.muted),
+                                                    )
+                                                    .child("MC 百科 ↗"),
+                                            )
                                             .child(
                                                 div()
                                                     .id(("mod-toggle-btn", idx))

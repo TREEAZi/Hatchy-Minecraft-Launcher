@@ -7,6 +7,7 @@
 //! - [`lan_discovery`]：UDP 组播 `224.0.2.60:4445` 本地局域网世界自动发现与访客合成广播
 
 pub mod easytier;
+pub mod firewall;
 pub mod lan_discovery;
 pub mod mc_guard;
 pub mod signaling;
@@ -20,16 +21,20 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 pub use easytier::{easytier_binary_name, resolve_easytier_binary};
+pub use firewall::{
+    FirewallDirection, FirewallPolicyGuard, FirewallRuleSpec, build_multiplayer_firewall_rules,
+};
 pub use lan_discovery::{
     LanWorldInfo, format_mc_lan_announcement, parse_mc_lan_announcement,
     spawn_lan_announcement_broadcaster, spawn_lan_discovery_listener,
 };
 pub use mc_guard::{
-    ConnectedPeerInfo, ExtraPortProtocol, ExtraPortSpec, HostGuardHub, HostGuardMetrics,
-    MAX_EXTRA_PORTS, McServerProbeInfo, probe_minecraft_slp, validate_extra_ports,
+    ConnectedPeerInfo, ExtraPortProtocol, ExtraPortSpec, GuestDisconnectReason, HostGuardHub,
+    HostGuardMetrics, MAX_EXTRA_PORTS, McServerProbeInfo, probe_minecraft_slp,
+    validate_extra_ports,
 };
 pub use signaling::{
-    DEFAULT_SIGNALING_URL, ExtraPortMapping, PublicNodeEntry, SignalingClient,
+    DEFAULT_SIGNALING_URL, ExtraPortMapping, PublicNodeEntry, RoomStatusCheck, SignalingClient,
     format_room_code_display, normalize_room_code,
 };
 
@@ -38,9 +43,9 @@ use crate::multiplayer::easytier::{
     reserve_ephemeral_port, select_best_peers,
 };
 use crate::multiplayer::mc_guard::{
-    GuestExtraBridgeHandle, GuestMcBridgeHandle, HostExtraGuardHandle, HostMcGuardHandle,
-    spawn_guest_presence_beacon, start_guest_extra_bridge, start_guest_mc_bridge,
-    start_host_extra_port_guard, start_host_mc_guard,
+    GuestExtraBridgeHandle, GuestMcBridgeHandle, GuestMonitorConfig, GuestMonitorHandle,
+    HostExtraGuardHandle, HostMcGuardHandle, spawn_guest_room_monitor, start_guest_extra_bridge,
+    start_guest_mc_bridge, start_host_extra_port_guard, start_host_mc_guard,
 };
 use crate::multiplayer::signaling::CreateRoomRequest;
 use crate::{CoreError, Result};
@@ -107,13 +112,15 @@ enum SessionInner {
         extra_guards: Vec<HostExtraGuardHandle>,
         easytier: EasyTierProcess,
         heartbeat_stop: watch::Sender<bool>,
+        firewall_guard: Option<FirewallPolicyGuard>,
     },
     Guest {
         mc_bridge: GuestMcBridgeHandle,
         extra_bridges: Vec<GuestExtraBridgeHandle>,
         lan_broadcaster_stop: watch::Sender<bool>,
-        presence_beacon_stop: watch::Sender<bool>,
+        room_monitor: GuestMonitorHandle,
         easytier: EasyTierProcess,
+        firewall_guard: Option<FirewallPolicyGuard>,
     },
 }
 
@@ -209,9 +216,12 @@ impl ActiveMultiplayerSession {
             &udp_whitelist,
             &peers,
         );
+        // 4.5 在拉起 EasyTier 前尽力配置系统防火墙策略（放行启动器流量、EasyTier 流量与 ICMPv4 ping）
+        let firewall_guard = FirewallPolicyGuard::acquire(&et_bin).await;
         let easytier = match EasyTierProcess::spawn(&et_bin, &et_args) {
             Ok(p) => p,
             Err(e) => {
+                firewall_guard.release().await;
                 let _ = signaling
                     .close_room(&created.room_code, &created.host_token)
                     .await;
@@ -276,6 +286,7 @@ impl ActiveMultiplayerSession {
                 extra_guards,
                 easytier,
                 heartbeat_stop: hb_stop_tx,
+                firewall_guard: Some(firewall_guard),
             },
         })
     }
@@ -327,7 +338,7 @@ impl ActiveMultiplayerSession {
             ));
         }
 
-        // 2. 启动受限 EasyTier 访客子进程
+        // 2. 配置系统防火墙放行策略并启动受限 EasyTier 访客子进程
         let (peers, best_rtt) = select_best_peers(&joined.public_nodes, 4).await;
         let rpc_port = reserve_ephemeral_port(ExtraPortProtocol::Tcp)?;
         let listener_tcp = reserve_ephemeral_port(ExtraPortProtocol::Tcp)?;
@@ -343,24 +354,74 @@ impl ActiveMultiplayerSession {
             &forwards,
             &peers,
         );
-        let easytier = EasyTierProcess::spawn(&et_bin, &et_args)?;
+        let firewall_guard = FirewallPolicyGuard::acquire(&et_bin).await;
+        let easytier = match EasyTierProcess::spawn(&et_bin, &et_args) {
+            Ok(p) => p,
+            Err(e) => {
+                firewall_guard.release().await;
+                return Err(e);
+            }
+        };
 
         // 3. 启动主 MC 代理与附加端口代理（自动注入 HMP1 / HMV1 魔数头）
-        let mc_bridge = start_guest_mc_bridge(main_tunnel_port, guest_ip, hmac_key.clone()).await?;
-        let mut extra_bridges = Vec::new();
+        let mc_bridge =
+            match start_guest_mc_bridge(main_tunnel_port, guest_ip, hmac_key.clone()).await {
+                Ok(b) => b,
+                Err(e) => {
+                    let mut et = easytier;
+                    et.stop().await;
+                    firewall_guard.release().await;
+                    return Err(e);
+                }
+            };
+        let mut extra_bridges: Vec<GuestExtraBridgeHandle> = Vec::new();
         let mut extra_summary = Vec::new();
         for (spec, tunnel_port) in extra_plans {
             let bridge =
-                start_guest_extra_bridge(spec, tunnel_port, guest_ip, hmac_key.clone()).await?;
+                match start_guest_extra_bridge(spec, tunnel_port, guest_ip, hmac_key.clone()).await
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        mc_bridge.stop();
+                        for b in &extra_bridges {
+                            b.stop();
+                        }
+                        let mut et = easytier;
+                        et.stop().await;
+                        firewall_guard.release().await;
+                        return Err(e);
+                    }
+                };
             extra_summary.push((spec.protocol, bridge.bound_local_port));
             extra_bridges.push(bridge);
         }
 
-        // 4. 启动访客局域网合成广播 + 房间签到保活任务（让房主端实时更新已加入房间的访客数）
-        let lan_broadcaster_stop =
-            spawn_lan_announcement_broadcaster(joined.room_name.clone(), mc_bridge.local_mc_port)?;
-        let presence_beacon_stop =
-            spawn_guest_presence_beacon(main_tunnel_port, guest_ip, hmac_key);
+        // 4. 启动访客局域网合成广播 + HMC1 控制信道/离线监控任务（实时响应房主关房广播与异常离线检测）
+        let lan_broadcaster_stop = match spawn_lan_announcement_broadcaster(
+            joined.room_name.clone(),
+            mc_bridge.local_mc_port,
+        ) {
+            Ok(tx) => tx,
+            Err(e) => {
+                mc_bridge.stop();
+                for b in &extra_bridges {
+                    b.stop();
+                }
+                let mut et = easytier;
+                et.stop().await;
+                firewall_guard.release().await;
+                return Err(e);
+            }
+        };
+        let room_monitor = spawn_guest_room_monitor(
+            main_tunnel_port,
+            guest_ip,
+            hmac_key,
+            Some((signaling, joined.room_code.clone())),
+            easytier.peer_offline_notify(),
+            easytier.peer_removed_count(),
+            GuestMonitorConfig::default(),
+        );
 
         let summary = ActiveRoomSummary {
             role: MultiplayerRole::Guest,
@@ -380,8 +441,9 @@ impl ActiveMultiplayerSession {
                 mc_bridge,
                 extra_bridges,
                 lan_broadcaster_stop,
-                presence_beacon_stop,
+                room_monitor,
                 easytier,
+                firewall_guard: Some(firewall_guard),
             },
         })
     }
@@ -413,6 +475,24 @@ impl ActiveMultiplayerSession {
         }
     }
 
+    /// 若当前为访客会话，返回被动断线/房主关房事件接收通道（供上层零延迟响应自动退房）。
+    pub fn guest_disconnect_receiver(
+        &self,
+    ) -> Option<watch::Receiver<Option<GuestDisconnectReason>>> {
+        match &self.inner {
+            SessionInner::Guest { room_monitor, .. } => Some(room_monitor.disconnect_receiver()),
+            SessionInner::Host { .. } => None,
+        }
+    }
+
+    /// 若当前访客会话已检测到房主关闭房间、被踢或失联，返回对应的原因。
+    pub fn guest_disconnect_reason(&self) -> Option<GuestDisconnectReason> {
+        match &self.inner {
+            SessionInner::Guest { room_monitor, .. } => room_monitor.current_disconnect_reason(),
+            SessionInner::Host { .. } => None,
+        }
+    }
+
     /// 检查底层 EasyTier 子进程是否发生异常退出。
     pub fn check_process_health(&mut self) -> Option<String> {
         match &mut self.inner {
@@ -422,42 +502,67 @@ impl ActiveMultiplayerSession {
         }
     }
 
-    /// 关闭联机会话：停止心跳/守卫/代理/广播，终止 EasyTier 子进程并通知 Worker 注销房间。
-    pub async fn shutdown(mut self) {
+    /// 关闭联机会话（房主默认广播“房主已关闭房间”通知给所有在线访客）。
+    pub async fn shutdown(self) {
+        self.shutdown_with_reason("房主已关闭房间").await;
+    }
+
+    /// 关闭联机会话并指定房主关房通知文案：
+    /// 1. 房主先通过 `HMC1` 控制信道向所有在线访客广播“房间已关闭”并短暂等待发出；
+    /// 2. 停止心跳/守卫/代理/广播与 EasyTier 子进程；
+    /// 3. 注销 Worker 房间并释放本进程动态添加的临时防火墙规则。
+    pub async fn shutdown_with_reason(mut self, host_close_reason: &str) {
         match &mut self.inner {
             SessionInner::Host {
                 signaling,
                 room_code,
                 host_token,
+                hub,
                 mc_guard,
                 extra_guards,
                 easytier,
                 heartbeat_stop,
-                ..
+                firewall_guard,
             } => {
                 let _ = heartbeat_stop.send(true);
+                // 优先广播关闭事件给所有已连接访客，待发送完成（或最多 350ms）后再断开隧道
+                hub.notify_room_closed(host_close_reason);
+                hub.wait_ctrl_clients_drained(Duration::from_millis(350))
+                    .await;
                 mc_guard.stop();
                 for g in extra_guards.iter() {
                     g.stop();
                 }
                 easytier.stop().await;
                 let _ = signaling.close_room(room_code, host_token).await;
-                info!("房主联机房间 {} 已关闭", room_code);
+                if let Some(fw) = firewall_guard.take() {
+                    fw.release().await;
+                }
+                info!(
+                    "房主联机房间 {} 已关闭（通知原因：{}）",
+                    room_code, host_close_reason
+                );
             }
             SessionInner::Guest {
                 mc_bridge,
                 extra_bridges,
                 lan_broadcaster_stop,
-                presence_beacon_stop,
+                room_monitor,
                 easytier,
+                firewall_guard,
             } => {
                 let _ = lan_broadcaster_stop.send(true);
-                let _ = presence_beacon_stop.send(true);
+                room_monitor.stop();
+                // 给控制信道短暂时间发出 GOODBYE（若仍连通）
+                tokio::time::sleep(Duration::from_millis(40)).await;
                 mc_bridge.stop();
                 for b in extra_bridges.iter() {
                     b.stop();
                 }
                 easytier.stop().await;
+                if let Some(fw) = firewall_guard.take() {
+                    fw.release().await;
+                }
                 info!("访客联机会话已退出");
             }
         }

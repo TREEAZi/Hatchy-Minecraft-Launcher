@@ -1,6 +1,7 @@
 //! 严格实例目录隔离、跨平台默认游戏目录探测、动态 `versions/` 扫描、单版本独立配置与本地 Mod 管理。
 
 pub mod junction;
+pub mod mod_meta;
 pub mod settings;
 
 pub use junction::{
@@ -8,6 +9,11 @@ pub use junction::{
     SharedResourceKind, apply_shared_resource_links_to_version, create_resource_junction,
     detach_all_junctions_in_dir, inspect_resource_link, is_junction_or_symlink,
     paths_point_to_same_dir, read_junction_target, remove_resource_junction,
+};
+pub use mod_meta::{
+    LocalModMetadata, default_mod_icon_cache_dir, inspect_local_mod_jar,
+    inspect_local_mod_jars_batch, inspect_local_mod_jars_streaming, load_mod_meta_disk_cache,
+    merge_mod_meta_disk_cache, mod_file_fingerprint, save_mod_meta_disk_cache,
 };
 pub use settings::{VERSION_SETTINGS_FILE, VersionJavaMode, VersionSettings, split_shell_args};
 

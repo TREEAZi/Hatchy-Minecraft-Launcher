@@ -331,7 +331,7 @@ impl SkinLibraryRepository {
                 created_at: now,
             },
         );
-        let _ = self.save_metadata(&meta);
+        self.save_metadata(&meta)?;
 
         Ok(SavedSkinEntry {
             id: file_name.clone(),
@@ -342,6 +342,60 @@ impl SkinLibraryRepository {
             tag: None,
             created_at: now,
         })
+    }
+
+    /// 更新本地自定义皮肤的首选臂型（Classic / Slim）并持久化至 `library.toml`。
+    ///
+    /// 若该皮肤为直接放入 `.hatchy/skins/` 文件夹且尚未在 `library.toml` 建档的 PNG，
+    /// 会自动补建一条元数据记录；官方默认皮肤（`default:*`）受保护，返回 `Ok(false)`。
+    pub fn update_skin_variant(&self, id: &str, variant: SkinModelVariant) -> Result<bool> {
+        if id.starts_with("default:") {
+            return Ok(false);
+        }
+        // 仅允许单段文件名，防止路径穿越
+        if id.contains('/') || id.contains('\\') || id.contains("..") {
+            return Ok(false);
+        }
+        let path = self.skins_dir.join(id);
+        if !path.is_file() {
+            return Ok(false);
+        }
+
+        let mut meta = self.load_metadata();
+        if let Some(rec) = meta.entries.get_mut(id) {
+            if rec.variant == variant {
+                return Ok(true);
+            }
+            rec.variant = variant;
+        } else {
+            let bytes = std::fs::read(&path)?;
+            let sha1 = compute_sha1_hex(&bytes);
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("自定义皮肤")
+                .to_string();
+            let mtime = std::fs::metadata(&path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .filter(|&ts| ts > 0)
+                .unwrap_or_else(unix_now_secs);
+            meta.entries.insert(
+                id.to_string(),
+                SkinMetaRecord {
+                    name: stem,
+                    variant,
+                    sha1,
+                    created_at: mtime,
+                },
+            );
+        }
+
+        self.save_metadata(&meta)?;
+        Ok(true)
     }
 
     /// 删除用户自定义皮肤（官方默认皮肤受保护，不会删除）。
@@ -441,7 +495,39 @@ mod tests {
                 && s.tag.as_deref() == Some("Alex"))
         );
 
-        // 4. 删除官方默认皮肤应被保护，删除用户皮肤生效
+        // 4. 更新自定义皮肤（含手动拖入未建档皮肤）的手臂模型并持久化生效，官方默认皮肤受保护
+        assert!(
+            repo.update_skin_variant(&e1.id, SkinModelVariant::Slim)
+                .unwrap()
+        );
+        assert!(
+            repo.update_skin_variant("manual_drop.png", SkinModelVariant::Slim)
+                .unwrap()
+        );
+        assert!(
+            !repo
+                .update_skin_variant("default:steve", SkinModelVariant::Slim)
+                .unwrap()
+        );
+
+        let updated_list = repo.list_all().unwrap();
+        assert!(
+            updated_list
+                .iter()
+                .any(|s| s.id == e1.id && s.variant == SkinModelVariant::Slim)
+        );
+        assert!(
+            updated_list
+                .iter()
+                .any(|s| s.id == "manual_drop.png" && s.variant == SkinModelVariant::Slim)
+        );
+        assert!(
+            updated_list
+                .iter()
+                .any(|s| s.id == "default:steve" && s.variant == SkinModelVariant::Classic)
+        );
+
+        // 5. 删除官方默认皮肤应被保护，删除用户皮肤生效
         repo.delete_skin("default:steve").unwrap();
         assert!(repo.defaults_dir().join("steve.png").is_file());
         repo.delete_skin(&e1.id).unwrap();

@@ -177,6 +177,10 @@ pub struct WardrobeState {
     pub skin_texture: Arc<SkinTextureData>,
     /// 当前 3D 舞台中展示皮肤对应的原始标准 PNG 字节（供一键「同步当前皮肤与模型到云端」使用）
     pub current_skin_png: Option<Vec<u8>>,
+    /// 最近一次从云端加载到的正版皮肤原始 PNG 字节（用于在切换预览本地皮肤后，同步前自动备份旧云端皮肤）
+    pub cloud_skin_png: Option<Vec<u8>>,
+    /// 最近一次从云端加载到的正版皮肤手臂模型
+    pub cloud_skin_variant: Option<SkinModelVariant>,
     /// 当前 3D 舞台中展示皮肤的名称标签（如 `"当前云端皮肤"`、`"Steve"` 或自定义皮肤名）
     pub current_skin_label: String,
     /// 纹理变更递增序号（用于驱动 3D 预览缓存失效）
@@ -204,6 +208,8 @@ impl Default for WardrobeState {
             error: None,
             skin_texture: Arc::new(default_tex),
             current_skin_png: default_png,
+            cloud_skin_png: None,
+            cloud_skin_variant: None,
             current_skin_label: "Steve".to_string(),
             texture_epoch: 1,
             cape_texture: None,
@@ -651,9 +657,11 @@ pub struct AppState {
     pub yggdrasil_login_state: YggdrasilLoginState,
     /// 是否正在后台执行游戏文件完整性校验
     pub verifying_integrity: bool,
-    /// 本地 Mod 通过 Modrinth SHA1 查得的更新状态缓存
+    /// 本地 Mod 通过 Modrinth / CurseForge 双源查得的更新状态缓存
     pub local_mod_updates: HashMap<PathBuf, LocalModUpdateInfo>,
     pub checking_mod_updates: bool,
+    /// 当前流式检查更新的实时队列进度 `(已完成数, 总数)`
+    pub mod_update_check_progress: Option<(usize, usize)>,
     pub updating_local_mods: bool,
     /// 当点击按钮检测到游戏目录为空时弹出的确认弹窗及挂起操作
     pub empty_game_dir_prompt: Option<PendingGameDirAction>,
@@ -894,6 +902,7 @@ impl AppState {
             verifying_integrity: false,
             local_mod_updates: HashMap::new(),
             checking_mod_updates: false,
+            mod_update_check_progress: None,
             updating_local_mods: false,
             empty_game_dir_prompt: None,
             last_empty_dir_action: None,
@@ -944,6 +953,11 @@ impl AppState {
 
     pub fn wardrobe_cache_dir(&self) -> PathBuf {
         self.data_dir.join("wardrobe-cache")
+    }
+
+    /// 远程动态元数据 Schema 与用户自定义覆盖文件目录（`.hatchy/schemas/`）。
+    pub fn schemas_dir(&self) -> PathBuf {
+        self.data_dir.join("schemas")
     }
 
     pub fn playtime_repo(&self) -> PlaytimeRepository {

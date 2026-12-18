@@ -1,0 +1,783 @@
+{
+  "schema_version": 1,
+  "mc_version_range": "1.12 - 26.x",
+  "updated_at": "2026-12-19",
+  "categories": [
+    {
+      "id": "basic",
+      "label": "基础设置",
+      "description": "服务器名称标语、监听端口、人数上限与默认玩法模式"
+    },
+    {
+      "id": "gameplay",
+      "label": "游戏规则",
+      "description": "PvP、飞行、生物生成、出生点保护与局内行为规则"
+    },
+    {
+      "id": "world",
+      "label": "世界生成",
+      "description": "存档目录、地形种子、世界类型、数据包与世界边界"
+    },
+    {
+      "id": "network_perf",
+      "label": "网络与性能",
+      "description": "视距、模拟距离、空服暂停、网络压缩与服务端性能调优"
+    },
+    {
+      "id": "security_admin",
+      "label": "安全与权限",
+      "description": "正版验证、白名单、管理员权限等级、聊天签名与连接安全"
+    },
+    {
+      "id": "management",
+      "label": "远程管理与协议",
+      "description": "RCON、Query、JMX 以及 MC 1.21.9+ 内置服务器管理协议"
+    },
+    {
+      "id": "advanced_other",
+      "label": "高级 / 其他",
+      "description": "资源包、问题反馈链接及核心/插件新增的自定义配置项"
+    }
+  ],
+  "properties": [
+    {
+      "key": "motd",
+      "label": "服务器标语",
+      "description": "显示在 Minecraft 多人游戏服务器列表中的欢迎信息（支持 § 颜色代码）",
+      "category": "basic",
+      "type": "string",
+      "default": "A Minecraft Server"
+    },
+    {
+      "key": "server-port",
+      "label": "监听端口",
+      "description": "服务端监听的 TCP 端口（默认 25565）",
+      "category": "basic",
+      "type": "int",
+      "min": 1,
+      "max": 65535,
+      "step": 1,
+      "default": "25565"
+    },
+    {
+      "key": "max-players",
+      "label": "最大玩家数",
+      "description": "允许同时在线的最大玩家数量上限",
+      "category": "basic",
+      "type": "int",
+      "min": 1,
+      "max": 100000,
+      "step": 1,
+      "default": "20"
+    },
+    {
+      "key": "gamemode",
+      "label": "默认游戏模式",
+      "description": "新玩家首次进入服务器时的默认模式",
+      "category": "basic",
+      "type": "enum",
+      "options": [
+        { "value": "survival", "label": "生存模式" },
+        { "value": "creative", "label": "创造模式" },
+        { "value": "adventure", "label": "冒险模式" },
+        { "value": "spectator", "label": "旁观模式" }
+      ],
+      "allow_custom": false,
+      "default": "survival"
+    },
+    {
+      "key": "difficulty",
+      "label": "游戏难度",
+      "description": "控制怪物伤害、饥饿度消耗与自然生成难度",
+      "category": "basic",
+      "type": "enum",
+      "options": [
+        { "value": "peaceful", "label": "和平" },
+        { "value": "easy", "label": "简单" },
+        { "value": "normal", "label": "普通" },
+        { "value": "hard", "label": "困难" }
+      ],
+      "allow_custom": false,
+      "default": "easy"
+    },
+    {
+      "key": "force-gamemode",
+      "label": "强制默认游戏模式",
+      "description": "开启后玩家每次重进服务器都会被重置为默认游戏模式",
+      "category": "basic",
+      "type": "bool",
+      "default": "false"
+    },
+    {
+      "key": "hardcore",
+      "label": "极限模式",
+      "description": "开启后锁定困难难度，玩家死亡后将被设为旁观模式或封禁",
+      "category": "basic",
+      "type": "bool",
+      "default": "false"
+    },
+    {
+      "key": "server-ip",
+      "label": "绑定监听 IP",
+      "description": "指定服务端绑定的本地网卡 IP；通常留空以监听全部网卡",
+      "category": "basic",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "pvp",
+      "label": "允许玩家对战（PvP）",
+      "description": "是否允许玩家之间互相攻击造成伤害（仅影响玩家直接攻击）",
+      "category": "gameplay",
+      "type": "bool",
+      "default": "true",
+      "removed_in": "1.21.9",
+      "deprecation_note": "MC 1.21.9+ 已将该项迁移为游戏规则，请在控制台使用 /gamerule pvp 调整"
+    },
+    {
+      "key": "allow-flight",
+      "label": "允许生存飞行",
+      "description": "允许玩家在生存模式下使用模组/插件飞行而不被服务端反作弊踢出",
+      "category": "gameplay",
+      "type": "bool",
+      "default": "false"
+    },
+    {
+      "key": "allow-nether",
+      "label": "开启下界维度",
+      "description": "允许玩家通过下界传送门前往下界（地狱）",
+      "category": "gameplay",
+      "type": "bool",
+      "default": "true",
+      "removed_in": "1.21.9",
+      "deprecation_note": "MC 1.21.9+ 已迁移为游戏规则 /gamerule allow_entering_nether_using_portals"
+    },
+    {
+      "key": "enable-command-block",
+      "label": "启用命令方块",
+      "description": "允许世界中的命令方块执行指令（红石/RPG 地图常需开启）",
+      "category": "gameplay",
+      "type": "bool",
+      "default": "false",
+      "removed_in": "1.21.9",
+      "deprecation_note": "MC 1.21.9+ 已由世界级游戏规则接管，此键将被服务端忽略"
+    },
+    {
+      "key": "spawn-monsters",
+      "label": "生成敌对怪物",
+      "description": "允许僵尸、骷髅等敌对怪物自然生成（和平难度下强制不生成）",
+      "category": "gameplay",
+      "type": "bool",
+      "default": "true",
+      "removed_in": "1.21.9",
+      "deprecation_note": "MC 1.21.9+ 已迁移为游戏规则 /gamerule spawn_monsters"
+    },
+    {
+      "key": "spawn-animals",
+      "label": "生成友好动物",
+      "description": "允许羊、牛、猪等被动友好动物自然生成",
+      "category": "gameplay",
+      "type": "bool",
+      "default": "true",
+      "removed_in": "1.21.2",
+      "deprecation_note": "MC 1.21.2+ 已从 server.properties 移除该配置项"
+    },
+    {
+      "key": "spawn-npcs",
+      "label": "生成村民 NPC",
+      "description": "允许村庄和世界自然生成村民",
+      "category": "gameplay",
+      "type": "bool",
+      "default": "true",
+      "removed_in": "1.21.2",
+      "deprecation_note": "MC 1.21.2+ 已从 server.properties 移除该配置项"
+    },
+    {
+      "key": "spawn-protection",
+      "label": "出生点保护半径",
+      "description": "非管理员无法破坏或交互出生点周围该半径内的方块（0 为关闭保护）",
+      "category": "gameplay",
+      "type": "int",
+      "min": 0,
+      "max": 10000,
+      "step": 1,
+      "default": "16"
+    },
+    {
+      "key": "player-idle-timeout",
+      "label": "玩家挂机踢出时间（分钟）",
+      "description": "玩家无任何操作达到该分钟数后自动踢出（0 表示不踢出）",
+      "category": "gameplay",
+      "type": "int",
+      "min": 0,
+      "max": 1440,
+      "step": 5,
+      "default": "0"
+    },
+    {
+      "key": "accepts-transfers",
+      "label": "允许跨服转移连接",
+      "description": "允许接收其他服务器通过 Transfer 数据包转移过来的玩家（MC 1.20.5+）",
+      "category": "gameplay",
+      "type": "bool",
+      "default": "false",
+      "since": "1.20.5"
+    },
+    {
+      "key": "enable-code-of-conduct",
+      "label": "启用服务器行为准则",
+      "description": "开启后读取 codeofconduct/ 目录内的语言文本并在玩家进服时展示确认",
+      "category": "gameplay",
+      "type": "bool",
+      "default": "false",
+      "since": "1.21.9"
+    },
+    {
+      "key": "level-name",
+      "label": "世界存档目录名",
+      "description": "主世界文件夹名称；修改后下次启动将加载或生成对应名称的新世界",
+      "category": "world",
+      "type": "string",
+      "default": "world"
+    },
+    {
+      "key": "level-seed",
+      "label": "世界地形种子",
+      "description": "首次生成新世界时使用的地图种子，留空则随机生成",
+      "category": "world",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "level-type",
+      "label": "世界生成类型",
+      "description": "新建世界采用的地形预设（支持自定义模组世界类型）",
+      "category": "world",
+      "type": "enum",
+      "options": [
+        { "value": "minecraft:normal", "label": "默认世界" },
+        { "value": "minecraft:flat", "label": "超平坦" },
+        { "value": "minecraft:large_biomes", "label": "大型生物群系" },
+        { "value": "minecraft:amplified", "label": "放大化" },
+        { "value": "minecraft:single_biome_surface", "label": "单一生物群系" }
+      ],
+      "allow_custom": true,
+      "default": "minecraft:normal"
+    },
+    {
+      "key": "generate-structures",
+      "label": "生成自然结构",
+      "description": "控制新生成的区块中是否包含村庄、神殿、要塞等建筑结构",
+      "category": "world",
+      "type": "bool",
+      "default": "true"
+    },
+    {
+      "key": "max-world-size",
+      "label": "世界边界最大半径",
+      "description": "允许设置的世界边界最大半径（单位：格，默认 29999984）",
+      "category": "world",
+      "type": "int",
+      "min": 1,
+      "max": 29999984,
+      "step": 1000,
+      "default": "29999984"
+    },
+    {
+      "key": "generator-settings",
+      "label": "自定义世界生成器参数",
+      "description": "超平坦或自定义生成器使用的 JSON 配置字符串",
+      "category": "world",
+      "type": "string",
+      "default": "{}"
+    },
+    {
+      "key": "initial-enabled-packs",
+      "label": "初始启用的数据包",
+      "description": "新建世界时默认启用的数据包列表（逗号分隔，如 vanilla,trade_rebalance）",
+      "category": "world",
+      "type": "string",
+      "default": "vanilla",
+      "since": "1.19.3"
+    },
+    {
+      "key": "initial-disabled-packs",
+      "label": "初始禁用的数据包",
+      "description": "新建世界时明确不自动启用的数据包列表（逗号分隔）",
+      "category": "world",
+      "type": "string",
+      "default": "",
+      "since": "1.19.3"
+    },
+    {
+      "key": "max-build-height",
+      "label": "最大建筑高度",
+      "description": "旧版本限制玩家可放置方块的最大 Y 坐标高度（需为 8 的倍数）",
+      "category": "world",
+      "type": "int",
+      "min": 64,
+      "max": 2048,
+      "step": 16,
+      "default": "256",
+      "removed_in": "1.17",
+      "deprecation_note": "MC 1.17+ 已由维度类型数据包定义世界高度，此项仅对旧版生效"
+    },
+    {
+      "key": "view-distance",
+      "label": "视距（区块）",
+      "description": "服务端向每名客户端同步的可见区块半径（3~32，越高越消耗内存与带宽）",
+      "category": "network_perf",
+      "type": "int",
+      "min": 3,
+      "max": 32,
+      "step": 1,
+      "default": "10"
+    },
+    {
+      "key": "simulation-distance",
+      "label": "模拟距离（区块）",
+      "description": "实体、生物、作物与红石保持运算活跃的区块半径（3~32）",
+      "category": "network_perf",
+      "type": "int",
+      "min": 3,
+      "max": 32,
+      "step": 1,
+      "default": "10",
+      "since": "1.18"
+    },
+    {
+      "key": "pause-when-empty-seconds",
+      "label": "空服自动暂停（秒）",
+      "description": "无玩家在线达到该秒数后暂停世界 Tick 以节省 CPU（设为 -1 或 0 可关闭）",
+      "category": "network_perf",
+      "type": "int",
+      "min": -1,
+      "max": 86400,
+      "step": 10,
+      "default": "60",
+      "since": "1.21.2"
+    },
+    {
+      "key": "network-compression-threshold",
+      "label": "网络数据包压缩阈值（字节）",
+      "description": "大于等于该字节数的数据包启用压缩；设为 -1 完全禁用压缩",
+      "category": "network_perf",
+      "type": "int",
+      "min": -1,
+      "max": 65535,
+      "step": 64,
+      "default": "256"
+    },
+    {
+      "key": "max-tick-time",
+      "label": "单 Tick 超时看门狗（毫秒）",
+      "description": "单个游戏刻耗时超过此值将自动判定卡死并停服；大型整合包建议调大或设为 -1 禁用",
+      "category": "network_perf",
+      "type": "int",
+      "min": -1,
+      "max": 600000,
+      "step": 1000,
+      "default": "60000"
+    },
+    {
+      "key": "entity-broadcast-range-percentage",
+      "label": "实体广播距离比例（%）",
+      "description": "控制实体渲染同步距离百分比（10~1000，适当调低可显著节省带宽）",
+      "category": "network_perf",
+      "type": "int",
+      "min": 10,
+      "max": 1000,
+      "step": 10,
+      "default": "100",
+      "since": "1.16"
+    },
+    {
+      "key": "sync-chunk-writes",
+      "label": "同步区块写盘",
+      "description": "开启可降低异常断电导致存档损坏的风险；关闭可减轻磁盘 IO 压力",
+      "category": "network_perf",
+      "type": "bool",
+      "default": "true",
+      "since": "1.16"
+    },
+    {
+      "key": "use-native-transport",
+      "label": "启用原生网络传输优化",
+      "description": "在 Linux 下使用 epoll 提升网络数据包收发性能（建议开启）",
+      "category": "network_perf",
+      "type": "bool",
+      "default": "true"
+    },
+    {
+      "key": "rate-limit",
+      "label": "单玩家发包速率限制",
+      "description": "限制每名玩家每秒允许发送的数据包数量，超出将被踢出（0 为不限）",
+      "category": "network_perf",
+      "type": "int",
+      "min": 0,
+      "max": 100000,
+      "step": 100,
+      "default": "0",
+      "since": "1.16.2"
+    },
+    {
+      "key": "region-file-compression",
+      "label": "区块存储压缩算法",
+      "description": "存档区域文件（.mca）压缩格式；LZ4 读写速度更快但占用空间略大",
+      "category": "network_perf",
+      "type": "enum",
+      "options": [
+        { "value": "deflate", "label": "Deflate（默认平衡）" },
+        { "value": "lz4", "label": "LZ4（高性能读写）" },
+        { "value": "none", "label": "不压缩（最大体积）" }
+      ],
+      "allow_custom": true,
+      "default": "deflate",
+      "since": "1.20.5"
+    },
+    {
+      "key": "max-chained-neighbor-updates",
+      "label": "连续方块更新深度上限",
+      "description": "限制单次连锁方块更新最大次数以防崩服机（负数表示不限制）",
+      "category": "network_perf",
+      "type": "int",
+      "min": -1,
+      "max": 10000000,
+      "step": 100000,
+      "default": "1000000",
+      "since": "1.19"
+    },
+    {
+      "key": "online-mode",
+      "label": "正版账号验证",
+      "description": "开启后仅允许微软正版账号进入；若好友使用离线/外置账号联机请关闭",
+      "category": "security_admin",
+      "type": "bool",
+      "default": "true"
+    },
+    {
+      "key": "white-list",
+      "label": "启用白名单",
+      "description": "开启后仅 whitelist.json 内的玩家及管理员可以进入服务器",
+      "category": "security_admin",
+      "type": "bool",
+      "default": "false"
+    },
+    {
+      "key": "enforce-whitelist",
+      "label": "强制执行白名单",
+      "description": "重载白名单时自动踢出不在白名单内的当前在线玩家",
+      "category": "security_admin",
+      "type": "bool",
+      "default": "false"
+    },
+    {
+      "key": "enforce-secure-profile",
+      "label": "强制安全聊天签名",
+      "description": "要求玩家持有 Mojang 聊天签名公钥；离线服或部分聊天插件建议关闭",
+      "category": "security_admin",
+      "type": "bool",
+      "default": "true",
+      "since": "1.19"
+    },
+    {
+      "key": "op-permission-level",
+      "label": "默认管理员（OP）权限等级",
+      "description": "通过 /op 授予管理员时分配的默认权限级别（1~4）",
+      "category": "security_admin",
+      "type": "enum",
+      "options": [
+        { "value": "1", "label": "1 级（绕过出生点保护）" },
+        { "value": "2", "label": "2 级（常用指令与命令方块）" },
+        { "value": "3", "label": "3 级（踢人 / 封禁 / OP 管理）" },
+        { "value": "4", "label": "4 级（全部权限含停服指令）" }
+      ],
+      "allow_custom": false,
+      "default": "4"
+    },
+    {
+      "key": "function-permission-level",
+      "label": "数据包函数权限等级",
+      "description": "数据包 .mcfunction 脚本可执行指令的最高权限级别（1~4）",
+      "category": "security_admin",
+      "type": "enum",
+      "options": [
+        { "value": "1", "label": "1 级（基础）" },
+        { "value": "2", "label": "2 级（默认，允许常规指令）" },
+        { "value": "3", "label": "3 级（管理指令）" },
+        { "value": "4", "label": "4 级（全部权限）" }
+      ],
+      "allow_custom": false,
+      "default": "2"
+    },
+    {
+      "key": "hide-online-players",
+      "label": "隐藏在线玩家列表",
+      "description": "在多人游戏列表探测状态时不返回当前在线玩家名单",
+      "category": "security_admin",
+      "type": "bool",
+      "default": "false",
+      "since": "1.18"
+    },
+    {
+      "key": "prevent-proxy-connections",
+      "label": "拦截代理与 VPN 连接",
+      "description": "开启后若玩家正版验证 IP 与实际连接 IP 不一致则拒绝进入",
+      "category": "security_admin",
+      "type": "bool",
+      "default": "false"
+    },
+    {
+      "key": "enable-status",
+      "label": "显示服务器在线状态",
+      "description": "关闭后服务器在多人游戏列表中显示离线，但玩家仍可直接连接进入",
+      "category": "security_admin",
+      "type": "bool",
+      "default": "true",
+      "since": "1.16"
+    },
+    {
+      "key": "log-ips",
+      "label": "在日志中记录玩家 IP",
+      "description": "开启后控制台与日志文件将记录加入服务器的玩家 IP 地址",
+      "category": "security_admin",
+      "type": "bool",
+      "default": "true",
+      "since": "1.20.2"
+    },
+    {
+      "key": "text-filtering-config",
+      "label": "聊天文本过滤配置",
+      "description": "供第三方或 Realms 聊天审查服务使用的过滤配置参数（普通自建服留空）",
+      "category": "security_admin",
+      "type": "string",
+      "default": "",
+      "since": "1.16.4"
+    },
+    {
+      "key": "text-filtering-version",
+      "label": "文本过滤配置格式版本",
+      "description": "text-filtering-config 使用的协议格式版本（0 为旧版，1 为新版）",
+      "category": "security_admin",
+      "type": "int",
+      "min": 0,
+      "max": 1,
+      "step": 1,
+      "default": "0",
+      "since": "1.21.2"
+    },
+    {
+      "key": "enable-rcon",
+      "label": "启用 RCON 远程控制台",
+      "description": "开启后允许通过 RCON TCP 协议远程向服务端发送管理指令",
+      "category": "management",
+      "type": "bool",
+      "default": "false"
+    },
+    {
+      "key": "rcon.port",
+      "label": "RCON 监听端口",
+      "description": "RCON 远程控制服务的 TCP 监听端口（默认 25575）",
+      "category": "management",
+      "type": "int",
+      "min": 1,
+      "max": 65535,
+      "step": 1,
+      "default": "25575"
+    },
+    {
+      "key": "rcon.password",
+      "label": "RCON 连接密码",
+      "description": "启用 RCON 时必须设置强密码以防止未授权远程执行命令",
+      "category": "management",
+      "type": "string",
+      "secret": true,
+      "default": ""
+    },
+    {
+      "key": "broadcast-rcon-to-ops",
+      "label": "向 OP 广播 RCON 指令",
+      "description": "将通过 RCON 执行的指令输出同步广播给在线管理员",
+      "category": "management",
+      "type": "bool",
+      "default": "true"
+    },
+    {
+      "key": "broadcast-console-to-ops",
+      "label": "向 OP 广播控制台指令",
+      "description": "将在服务端控制台执行的指令输出同步广播给在线管理员",
+      "category": "management",
+      "type": "bool",
+      "default": "true"
+    },
+    {
+      "key": "enable-query",
+      "label": "启用 Query 查询协议",
+      "description": "开启 GameSpy4 UDP 协议供外部监控工具查询服务器状态与玩家列表",
+      "category": "management",
+      "type": "bool",
+      "default": "false"
+    },
+    {
+      "key": "query.port",
+      "label": "Query 监听端口",
+      "description": "GameSpy4 Query 查询服务的 UDP 监听端口（默认 25565）",
+      "category": "management",
+      "type": "int",
+      "min": 1,
+      "max": 65535,
+      "step": 1,
+      "default": "25565"
+    },
+    {
+      "key": "enable-jmx-monitoring",
+      "label": "启用 JMX 性能监控",
+      "description": "向 JVM 暴露服务端 Tick 耗时等 MBean 性能指标供监控采集",
+      "category": "management",
+      "type": "bool",
+      "default": "false",
+      "since": "1.16"
+    },
+    {
+      "key": "status-heartbeat-interval",
+      "label": "管理协议状态心跳间隔（秒）",
+      "description": "Server Management Protocol 向客户端推送状态心跳的间隔（0 表示关闭）",
+      "category": "management",
+      "type": "int",
+      "min": 0,
+      "max": 86400,
+      "step": 5,
+      "default": "0",
+      "since": "1.21.9"
+    },
+    {
+      "key": "management-server-enabled",
+      "label": "启用内置管理协议（MSMP）",
+      "description": "开启 MC 1.21.9+ 原生 WebSocket JSON-RPC 服务器管理接口",
+      "category": "management",
+      "type": "bool",
+      "default": "false",
+      "since": "1.21.9"
+    },
+    {
+      "key": "management-server-host",
+      "label": "管理协议绑定地址",
+      "description": "内置管理协议监听的主机地址（默认 localhost 仅限本机访问）",
+      "category": "management",
+      "type": "string",
+      "default": "localhost",
+      "since": "1.21.9"
+    },
+    {
+      "key": "management-server-port",
+      "label": "管理协议监听端口",
+      "description": "内置管理协议端口（0 表示未指定/自动分配，常用如 25585）",
+      "category": "management",
+      "type": "int",
+      "min": 0,
+      "max": 65535,
+      "step": 1,
+      "default": "0",
+      "since": "1.21.9"
+    },
+    {
+      "key": "management-server-secret",
+      "label": "管理协议鉴权密钥",
+      "description": "外部管理工具连接所需的认证令牌（留空时服务端首次启动自动生成 40 位密钥）",
+      "category": "management",
+      "type": "string",
+      "secret": true,
+      "default": "",
+      "since": "1.21.9"
+    },
+    {
+      "key": "management-server-allowed-origins",
+      "label": "管理协议允许的 Origin 列表",
+      "description": "允许浏览器管理端跨域连接的 Origin 白名单（逗号分隔，留空禁止浏览器连接）",
+      "category": "management",
+      "type": "string",
+      "default": "",
+      "since": "1.21.9"
+    },
+    {
+      "key": "management-server-tls-enabled",
+      "label": "管理协议启用 TLS 加密",
+      "description": "开启后强制通过 WSS/TLS 加密连接管理接口（默认开启）",
+      "category": "management",
+      "type": "bool",
+      "default": "true",
+      "since": "1.21.9"
+    },
+    {
+      "key": "management-server-tls-keystore",
+      "label": "管理协议 TLS 密钥库路径",
+      "description": "自定义 PKCS12 (.p12) TLS 证书密钥库文件路径",
+      "category": "management",
+      "type": "string",
+      "default": "",
+      "since": "1.21.9"
+    },
+    {
+      "key": "management-server-tls-keystore-password",
+      "label": "管理协议 TLS 密钥库密码",
+      "description": "用于解锁自定义 PKCS12 密钥库文件的密码",
+      "category": "management",
+      "type": "string",
+      "secret": true,
+      "default": "",
+      "since": "1.21.9"
+    },
+    {
+      "key": "resource-pack",
+      "label": "服务器资源包链接",
+      "description": "玩家进服时自动提示下载的资源包 ZIP 直链 URL（需转义或直接填写标准 URL）",
+      "category": "advanced_other",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "resource-pack-sha1",
+      "label": "资源包 SHA-1 校验码",
+      "description": "可选 40 位十六进制 SHA-1 摘要，用于校验下载的资源包完整性",
+      "category": "advanced_other",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "key": "resource-pack-id",
+      "label": "资源包唯一 UUID",
+      "description": "用于标识服务器资源包的自定义 UUID（MC 1.20.3+，留空按 URL 自动生成）",
+      "category": "advanced_other",
+      "type": "string",
+      "default": "",
+      "since": "1.20.3"
+    },
+    {
+      "key": "require-resource-pack",
+      "label": "强制加载服务器资源包",
+      "description": "开启后若玩家拒绝下载并启用服务器资源包，将被自动断开连接",
+      "category": "advanced_other",
+      "type": "bool",
+      "default": "false",
+      "since": "1.17"
+    },
+    {
+      "key": "resource-pack-prompt",
+      "label": "资源包提示文案",
+      "description": "弹出资源包确认窗口时展示给玩家的自定义提示消息（支持聊天 JSON 组件）",
+      "category": "advanced_other",
+      "type": "string",
+      "default": "",
+      "since": "1.17"
+    },
+    {
+      "key": "bug-report-link",
+      "label": "服务器问题反馈链接",
+      "description": "显示在客户端暂停界面中的「反馈问题」自定义网页 URL（MC 1.21+）",
+      "category": "advanced_other",
+      "type": "string",
+      "default": "",
+      "since": "1.21"
+    }
+  ]
+}

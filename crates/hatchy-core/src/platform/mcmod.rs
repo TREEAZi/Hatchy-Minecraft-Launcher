@@ -9,15 +9,19 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
+use crate::download::{
+    BytesDownloadRequest, DownloadEngine, SourceStrategy, TransferPolicy, write_file_atomic,
+};
 use crate::error::{CoreError, Result};
 
 /// 默认本地缓存有效期：7 天。
 pub const MCMOD_CACHE_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
+/// MC 百科单份映射 CSV 的最大安全体积（16 MiB）。
+const MAX_MCMOD_CSV_BYTES: usize = 16 * 1024 * 1024;
 
 /// 开源映射表多镜像源地址（按国内直连速度与稳定性排序，依次回退）。
 const MCMOD_CSV_MIRROR_BASES: &[&str] = &[
@@ -25,8 +29,6 @@ const MCMOD_CSV_MIRROR_BASES: &[&str] = &[
     "https://cdn.jsdelivr.net/gh/HMCL-dev/HMCL@main/HMCL/src/main/resources/assets/addon",
     "https://raw.githubusercontent.com/HMCL-dev/HMCL/main/HMCL/src/main/resources/assets/addon",
 ];
-
-static MCMOD_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// 单条 MC 百科词条元数据（模组或整合包）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -268,6 +270,100 @@ impl McmodDatabase {
             .and_then(|&idx| self.entries.get(idx))
     }
 
+    /// 综合匹配本地 Mod 文件对应的 MC 百科词条。
+    ///
+    /// 匹配优先级：
+    /// 1. JAR 内解析出的 `mod_id`（精确查 `modid` / `modrinth_slug` / `curseforge_slug`）
+    /// 2. Modrinth 反查到的 `slug` 与项目标题
+    /// 3. JAR 内解析出的模组展示名 `mod_name`
+    /// 4. 文件名信息兜底（识别 `[中文名]` 前缀并精确匹配词条中文译名，或剥离版本号后缀匹配 `modid`/`slug`/`en_name`）
+    pub fn lookup_local_mod(
+        &self,
+        mod_id: Option<&str>,
+        modrinth_slug: Option<&str>,
+        mod_name: Option<&str>,
+        file_stem: &str,
+    ) -> Option<&McmodEntry> {
+        // 1. 优先用 JAR 内真实 mod_id 精确匹配
+        if let Some(mid) = mod_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(entry) = self.lookup_by_modid(mid) {
+                return Some(entry);
+            }
+            let slug_key = clean_slug(mid);
+            if let Some(&idx) = self.mod_by_modrinth_slug.get(&slug_key) {
+                return self.entries.get(idx);
+            }
+            if let Some(&idx) = self.mod_by_curseforge_slug.get(&slug_key) {
+                return self.entries.get(idx);
+            }
+            let dashed = slug_key.replace('_', "-");
+            if let Some(&idx) = self.mod_by_modrinth_slug.get(&dashed) {
+                return self.entries.get(idx);
+            }
+            if let Some(&idx) = self.mod_by_curseforge_slug.get(&dashed) {
+                return self.entries.get(idx);
+            }
+        }
+
+        // 2. 用 Modrinth 反查到的 slug / 项目名匹配
+        if let Some(slug) = modrinth_slug.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(entry) = self.lookup_modrinth_mod(slug, mod_name.unwrap_or(""))
+        {
+            return Some(entry);
+        }
+
+        // 3. 用 JAR 元数据声明的模组名称匹配
+        if let Some(name) = mod_name.map(str::trim).filter(|s| !s.is_empty()) {
+            let name_key = normalize_name_key(name);
+            if !name_key.is_empty()
+                && let Some(&idx) = self.mod_by_en_name.get(&name_key)
+            {
+                return self.entries.get(idx);
+            }
+            if let Some(entry) = self.lookup_by_modid(name) {
+                return Some(entry);
+            }
+        }
+
+        // 4. 文件名兜底：若存在 `[中文译名]` 前缀，按中文译名精确匹配
+        if let Some(zh_prefix) = extract_zh_prefix(file_stem)
+            && contains_cjk(zh_prefix)
+        {
+            let target_zh = normalize_name_key(zh_prefix);
+            if !target_zh.is_empty()
+                && let Some(entry) = self
+                    .entries
+                    .iter()
+                    .find(|e| !e.is_modpack && normalize_name_key(&e.zh_name) == target_zh)
+            {
+                return Some(entry);
+            }
+        }
+
+        // 5. 剥离 `[前缀]` 与版本号片段后的主干名称兜底匹配
+        let base_token = strip_mod_filename_to_slug_guess(file_stem);
+        if base_token.len() >= 2 {
+            if let Some(entry) = self.lookup_by_modid(&base_token) {
+                return Some(entry);
+            }
+            let slug_key = clean_slug(&base_token);
+            if let Some(&idx) = self.mod_by_modrinth_slug.get(&slug_key) {
+                return self.entries.get(idx);
+            }
+            if let Some(&idx) = self.mod_by_curseforge_slug.get(&slug_key) {
+                return self.entries.get(idx);
+            }
+            let norm = normalize_name_key(&base_token);
+            if norm.len() >= 3
+                && let Some(&idx) = self.mod_by_en_name.get(&norm)
+            {
+                return self.entries.get(idx);
+            }
+        }
+
+        None
+    }
+
     /// 中文关键词转英文 `slug` / 英文原名前置匹配（纯英文或未命中时原样透传）。
     ///
     /// 匹配优先级：
@@ -493,8 +589,8 @@ pub async fn refresh_mcmod_database(
         ));
     }
 
-    atomic_write_text(&mod_path, &mod_csv).await?;
-    atomic_write_text(&modpack_path, &modpack_csv).await?;
+    write_file_atomic(&mod_path, mod_csv.as_bytes()).await?;
+    write_file_atomic(&modpack_path, modpack_csv.as_bytes()).await?;
 
     info!(
         mods = db.mod_count(),
@@ -506,58 +602,91 @@ pub async fn refresh_mcmod_database(
 }
 
 async fn fetch_csv_from_mirrors(client: &reqwest::Client, file_name: &str) -> Result<String> {
-    let mut last_err: Option<String> = None;
-    for base in MCMOD_CSV_MIRROR_BASES {
-        let url = format!("{base}/{file_name}");
-        debug!(url = %url, "尝试拉取 MC 百科映射表");
-        match client
-            .get(&url)
-            .timeout(Duration::from_secs(20))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => match resp.text().await {
-                Ok(text) if text.len() >= 128 => return Ok(text),
-                Ok(_) => {
-                    last_err = Some(format!("{url}: 返回内容过短"));
-                }
-                Err(err) => {
-                    last_err = Some(format!("{url}: 读取响应失败 ({err})"));
-                }
-            },
-            Ok(resp) => {
-                last_err = Some(format!("{url}: HTTP {}", resp.status()));
-            }
-            Err(err) => {
-                last_err = Some(format!("{url}: {err}"));
-            }
-        }
-        warn!(
-            file = file_name,
-            mirror = base,
-            reason = last_err.as_deref().unwrap_or("unknown"),
-            "当前镜像拉取 MC 百科映射表失败，自动切换下一个源"
-        );
-    }
+    let urls: Vec<String> = MCMOD_CSV_MIRROR_BASES
+        .iter()
+        .map(|base| format!("{base}/{file_name}"))
+        .collect();
+    debug!(file = file_name, mirrors = urls.len(), "经统一引擎多源拉取 MC 百科映射表");
 
-    Err(CoreError::Loader(format!(
-        "所有镜像均无法拉取 MC 百科映射表 {file_name}: {}",
-        last_err.unwrap_or_else(|| "未知网络错误".into())
-    )))
+    let engine = DownloadEngine::with_client(client.clone());
+    let req = BytesDownloadRequest::new(
+        format!("mcmod/{file_name}"),
+        SourceStrategy::sequential(urls, 0),
+        MAX_MCMOD_CSV_BYTES,
+    )
+    .with_policy(
+        TransferPolicy::default()
+            .without_resume()
+            .with_timeouts(Duration::from_secs(20), Duration::from_secs(20)),
+    );
+
+    let bytes = engine
+        .download_bytes(&req, None)
+        .await
+        .map_err(|err| CoreError::Loader(format!("所有镜像均无法拉取 MC 百科映射表 {file_name}: {err}")))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|err| CoreError::Loader(format!("MC 百科映射表 {file_name} 编码无效: {err}")))?;
+    if text.len() < 128 {
+        return Err(CoreError::Loader(format!(
+            "MC 百科映射表 {file_name} 返回内容过短"
+        )));
+    }
+    Ok(text)
 }
 
-async fn atomic_write_text(dest: &Path, content: &str) -> Result<()> {
-    let seq = MCMOD_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = dest.with_extension(format!("csv.tmp.{seq}"));
-    tokio::fs::write(&tmp, content.as_bytes()).await?;
-    if dest.exists() {
-        let _ = tokio::fs::remove_file(dest).await;
+/// 构造 MC 百科站内搜索页链接（用于词库暂未精确收录的小众 Mod 兜底跳转）。
+pub fn mcmod_search_url(keyword: &str) -> String {
+    let trimmed = keyword.trim();
+    let encoded = percent_encode_query_component(trimmed);
+    format!("https://search.mcmod.cn/s?key={encoded}")
+}
+
+fn percent_encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push('+');
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
     }
-    if let Err(err) = tokio::fs::rename(&tmp, dest).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(CoreError::Io(err));
+    out
+}
+
+/// 从本地 Mod 文件名中剥离 `[中文前缀]`、常见加载器词段与版本号，猜测核心 slug/modid。
+fn strip_mod_filename_to_slug_guess(file_stem: &str) -> String {
+    let mut s = file_stem.trim();
+    if let Some(rest) = s.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        s = rest[end + 1..].trim();
     }
-    Ok(())
+    // 按 `-` / `_` / `+` 分段，遇到首个以数字开头的版本段或加载器标识即截断
+    let mut kept = Vec::new();
+    for seg in s.split(['-', '_', '+']) {
+        let seg_trim = seg.trim();
+        if seg_trim.is_empty() {
+            continue;
+        }
+        let lower = seg_trim.to_ascii_lowercase();
+        let starts_with_ver = seg_trim.chars().next().is_some_and(|c| c.is_ascii_digit())
+            || (lower.starts_with('v')
+                && seg_trim.chars().nth(1).is_some_and(|c| c.is_ascii_digit()))
+            || (lower.starts_with("mc")
+                && seg_trim.chars().nth(2).is_some_and(|c| c.is_ascii_digit()));
+        let is_loader_tag = matches!(
+            lower.as_str(),
+            "fabric" | "forge" | "neoforge" | "quilt" | "mc" | "mod" | "client" | "universal"
+        );
+        if !kept.is_empty() && (starts_with_ver || is_loader_tag) {
+            break;
+        }
+        kept.push(seg_trim);
+    }
+    kept.join("-")
 }
 
 /// 清洗 CSV 中的 slug/modid 字段（去空白、去尾部误录引号并统一转小写）。
@@ -732,6 +861,40 @@ mod tests {
         assert_eq!(
             db.resolve_search_query("未收录的模组名", false, false),
             "未收录的模组名"
+        );
+    }
+
+    #[test]
+    fn lookup_local_mod_matches_by_modid_name_zh_prefix_and_filename() {
+        let db = McmodDatabase::parse_from_csv(SAMPLE_MOD_CSV, SAMPLE_MODPACK_CSV);
+        // 1. 通过 JAR modid 精准命中
+        assert_eq!(
+            db.lookup_local_mod(Some("sodium"), None, None, "unknown-file")
+                .map(|e| e.id),
+            Some(2785)
+        );
+        // 2. 通过 JAR displayName 命中
+        assert_eq!(
+            db.lookup_local_mod(None, None, Some("Just Enough Items"), "jei-1.21.4")
+                .map(|e| e.id),
+            Some(459)
+        );
+        // 3. 通过文件名 [中文前缀] 命中
+        assert_eq!(
+            db.lookup_local_mod(None, None, None, "[机械动力]custom-pack-1.20.1")
+                .map(|e| e.id),
+            Some(2021)
+        );
+        // 4. 通过文件名剥离版本与加载器后缀命中
+        assert_eq!(
+            db.lookup_local_mod(None, None, None, "fabric-api-0.115.0+1.21.4")
+                .map(|e| e.id),
+            Some(3124)
+        );
+        // 5. MC 百科搜索链接编码正确
+        assert_eq!(
+            mcmod_search_url("Create Mod"),
+            "https://search.mcmod.cn/s?key=Create+Mod"
         );
     }
 }

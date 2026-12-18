@@ -27,7 +27,8 @@ use hatchy_core::instance::{
 use hatchy_core::launch::diagnose_crash;
 use hatchy_core::loader::LoaderKind;
 use hatchy_core::platform::{
-    CurseForgeFile, ModpackPreview, ModrinthVersion, format_mod_filename_with_zh,
+    CurseForgeFile, ModUpdateSource, ModUpdateTarget, ModpackPreview, ModrinthVersion,
+    format_mod_filename_with_zh,
 };
 use hatchy_core::server;
 use hatchy_core::system::SystemMemoryInfo;
@@ -91,6 +92,13 @@ pub struct AppStore {
     pub versions_revision: u64,
     /// 每次单版本 Mod 更新检测/批量更新完成时递增，携带对应版本目录
     pub local_mod_updates_version_dir: Option<PathBuf>,
+    /// 流式检查 Mod 更新递增请求序号，防止旧任务延迟回包覆盖新请求
+    mod_update_check_seq: u64,
+    /// 本地 Mod `.jar` 元数据与内置图标常驻缓存（`mod_path -> LocalModMetadata`）
+    pub local_mod_meta_cache:
+        std::collections::HashMap<PathBuf, hatchy_core::instance::LocalModMetadata>,
+    /// 正在后台解析中的本地 Mod 路径集合，防止重复扫描
+    local_mod_meta_inflight: std::collections::HashSet<PathBuf>,
     /// 长期后台异步任务集合（CoreEvent 循环、2s 内存采样、冷启动任务），随 `AppStore` 存活
     _bg_tasks: Vec<Task<()>>,
     /// Toast 自动隐藏定时器任务
@@ -176,6 +184,9 @@ impl AppStore {
         bridge.send(CoreCommand::SyncMcmodDatabase {
             cache_dir: state.data_dir.join("mcmod"),
             force_refresh: false,
+        });
+        bridge.send(CoreCommand::SyncServerPropertiesSchema {
+            schemas_dir: state.schemas_dir(),
         });
 
         let mut bg_tasks = Vec::new();
@@ -274,6 +285,9 @@ impl AppStore {
             memory_refresh_epoch: 0,
             versions_revision: 0,
             local_mod_updates_version_dir: None,
+            mod_update_check_seq: 0,
+            local_mod_meta_cache: std::collections::HashMap::new(),
+            local_mod_meta_inflight: std::collections::HashSet::new(),
             _bg_tasks: bg_tasks,
             _toast_task: None,
             _dialog_task: None,
@@ -905,8 +919,10 @@ impl AppStore {
             }
             CoreEvent::JavaDownloadCancelled => {
                 self.state.java_download = None;
-                self.state
-                    .push_log(false, "[Java/INFO] 已取消 Adoptium JRE 下载任务".to_string());
+                self.state.push_log(
+                    false,
+                    "[Java/INFO] 已取消 Adoptium JRE 下载任务".to_string(),
+                );
                 self.show_toast("已取消 Java 下载", cx);
             }
             CoreEvent::AdoptiumReleasesLoaded(catalog) => {
@@ -947,32 +963,99 @@ impl AppStore {
                     cx,
                 );
             }
-            CoreEvent::LocalModUpdatesChecked {
+            CoreEvent::LocalModMetadataLoaded { metadata } => {
+                let mut remote_icon_urls = Vec::new();
+                for (path, meta) in metadata {
+                    self.local_mod_meta_inflight.remove(&path);
+                    if meta.icon_path.is_none()
+                        && let Some(url) = meta
+                            .remote_icon_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|u| !u.is_empty())
+                    {
+                        remote_icon_urls.push(url.to_string());
+                    }
+                    self.local_mod_meta_cache.insert(path, meta);
+                }
+                if !remote_icon_urls.is_empty() {
+                    self.download
+                        .update(cx, |dl, _| dl.enqueue_remote_icons(remote_icon_urls));
+                }
+                cx.notify();
+            }
+            CoreEvent::LocalModUpdatesBatch {
+                request_id,
                 version_dir,
-                result,
+                updates,
+                checked_done,
+                total,
             } => {
+                if request_id != self.mod_update_check_seq {
+                    return;
+                }
+                self.local_mod_updates_version_dir = Some(version_dir);
+                self.state.mod_update_check_progress = Some((checked_done, total));
+                if !updates.is_empty() {
+                    let remote_icon_urls: Vec<String> = updates
+                        .values()
+                        .filter_map(|info| info.icon_url.clone())
+                        .collect();
+                    if !remote_icon_urls.is_empty() {
+                        self.download
+                            .update(cx, |dl, _| dl.enqueue_remote_icons(remote_icon_urls));
+                    }
+                    self.state.local_mod_updates.extend(updates);
+                }
+                cx.notify();
+            }
+            CoreEvent::LocalModUpdatesFinished {
+                request_id,
+                version_dir,
+                error,
+            } => {
+                if request_id != self.mod_update_check_seq {
+                    return;
+                }
                 self.state.checking_mod_updates = false;
-                match result {
-                    Ok(map) => {
+                self.state.mod_update_check_progress = None;
+                match error {
+                    None => {
+                        self.local_mod_updates_version_dir = Some(version_dir);
+                        let map = &self.state.local_mod_updates;
                         let recognized = map.len();
                         let updatable = map.values().filter(|info| info.has_update()).count();
-                        self.local_mod_updates_version_dir = Some(version_dir);
-                        self.state.local_mod_updates = map;
-                        let msg = if recognized == 0 {
-                            "未在 Modrinth 匹配到当前目录中的 Mod 文件".to_string()
-                        } else if updatable == 0 {
-                            format!("已识别 {recognized} 个 Modrinth 模组，全部均为最新版本")
-                        } else {
-                            format!("已识别 {recognized} 个模组，发现 {updatable} 个可更新版本")
+                        let mr_count = map
+                            .values()
+                            .filter(|info| info.source == ModUpdateSource::Modrinth)
+                            .count();
+                        let cf_count = map
+                            .values()
+                            .filter(|info| info.source == ModUpdateSource::CurseForge)
+                            .count();
+                        let source_detail = match (mr_count, cf_count) {
+                            (m, c) if m > 0 && c > 0 => {
+                                format!("（Modrinth {m} · CurseForge {c}）")
+                            }
+                            (m, 0) if m > 0 => "（Modrinth）".to_string(),
+                            (0, c) if c > 0 => "（CurseForge）".to_string(),
+                            _ => String::new(),
                         };
-                        self.state.push_log(false, format!("[Modrinth/INFO] {msg}"));
+                        let msg = if recognized == 0 {
+                            "未在 Modrinth / CurseForge 匹配到当前目录中的 Mod 文件".to_string()
+                        } else if updatable == 0 {
+                            format!("已识别 {recognized} 个模组{source_detail}，全部均为最新版本")
+                        } else {
+                            format!(
+                                "已识别 {recognized} 个模组{source_detail}，发现 {updatable} 个可更新版本"
+                            )
+                        };
+                        self.state.push_log(false, format!("[Mods/INFO] {msg}"));
                         self.show_toast(msg, cx);
                     }
-                    Err(err) => {
-                        self.state.push_log(
-                            true,
-                            format!("[Modrinth/WARN] 检查本地 Mod 更新失败：{err}"),
-                        );
+                    Some(err) => {
+                        self.state
+                            .push_log(true, format!("[Mods/WARN] 检查本地 Mod 更新失败：{err}"));
                         self.show_toast(brief_ui_error(&err, "检查 Mod 更新失败，请稍后重试"), cx);
                     }
                 }
@@ -1160,9 +1243,7 @@ impl AppStore {
                         w.on_silent_refresh_failed(account_uuid.as_deref(), ui_err.clone(), cx);
                     });
                     let matches_active = account_uuid.as_deref().is_none_or(|u| {
-                        self.state
-                            .active_account()
-                            .is_some_and(|acc| acc.uuid == u)
+                        self.state.active_account().is_some_and(|acc| acc.uuid == u)
                     });
                     if self.state.pending_launch_after_refresh && matches_active {
                         self.state.pending_launch_after_refresh = false;
@@ -1351,6 +1432,24 @@ impl AppStore {
                 self.download.update(cx, |dl, cx| {
                     dl.on_mod_dependencies_meta_loaded(source, request_id, items, cx);
                 });
+            }
+            CoreEvent::ServerPropertiesSchemaLoaded {
+                catalog,
+                from_network,
+            } => {
+                let count = catalog.properties.len();
+                let updated = catalog.updated_at.clone();
+                self.servers.update(cx, |srv, cx| {
+                    srv.on_properties_schema_loaded(catalog, cx);
+                });
+                if from_network {
+                    self.state.push_log(
+                        false,
+                        format!(
+                            "[ServerSchema/INFO] 服务器配置 Schema 已远程热更新（{count} 项 · {updated}）"
+                        ),
+                    );
+                }
             }
             CoreEvent::McmodDatabaseLoaded {
                 db,
@@ -1848,15 +1947,16 @@ impl AppStore {
                     .update(cx, |mp, cx| mp.on_host_metrics_updated(metrics, cx));
             }
             CoreEvent::MultiplayerDisconnected { reason } => {
-                let had_reason = reason.is_some();
+                let toast_msg = reason.clone();
                 if let Some(msg) = &reason {
                     self.state
                         .push_log(true, format!("[Multiplayer/WARN] 联机断开：{msg}"));
                 }
                 self.multiplayer
                     .update(cx, |mp, cx| mp.on_disconnected(reason, cx));
-                if !had_reason {
-                    self.show_toast("已退出联机房间", cx);
+                match toast_msg {
+                    Some(msg) => self.show_toast(msg, cx),
+                    None => self.show_toast("已退出联机房间", cx),
                 }
             }
             CoreEvent::MultiplayerFailed(err) => {
@@ -2509,6 +2609,14 @@ impl AppStore {
     ) -> bool {
         match toggle_mod_enabled(mod_path) {
             Ok(new_path) => {
+                // 启停重命名时同步迁移本地元数据与更新缓存键，避免图标与 MC 百科按钮闪烁
+                if let Some(meta) = self.local_mod_meta_cache.remove(mod_path) {
+                    self.local_mod_meta_cache.insert(new_path.clone(), meta);
+                }
+                if let Some(mut upd) = self.state.local_mod_updates.remove(mod_path) {
+                    upd.file_path = new_path.clone();
+                    self.state.local_mod_updates.insert(new_path.clone(), upd);
+                }
                 let is_now_enabled = new_path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -2542,6 +2650,9 @@ impl AppStore {
     ) -> bool {
         match delete_mod(mod_path) {
             Ok(()) => {
+                self.local_mod_meta_cache.remove(mod_path);
+                self.local_mod_meta_inflight.remove(mod_path);
+                self.state.local_mod_updates.remove(mod_path);
                 self.versions_revision = self.versions_revision.wrapping_add(1);
                 self.bridge.send(CoreCommand::ScanGameDir {
                     game_dir: game_dir.to_path_buf(),
@@ -2553,6 +2664,24 @@ impl AppStore {
                 self.show_error_toast("删除 Mod 失败，请检查文件是否被占用", err, cx);
                 false
             }
+        }
+    }
+
+    /// 增量将尚未解析元数据的本地 Mod 路径派发给后台线程提取 `modid`、名称与内置图标。
+    pub fn request_local_mod_metadata(&mut self, mods: &[hatchy_core::instance::ModFileEntry]) {
+        let mut to_inspect = Vec::new();
+        for entry in mods {
+            if !self.local_mod_meta_cache.contains_key(&entry.path)
+                && self.local_mod_meta_inflight.insert(entry.path.clone())
+            {
+                to_inspect.push(entry.path.clone());
+            }
+        }
+        if !to_inspect.is_empty() {
+            self.bridge.send(CoreCommand::InspectLocalModMetadata {
+                paths: to_inspect,
+                icon_cache_dir: hatchy_core::instance::default_mod_icon_cache_dir(),
+            });
         }
     }
 
@@ -2572,21 +2701,31 @@ impl AppStore {
             self.show_toast("当前版本 mods/ 目录为空，无需检查", cx);
             return;
         }
+        self.mod_update_check_seq = self.mod_update_check_seq.wrapping_add(1);
+        let request_id = self.mod_update_check_seq;
+        let total = mods.len();
         self.state.checking_mod_updates = true;
+        self.state.mod_update_check_progress = Some((0, total));
+        self.local_mod_updates_version_dir = Some(version_dir.clone());
+        self.state.local_mod_updates.clear();
         self.bridge.send(CoreCommand::CheckLocalModUpdates {
+            request_id,
             version_dir,
             mods,
             mc_version,
             loader_kind,
         });
-        self.show_toast("正在计算本地 Mod SHA1 并查询 Modrinth 更新...", cx);
+        self.show_toast(
+            format!("开始并发流式检查 {total} 个 Mod（Modrinth + CurseForge）..."),
+            cx,
+        );
     }
 
     pub fn update_local_mods(
         &mut self,
         game_dir: PathBuf,
         version_dir: PathBuf,
-        items: Vec<(PathBuf, ModrinthVersion)>,
+        items: Vec<(PathBuf, ModUpdateTarget)>,
         toast: String,
         cx: &mut Context<Self>,
     ) {
@@ -3167,10 +3306,7 @@ impl AppStore {
             runtimes_dir,
         });
         self.show_toast(
-            format!(
-                "开始从{}下载 Java {major_version}",
-                mirror.display_name()
-            ),
+            format!("开始从{}下载 Java {major_version}", mirror.display_name()),
             cx,
         );
     }
@@ -4194,6 +4330,7 @@ impl AppStore {
             return;
         }
         let uuid = acc.uuid.clone();
+        let username = acc.username.clone();
         let (variant, raw_png_opt, label) = {
             let w = &self.wardrobe.read(cx).state;
             (
@@ -4220,6 +4357,30 @@ impl AppStore {
                 return;
             }
         };
+
+        // 覆盖云端前检查本地皮肤库是否已有当前云端皮肤，若没有则自动备份一张，防止丢失旧皮肤
+        let repo = self.state.skin_library_repo();
+        match self.wardrobe.update(cx, |w, cx| {
+            w.backup_cloud_skin_if_missing(&repo, &username, &normalized, cx)
+        }) {
+            Ok(Some(backup_name)) => {
+                self.state.push_log(
+                    false,
+                    format!("[Wardrobe/INFO] 已在同步前自动备份旧云端皮肤至本地库：{backup_name}"),
+                );
+                self.show_toast(
+                    format!("已自动备份旧云端皮肤至本地库「{backup_name}」，正在同步新皮肤..."),
+                    cx,
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.state.push_log(true, format!("[Wardrobe/WARN] {err}"));
+                self.show_error_toast("备份旧云端皮肤失败，已暂停同步以防丢失旧皮肤", err, cx);
+                return;
+            }
+        }
+
         let filename = format!("{label}.png");
         self.dispatch_wardrobe_action(
             PendingWardrobeAction::UploadSkin {
@@ -4287,7 +4448,21 @@ impl AppStore {
                                     let _ = w.reload_local_skins(&repo, cx);
                                     let _ = w.preview_saved_skin(&id, cx);
                                 });
-                                store.show_toast(format!("已保存并应用皮肤「{name}」"), cx);
+                                let is_ms = store
+                                    .state
+                                    .active_account()
+                                    .is_some_and(|a| a.kind == StoredAccountKind::Microsoft);
+                                if is_ms {
+                                    store.show_toast(
+                                        format!("已导入「{name}」并开启 3D 预览，点击「同步当前皮肤到云端」即可在游戏内生效"),
+                                        cx,
+                                    );
+                                } else {
+                                    store.show_toast(
+                                        format!("已保存「{name}」至本地皮肤库并开启 3D 预览"),
+                                        cx,
+                                    );
+                                }
                             }
                             Err(err) => {
                                 store.show_error_toast("保存皮肤至本地文件夹失败", err, cx);

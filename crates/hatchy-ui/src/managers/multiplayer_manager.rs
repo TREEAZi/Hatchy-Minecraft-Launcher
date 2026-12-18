@@ -25,8 +25,10 @@ pub struct MultiplayerManager {
     pub host_metrics: HostGuardMetrics,
     /// 本地自动扫描到的 Minecraft 局域网世界列表（UDP 4445）
     pub lan_worlds: Vec<LanWorldInfo>,
-    /// 最近一次联机错误提示
+    /// 最近一次联机错误或被动退房提示
     pub error: Option<String>,
+    /// 标记当前 `error` 是否为被动断开（如房主关房/离线）产生的待读提示，防止切回联机页时被误清除
+    sticky_notice: bool,
 }
 
 impl MultiplayerManager {
@@ -39,6 +41,7 @@ impl MultiplayerManager {
             host_metrics: HostGuardMetrics::default(),
             lan_worlds: Vec::new(),
             error: None,
+            sticky_notice: false,
         }
     }
 
@@ -47,9 +50,9 @@ impl MultiplayerManager {
         self.active_room.is_some() || self.busy
     }
 
-    /// 进入联机页面时调用：若空闲则清除上次遗留错误，并开启本地局域网世界扫描。
+    /// 进入联机页面时调用：若空闲且无未读的被动退房提示，则清除上次遗留错误，并开启本地局域网世界扫描。
     pub fn on_page_enter(&mut self, cx: &mut Context<Self>) {
-        if !self.is_session_active() {
+        if !self.is_session_active() && !self.sticky_notice {
             self.error = None;
         }
         self.bridge.send(CoreCommand::StartLanDiscovery);
@@ -63,11 +66,13 @@ impl MultiplayerManager {
 
     pub fn dismiss_error(&mut self, cx: &mut Context<Self>) {
         self.error = None;
+        self.sticky_notice = false;
         cx.notify();
     }
 
     pub fn set_error(&mut self, msg: String, cx: &mut Context<Self>) {
         self.error = Some(msg);
+        self.sticky_notice = false;
         cx.notify();
     }
 
@@ -78,6 +83,7 @@ impl MultiplayerManager {
         self.busy = true;
         self.busy_label = "正在探活本地世界并建立 P2P 隧道...".to_string();
         self.error = None;
+        self.sticky_notice = false;
         self.bridge
             .send(CoreCommand::HostMultiplayerRoom { params });
         cx.notify();
@@ -90,6 +96,7 @@ impl MultiplayerManager {
         self.busy = true;
         self.busy_label = "正在通过房间码查询并建立直连...".to_string();
         self.error = None;
+        self.sticky_notice = false;
         self.bridge
             .send(CoreCommand::JoinMultiplayerRoom { params });
         cx.notify();
@@ -123,6 +130,7 @@ impl MultiplayerManager {
         self.busy = false;
         self.busy_label.clear();
         self.error = None;
+        self.sticky_notice = false;
         self.host_metrics = HostGuardMetrics::default();
         self.active_room = Some(summary);
         cx.notify();
@@ -140,6 +148,9 @@ impl MultiplayerManager {
         self.host_metrics = HostGuardMetrics::default();
         if let Some(msg) = reason {
             self.error = Some(msg);
+            self.sticky_notice = true;
+        } else {
+            self.sticky_notice = false;
         }
         cx.notify();
     }
@@ -148,6 +159,7 @@ impl MultiplayerManager {
         self.busy = false;
         self.busy_label.clear();
         self.error = Some(err);
+        self.sticky_notice = false;
         cx.notify();
     }
 }

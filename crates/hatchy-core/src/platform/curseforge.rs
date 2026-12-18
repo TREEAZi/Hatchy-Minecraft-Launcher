@@ -7,18 +7,27 @@
 //!   才在 MCIM 超时或异常时自动降级/竞速备用节点并按需附加 `x-api-key`。
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
-use crate::download::scheduler::{DownloadScheduler, DownloadTask};
+use crate::download::{
+    BatchOptions, Checksum, DownloadEngine, FileDownloadRequest, SourceStrategy,
+    rewrite_cdn_url_to_mcim,
+};
 use crate::error::{CoreError, Result};
 use crate::loader::LoaderKind;
 use crate::platform::mcmod::{McmodDatabase, format_mod_filename_with_zh};
 use crate::platform::mod_search::{
-    ModSearchPlatform, execute_hedged_request, fetch_json_get, fetch_json_post,
+    MINECRAFT_GAME_ID, ModSearchPlatform, execute_hedged_request, fetch_json_get, fetch_json_post,
     global_mod_search_service,
+};
+use crate::platform::modrinth::{
+    LocalModUpdateInfo, ModUpdateSource, ModUpdateTarget, compute_updated_mod_dest_with_zh,
+    format_curseforge_version_label,
 };
 
 /// 保留向后兼容常量（客户端严禁硬编码或静态内嵌 CurseForge API Key，恒为 `None`）。
@@ -327,6 +336,8 @@ struct CfRawFile {
     download_url: Option<String>,
     #[serde(rename = "gameVersions", default)]
     game_versions: Vec<String>,
+    #[serde(rename = "fileFingerprint", default)]
+    file_fingerprint: u64,
     #[serde(default)]
     hashes: Vec<CfFileHash>,
     #[serde(default)]
@@ -1060,7 +1071,28 @@ pub async fn download_curseforge_file_with_dependencies(
             HashMap::new()
         };
 
-    let mut tasks: Vec<DownloadTask> = Vec::new();
+    let build_cf_req = |name: String, cf_file: &CurseForgeFile, dest: std::path::PathBuf| {
+        let primary = cf_file.resolved_download_url();
+        let edge = build_edge_cdn_url(cf_file.id, &cf_file.file_name);
+        let mut urls = Vec::with_capacity(4);
+        if let Some(mcim) = rewrite_cdn_url_to_mcim(&primary) {
+            urls.push(mcim);
+        }
+        urls.push(primary);
+        if let Some(mcim_edge) = rewrite_cdn_url_to_mcim(&edge) {
+            urls.push(mcim_edge);
+        }
+        urls.push(edge);
+
+        let mut req = FileDownloadRequest::new(name, SourceStrategy::sequential(urls, 1), dest)
+            .with_size((cf_file.file_length > 0).then_some(cf_file.file_length));
+        if let Some(sha1) = cf_file.sha1.as_deref().filter(|s| !s.trim().is_empty()) {
+            req = req.with_checksum(Checksum::Sha1(sha1.to_string()));
+        }
+        req
+    };
+
+    let mut requests: Vec<FileDownloadRequest> = Vec::new();
     let mut installed_names: Vec<String> = Vec::new();
 
     // 主模组下载任务
@@ -1070,14 +1102,11 @@ pub async fn download_curseforge_file_with_dependencies(
         .map(str::to_string)
         .unwrap_or_else(|| format_mod_filename_with_zh(root_zh_name, &file.file_name));
     installed_names.push(root_saved.clone());
-    tasks.push(DownloadTask {
-        name: format!("curseforge/{root_saved}"),
-        url: file.resolved_download_url(),
-        fallback_url: Some(build_edge_cdn_url(file.id, &file.file_name)),
-        dest: dest_dir.join(&root_saved),
-        sha1: file.sha1.clone(),
-        size: (file.file_length > 0).then_some(file.file_length),
-    });
+    requests.push(build_cf_req(
+        format!("curseforge/{root_saved}"),
+        file,
+        dest_dir.join(&root_saved),
+    ));
 
     // 递归前置下载任务
     for dep_file in &resolved_dep_files {
@@ -1089,19 +1118,16 @@ pub async fn download_curseforge_file_with_dependencies(
         let saved_name = format_mod_filename_with_zh(dep_zh_name, &dep_file.file_name);
         if !installed_names.contains(&saved_name) {
             installed_names.push(saved_name.clone());
-            tasks.push(DownloadTask {
-                name: format!("curseforge/{saved_name}"),
-                url: dep_file.resolved_download_url(),
-                fallback_url: Some(build_edge_cdn_url(dep_file.id, &dep_file.file_name)),
-                dest: dest_dir.join(&saved_name),
-                sha1: dep_file.sha1.clone(),
-                size: (dep_file.file_length > 0).then_some(dep_file.file_length),
-            });
+            requests.push(build_cf_req(
+                format!("curseforge/{saved_name}"),
+                dep_file,
+                dest_dir.join(&saved_name),
+            ));
         }
     }
 
-    DownloadScheduler::new(client.clone(), 8)
-        .run(tasks, None)
+    DownloadEngine::with_client(client.clone())
+        .download_batch(requests, BatchOptions::new(8), None, None)
         .await?;
 
     info!(
@@ -1139,6 +1165,713 @@ pub async fn download_curseforge_file(
         .into_iter()
         .next()
         .unwrap_or_else(|| file.file_name.clone()))
+}
+
+// ============================================================================
+// CurseForge Fingerprint（MurmurHash2 过滤空白字节）本地 Mod 识别、图标反查与更新
+// ============================================================================
+
+#[inline]
+const fn is_cf_whitespace(b: u8) -> bool {
+    matches!(b, 0x09 | 0x0a | 0x0d | 0x20)
+}
+
+/// 按 CurseForge 官方规范计算字节切片的 MurmurHash2 (32-bit, seed=1) 指纹（自动忽略 `\t`/`\n`/`\r`/` `）。
+pub fn compute_curseforge_fingerprint_bytes(bytes: &[u8]) -> u32 {
+    const M: u32 = 0x5bd1_e995;
+    const R: u32 = 24;
+    const SEED: u32 = 1;
+
+    let normalized_len = bytes.iter().filter(|&&b| !is_cf_whitespace(b)).count() as u32;
+    let mut h: u32 = SEED ^ normalized_len;
+    let mut chunk = [0u8; 4];
+    let mut chunk_len = 0usize;
+
+    for &b in bytes {
+        if is_cf_whitespace(b) {
+            continue;
+        }
+        chunk[chunk_len] = b;
+        chunk_len += 1;
+        if chunk_len == 4 {
+            let mut k = u32::from_le_bytes(chunk);
+            k = k.wrapping_mul(M);
+            k ^= k >> R;
+            k = k.wrapping_mul(M);
+            h = h.wrapping_mul(M);
+            h ^= k;
+            chunk_len = 0;
+        }
+    }
+
+    if chunk_len > 0 {
+        if chunk_len >= 3 {
+            h ^= u32::from(chunk[2]) << 16;
+        }
+        if chunk_len >= 2 {
+            h ^= u32::from(chunk[1]) << 8;
+        }
+        h ^= u32::from(chunk[0]);
+        h = h.wrapping_mul(M);
+    }
+
+    h ^= h >> 13;
+    h = h.wrapping_mul(M);
+    h ^= h >> 15;
+    h
+}
+
+/// 流式计算本地文件的 CurseForge MurmurHash2 指纹（常数 64 KiB 内存占用，不将大文件一次性载入内存）。
+pub fn compute_curseforge_fingerprint_file(path: &Path) -> Result<u32> {
+    const M: u32 = 0x5bd1_e995;
+    const R: u32 = 24;
+    const SEED: u32 = 1;
+
+    // 第一遍：统计去除空白字节后的有效长度
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut normalized_len: u32 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            if !is_cf_whitespace(b) {
+                normalized_len = normalized_len.wrapping_add(1);
+            }
+        }
+    }
+
+    // 第二遍：按 4 字节小端块流式混合 MurmurHash2
+    let mut file = std::fs::File::open(path)?;
+    let mut h: u32 = SEED ^ normalized_len;
+    let mut chunk = [0u8; 4];
+    let mut chunk_len = 0usize;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            if is_cf_whitespace(b) {
+                continue;
+            }
+            chunk[chunk_len] = b;
+            chunk_len += 1;
+            if chunk_len == 4 {
+                let mut k = u32::from_le_bytes(chunk);
+                k = k.wrapping_mul(M);
+                k ^= k >> R;
+                k = k.wrapping_mul(M);
+                h = h.wrapping_mul(M);
+                h ^= k;
+                chunk_len = 0;
+            }
+        }
+    }
+
+    if chunk_len > 0 {
+        if chunk_len >= 3 {
+            h ^= u32::from(chunk[2]) << 16;
+        }
+        if chunk_len >= 2 {
+            h ^= u32::from(chunk[1]) << 8;
+        }
+        h ^= u32::from(chunk[0]);
+        h = h.wrapping_mul(M);
+    }
+
+    h ^= h >> 13;
+    h = h.wrapping_mul(M);
+    h ^= h >> 15;
+    Ok(h)
+}
+
+/// CurseForge 指纹精确匹配结果（包含所属 `mod_id`、当前文件与平台返回的最新文件列表）。
+#[derive(Debug, Clone)]
+pub struct CurseForgeFingerprintMatch {
+    pub mod_id: u64,
+    pub file: CurseForgeFile,
+    pub latest_files: Vec<CurseForgeFile>,
+}
+
+#[derive(Debug, Serialize)]
+struct CfFingerprintsReq<'a> {
+    fingerprints: &'a [u32],
+}
+
+#[derive(Debug, Deserialize)]
+struct CfFingerprintsResp {
+    data: CfFingerprintsData,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CfFingerprintsData {
+    #[serde(rename = "exactMatches", default)]
+    exact_matches: Vec<CfFingerprintExactMatch>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CfFingerprintExactMatch {
+    id: u64,
+    file: CfRawFile,
+    #[serde(rename = "latestFiles", default)]
+    latest_files: Vec<CfRawFile>,
+}
+
+/// 在阻塞线程池中并发计算多个本地文件的 CurseForge MurmurHash2 指纹。
+async fn compute_files_curseforge_fingerprints_parallel(paths: Vec<PathBuf>) -> Vec<(u32, PathBuf)> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    tokio::task::spawn_blocking(move || {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let worker_count = paths.len().min(4).max(1);
+        let next_idx = AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let tx = tx.clone();
+                let paths_ref = &paths;
+                let next_idx_ref = &next_idx;
+                scope.spawn(move || {
+                    loop {
+                        let i = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(p) = paths_ref.get(i) else {
+                            break;
+                        };
+                        if let Ok(fp) = compute_curseforge_fingerprint_file(p) {
+                            let _ = tx.send((fp, p.clone()));
+                        }
+                    }
+                });
+            }
+            drop(tx);
+        });
+        rx.into_iter().collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// 批量提交 CurseForge 指纹至 `POST /v1/fingerprints/432`（MCIM 免 Key 主镜像 + 按需备用源阶梯竞速）。
+pub async fn match_curseforge_fingerprints(
+    client: &reqwest::Client,
+    api_key: &str,
+    fingerprints: &[u32],
+) -> Result<HashMap<u32, CurseForgeFingerprintMatch>> {
+    let mut out = HashMap::new();
+    if fingerprints.is_empty() {
+        return Ok(out);
+    }
+
+    let mut unique_fps = Vec::new();
+    let mut seen = HashSet::new();
+    for &fp in fingerprints {
+        if fp > 0 && seen.insert(fp) {
+            unique_fps.push(fp);
+        }
+    }
+    if unique_fps.is_empty() {
+        return Ok(out);
+    }
+
+    let svc = global_mod_search_service();
+    let endpoint_path = format!("fingerprints/{MINECRAFT_GAME_ID}");
+    let primary_url = svc.endpoints().curseforge_url(true, &endpoint_path);
+    let fallback_url = svc.endpoints().curseforge_url(false, &endpoint_path);
+    let key_override = (!api_key.trim().is_empty()).then_some(api_key.trim());
+    let fallback_auth = svc.endpoints().resolve_curseforge_fallback_auth(key_override);
+
+    let mut any_ok = false;
+    let mut last_err: Option<CoreError> = None;
+
+    for chunk in unique_fps.chunks(50) {
+        let req_body = CfFingerprintsReq {
+            fingerprints: chunk,
+        };
+        let delay = svc.effective_hedge_delay(ModSearchPlatform::CurseForge);
+        let primary_fut =
+            fetch_json_post::<_, CfFingerprintsResp>(client, &primary_url, &req_body, None);
+        let fallback_factory = fallback_auth.map(|opt_key| {
+            let key_owned = opt_key.map(str::to_string);
+            let url = fallback_url.clone();
+            move || async move {
+                fetch_json_post::<_, CfFingerprintsResp>(
+                    client,
+                    &url,
+                    &CfFingerprintsReq {
+                        fingerprints: chunk,
+                    },
+                    key_owned.as_deref(),
+                )
+                .await
+            }
+        });
+
+        match execute_hedged_request(primary_fut, fallback_factory, delay).await {
+            Ok((parsed, winner)) => {
+                if fallback_auth.is_some() {
+                    svc.record_hedge_winner(ModSearchPlatform::CurseForge, winner);
+                }
+                any_ok = true;
+                for m in parsed.data.exact_matches {
+                    let fp = m.file.file_fingerprint as u32;
+                    let mod_id = if m.id > 0 { m.id } else { m.file.mod_id };
+                    let file = raw_file_to_cf_file(m.file);
+                    let latest_files = m.latest_files.into_iter().map(raw_file_to_cf_file).collect();
+                    if fp > 0 {
+                        out.insert(
+                            fp,
+                            CurseForgeFingerprintMatch {
+                                mod_id,
+                                file,
+                                latest_files,
+                            },
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    if any_ok {
+        Ok(out)
+    } else if let Some(err) = last_err {
+        Err(err)
+    } else {
+        Ok(out)
+    }
+}
+
+/// 批量按 CurseForge 指纹静默反查本地 Mod 对应的项目摘要（`slug` / `name` / `icon_url`）。
+/// 网络失败时静默返回已成功部分，绝不阻断 UI。
+pub async fn lookup_local_mods_curseforge_meta(
+    client: &reqwest::Client,
+    api_key: &str,
+    paths: &[PathBuf],
+) -> HashMap<PathBuf, CurseForgeModSummary> {
+    if paths.is_empty() {
+        return HashMap::new();
+    }
+
+    let computed = compute_files_curseforge_fingerprints_parallel(paths.to_vec()).await;
+    let mut fp_to_paths: HashMap<u32, Vec<PathBuf>> = HashMap::new();
+    let mut fps = Vec::new();
+    for (fp, p) in computed {
+        let entry = fp_to_paths.entry(fp).or_default();
+        if entry.is_empty() {
+            fps.push(fp);
+        }
+        entry.push(p);
+    }
+    if fps.is_empty() {
+        return HashMap::new();
+    }
+
+    let Ok(matched) = match_curseforge_fingerprints(client, api_key, &fps).await else {
+        return HashMap::new();
+    };
+    if matched.is_empty() {
+        return HashMap::new();
+    }
+
+    let mod_ids: Vec<u64> = matched
+        .values()
+        .map(|m| m.mod_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let summaries = fetch_curseforge_mods_by_ids(client, api_key, &mod_ids).await;
+
+    let mut result = HashMap::new();
+    for (fp, m) in matched {
+        let Some(summary) = summaries.get(&m.mod_id) else {
+            continue;
+        };
+        if let Some(file_paths) = fp_to_paths.get(&fp) {
+            for p in file_paths {
+                result.insert(p.clone(), summary.clone());
+            }
+        }
+    }
+    result
+}
+
+/// 判断候选 CurseForge 文件是否严格新于当前本地已安装文件。
+fn is_curseforge_file_newer(candidate: &CurseForgeFile, current: &CurseForgeFile) -> bool {
+    if candidate.id == current.id {
+        return false;
+    }
+    if !candidate.file_date.is_empty() && !current.file_date.is_empty() {
+        match candidate.file_date.cmp(&current.file_date) {
+            std::cmp::Ordering::Greater => return true,
+            std::cmp::Ordering::Less => return false,
+            std::cmp::Ordering::Equal => {}
+        }
+    }
+    candidate.id > current.id
+}
+
+/// 从一组 CurseForge 候选文件中挑选兼容目标 MC 版本与加载器的最新版本（按发布时间/ID 降序，同版本优先 Release）。
+fn pick_latest_compatible_curseforge_update<'a>(
+    candidates: &'a [CurseForgeFile],
+    current: &CurseForgeFile,
+    mc_version: &str,
+    loader: LoaderKind,
+) -> Option<&'a CurseForgeFile> {
+    let mc_trimmed = mc_version.trim();
+    let target_loader = (loader != LoaderKind::Vanilla).then_some(loader);
+    let target_slug = target_loader.map(LoaderKind::slug);
+
+    let mut compatible: Vec<&CurseForgeFile> = candidates
+        .iter()
+        .filter(|f| {
+            let mc_ok = mc_trimmed.is_empty()
+                || f.mc_versions()
+                    .iter()
+                    .any(|v| v.eq_ignore_ascii_case(mc_trimmed));
+            let loader_ok = match target_slug {
+                None => true,
+                Some(slug) => {
+                    let fl = f.loaders();
+                    fl.is_empty() || fl.iter().any(|l| l.eq_ignore_ascii_case(slug))
+                }
+            };
+            mc_ok && loader_ok
+        })
+        .collect();
+
+    if compatible.is_empty() {
+        return None;
+    }
+
+    // 按发布日期降序 → 文件 ID 降序排列
+    compatible.sort_by(|a, b| {
+        b.file_date
+            .cmp(&a.file_date)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+
+    // 优先选择新于当前版本的最新 Release；若无更新的 Release，则允许更新的 Beta/Alpha（与原版保持同级或升级）
+    let newer_release = compatible
+        .iter()
+        .copied()
+        .find(|f| f.release_type == 1 && is_curseforge_file_newer(f, current));
+    if newer_release.is_some() {
+        return newer_release;
+    }
+    compatible
+        .into_iter()
+        .find(|f| f.release_type <= current.release_type.max(2) && is_curseforge_file_newer(f, current))
+}
+
+/// 流式分片通过 CurseForge 指纹识别本地 Mod 并检查更新：
+/// - 每片 20 个文件算指纹并批量识别；
+/// - `latestFiles` 已包含目标版本兼容文件的 Mod 当场立即通过 `on_batch` 回调推送；
+/// - 需要额外拉取文件列表的 Mod 并发查询，**每完成 1 个立刻推送 1 个**，实现队列式逐条呈现。
+pub async fn check_local_mods_curseforge_updates_streaming<F>(
+    client: &reqwest::Client,
+    api_key: &str,
+    paths: &[PathBuf],
+    mc_version: &str,
+    loader: LoaderKind,
+    mut on_batch: F,
+) -> Result<HashMap<PathBuf, LocalModUpdateInfo>>
+where
+    F: FnMut(HashMap<PathBuf, LocalModUpdateInfo>, usize),
+{
+    const CHUNK_SIZE: usize = 20;
+    if paths.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mc_filter = (!mc_version.trim().is_empty()).then_some(mc_version.trim().to_string());
+    let loader_filter = (loader != LoaderKind::Vanilla).then_some(loader);
+
+    let mut all_results = HashMap::new();
+    let mut any_ok = false;
+    let mut last_err: Option<CoreError> = None;
+
+    for chunk in paths.chunks(CHUNK_SIZE) {
+        let chunk_len = chunk.len();
+        let computed = compute_files_curseforge_fingerprints_parallel(chunk.to_vec()).await;
+        let mut fp_to_paths: HashMap<u32, Vec<PathBuf>> = HashMap::new();
+        let mut fps = Vec::new();
+        for (fp, p) in computed {
+            let entry = fp_to_paths.entry(fp).or_default();
+            if entry.is_empty() {
+                fps.push(fp);
+            }
+            entry.push(p);
+        }
+        if fps.is_empty() {
+            on_batch(HashMap::new(), chunk_len);
+            continue;
+        }
+
+        let matched = match match_curseforge_fingerprints(client, api_key, &fps).await {
+            Ok(m) => {
+                any_ok = true;
+                m
+            }
+            Err(err) => {
+                last_err = Some(err);
+                on_batch(HashMap::new(), chunk_len);
+                continue;
+            }
+        };
+        if matched.is_empty() {
+            on_batch(HashMap::new(), chunk_len);
+            continue;
+        }
+
+        let mod_ids: Vec<u64> = matched
+            .values()
+            .map(|m| m.mod_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let summaries = fetch_curseforge_mods_by_ids(client, api_key, &mod_ids).await;
+
+        let mut immediate_batch = HashMap::new();
+        let mut deferred_items: Vec<(Vec<PathBuf>, CurseForgeFingerprintMatch, Option<CurseForgeModSummary>)> =
+            Vec::new();
+        let mut matched_paths_count = 0usize;
+        let mut deferred_paths_count = 0usize;
+
+        for (fp, m) in matched {
+            let Some(file_paths) = fp_to_paths.get(&fp).cloned() else {
+                continue;
+            };
+            matched_paths_count += file_paths.len();
+            let summary = summaries.get(&m.mod_id).cloned();
+
+            let has_mc_match_in_latest = m.latest_files.iter().any(|f| {
+                let mc_ok = mc_filter.as_deref().is_none_or(|mc| {
+                    f.mc_versions().iter().any(|v| v.eq_ignore_ascii_case(mc))
+                });
+                let loader_ok = loader_filter.is_none_or(|l| {
+                    let fl = f.loaders();
+                    fl.is_empty() || fl.iter().any(|s| s.eq_ignore_ascii_case(l.slug()))
+                });
+                mc_ok && loader_ok
+            });
+
+            if has_mc_match_in_latest {
+                let project_slug = summary.as_ref().map(|s| s.slug.clone()).unwrap_or_default();
+                let project_title = summary
+                    .as_ref()
+                    .map(|s| s.name.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format_curseforge_version_label(&m.file));
+                let icon_url = summary.as_ref().and_then(|s| s.icon_url.clone());
+                let latest_target = pick_latest_compatible_curseforge_update(
+                    &m.latest_files,
+                    &m.file,
+                    mc_version,
+                    loader,
+                )
+                .map(|cand| ModUpdateTarget::CurseForge {
+                    file: cand.clone(),
+                    mod_slug: project_slug.clone(),
+                    mod_name: project_title.clone(),
+                });
+                let cur_label = format_curseforge_version_label(&m.file);
+                for file_path in file_paths {
+                    let info = LocalModUpdateInfo {
+                        file_path: file_path.clone(),
+                        source: ModUpdateSource::CurseForge,
+                        project_id: m.mod_id.to_string(),
+                        project_slug: project_slug.clone(),
+                        project_title: project_title.clone(),
+                        icon_url: icon_url.clone(),
+                        current_version_id: m.file.id.to_string(),
+                        current_version_number: cur_label.clone(),
+                        latest_version: latest_target.clone(),
+                    };
+                    all_results.insert(file_path.clone(), info.clone());
+                    immediate_batch.insert(file_path, info);
+                }
+            } else {
+                deferred_paths_count += file_paths.len();
+                deferred_items.push((file_paths, m, summary));
+            }
+        }
+
+        // 未命中 CurseForge 的文件 + 已直接确定结果的文件，立刻推送给 UI
+        let immediate_done = chunk_len.saturating_sub(deferred_paths_count);
+        if !immediate_batch.is_empty() || immediate_done > 0 {
+            on_batch(immediate_batch, immediate_done);
+        }
+        let _ = matched_paths_count;
+
+        // 对需要单独查兼容版本列表的 Mod 并发查询：每完成 1 个立刻推送 1 个
+        if !deferred_items.is_empty() {
+            let sem = Arc::new(tokio::sync::Semaphore::new(6));
+            let mut join_set = tokio::task::JoinSet::new();
+            for (file_paths, m, summary) in deferred_items {
+                let client = client.clone();
+                let api_key = api_key.to_string();
+                let mc_opt = mc_filter.clone();
+                let mc_ver_owned = mc_version.to_string();
+                let sem = Arc::clone(&sem);
+                join_set.spawn(async move {
+                    let _permit = sem.acquire_owned().await.ok();
+                    let extra_files = list_curseforge_mod_files_page(
+                        &client,
+                        &api_key,
+                        m.mod_id,
+                        mc_opt.as_deref(),
+                        loader_filter,
+                        0,
+                        20,
+                    )
+                    .await
+                    .map(|(f, _)| f)
+                    .unwrap_or_default();
+
+                    let project_slug = summary.as_ref().map(|s| s.slug.clone()).unwrap_or_default();
+                    let project_title = summary
+                        .as_ref()
+                        .map(|s| s.name.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format_curseforge_version_label(&m.file));
+                    let icon_url = summary.as_ref().and_then(|s| s.icon_url.clone());
+
+                    let mut all_candidates = m.latest_files;
+                    all_candidates.extend(extra_files);
+                    let latest_target = pick_latest_compatible_curseforge_update(
+                        &all_candidates,
+                        &m.file,
+                        &mc_ver_owned,
+                        loader,
+                    )
+                    .map(|cand| ModUpdateTarget::CurseForge {
+                        file: cand.clone(),
+                        mod_slug: project_slug.clone(),
+                        mod_name: project_title.clone(),
+                    });
+                    let cur_label = format_curseforge_version_label(&m.file);
+                    let count = file_paths.len();
+                    let mut single_batch = HashMap::with_capacity(count);
+                    for file_path in file_paths {
+                        single_batch.insert(
+                            file_path.clone(),
+                            LocalModUpdateInfo {
+                                file_path,
+                                source: ModUpdateSource::CurseForge,
+                                project_id: m.mod_id.to_string(),
+                                project_slug: project_slug.clone(),
+                                project_title: project_title.clone(),
+                                icon_url: icon_url.clone(),
+                                current_version_id: m.file.id.to_string(),
+                                current_version_number: cur_label.clone(),
+                                latest_version: latest_target.clone(),
+                            },
+                        );
+                    }
+                    (single_batch, count)
+                });
+            }
+
+            while let Some(res) = join_set.join_next().await {
+                if let Ok((single_batch, count)) = res {
+                    for (p, info) in &single_batch {
+                        all_results.insert(p.clone(), info.clone());
+                    }
+                    on_batch(single_batch, count);
+                }
+            }
+        }
+    }
+
+    if any_ok || last_err.is_none() {
+        Ok(all_results)
+    } else {
+        Err(last_err.unwrap())
+    }
+}
+
+/// 通过 CurseForge MurmurHash2 指纹批量识别本地 Mod 并检查目标 MC 版本与加载器的最新更新。
+pub async fn check_local_mods_curseforge_updates(
+    client: &reqwest::Client,
+    api_key: &str,
+    paths: &[PathBuf],
+    mc_version: &str,
+    loader: LoaderKind,
+) -> Result<HashMap<PathBuf, LocalModUpdateInfo>> {
+    check_local_mods_curseforge_updates_streaming(
+        client,
+        api_key,
+        paths,
+        mc_version,
+        loader,
+        |_, _| {},
+    )
+    .await
+}
+
+/// 下载新版 CurseForge Mod 文件并无损替换本地旧文件（完整保留 `.disabled` 启停状态，并按需附加 `[中文名]` 前缀）。
+pub async fn apply_local_curseforge_mod_update(
+    client: &reqwest::Client,
+    old_path: &Path,
+    new_file: &CurseForgeFile,
+    zh_name: Option<&str>,
+    keep_existing_zh_prefix: bool,
+) -> Result<PathBuf> {
+    let dest = compute_updated_mod_dest_with_zh(
+        old_path,
+        &new_file.file_name,
+        zh_name,
+        keep_existing_zh_prefix,
+    );
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    let primary = new_file.resolved_download_url();
+    let edge = build_edge_cdn_url(new_file.id, &new_file.file_name);
+    let mut urls = Vec::with_capacity(4);
+    if let Some(mcim) = rewrite_cdn_url_to_mcim(&primary) {
+        urls.push(mcim);
+    }
+    urls.push(primary);
+    if let Some(mcim_edge) = rewrite_cdn_url_to_mcim(&edge) {
+        urls.push(mcim_edge);
+    }
+    urls.push(edge);
+
+    let mut req = FileDownloadRequest::new(
+        format!("curseforge/update/{}", new_file.file_name),
+        SourceStrategy::sequential(urls, 1),
+        dest.clone(),
+    )
+    .with_size((new_file.file_length > 0).then_some(new_file.file_length));
+    if let Some(sha1) = new_file.sha1.as_deref().filter(|s| !s.trim().is_empty()) {
+        req = req.with_checksum(Checksum::Sha1(sha1.to_string()));
+    }
+
+    DownloadEngine::with_client(client.clone())
+        .download_file(&req, None, None)
+        .await?;
+
+    // 下载校验成功后再移除旧文件，避免网络失败破坏原有 Mod
+    if old_path != dest && old_path.is_file() {
+        let _ = tokio::fs::remove_file(old_path).await;
+    }
+
+    info!(
+        old = %old_path.display(),
+        new = %dest.display(),
+        file_id = new_file.id,
+        "本地 CurseForge Mod 更新替换完成"
+    );
+    Ok(dest)
 }
 
 #[cfg(test)]
@@ -1225,5 +1958,94 @@ mod tests {
         )
         .expect("应优先选中匹配版本的 Release 文件");
         assert_eq!(picked.id, 11);
+    }
+
+    #[test]
+    fn curseforge_fingerprint_ignores_whitespace_and_matches_streaming_file() {
+        // 验证空白字节（\t \n \r space）会被严格过滤，与无空白版本指纹完全一致
+        let clean = b"HelloCurseForgeModJarBytes1234567890!";
+        let noisy = b"  Hello\tCurse\r\nForge ModJar\nBytes1234567890! \t";
+        let fp_clean = compute_curseforge_fingerprint_bytes(clean);
+        let fp_noisy = compute_curseforge_fingerprint_bytes(noisy);
+        assert_eq!(fp_clean, fp_noisy);
+        assert_ne!(fp_clean, 0);
+
+        // 验证空数据（过滤后长度 0）在 MurmurHash2 seed=1 下返回确定性结果
+        assert_eq!(
+            compute_curseforge_fingerprint_bytes(b" \t\r\n "),
+            compute_curseforge_fingerprint_bytes(b"")
+        );
+
+        // 验证跨越 64 KiB 缓冲边界的流式文件指纹与内存切片计算 100% 一致
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("big-mock.jar");
+        let mut big = Vec::with_capacity(140_000);
+        for i in 0..35_000u32 {
+            big.extend_from_slice(&i.to_le_bytes());
+            if i % 7 == 0 {
+                big.push(b' ');
+                big.push(b'\n');
+            }
+        }
+        std::fs::write(&file_path, &big).unwrap();
+        assert_eq!(
+            compute_curseforge_fingerprint_file(&file_path).unwrap(),
+            compute_curseforge_fingerprint_bytes(&big)
+        );
+    }
+
+    #[test]
+    fn curseforge_update_picker_selects_strictly_newer_compatible_release() {
+        let current = CurseForgeFile {
+            id: 100,
+            mod_id: 238222,
+            display_name: "jei-1.21.1-neoforge-19.10.0.jar".into(),
+            file_name: "jei-1.21.1-neoforge-19.10.0.jar".into(),
+            file_length: 1000,
+            release_type: 1,
+            file_date: "2025-02-01T00:00:00Z".into(),
+            download_url: None,
+            game_versions: vec!["1.21.1".into(), "NeoForge".into()],
+            sha1: None,
+            dependencies: Vec::new(),
+        };
+        let older_same = CurseForgeFile {
+            id: 90,
+            file_date: "2025-01-01T00:00:00Z".into(),
+            ..current.clone()
+        };
+        let wrong_loader = CurseForgeFile {
+            id: 150,
+            file_date: "2025-04-01T00:00:00Z".into(),
+            game_versions: vec!["1.21.1".into(), "Fabric".into()],
+            ..current.clone()
+        };
+        let newer_rel = CurseForgeFile {
+            id: 120,
+            display_name: "jei-1.21.1-neoforge-19.21.0.jar".into(),
+            file_date: "2025-03-01T00:00:00Z".into(),
+            ..current.clone()
+        };
+
+        let candidates = [older_same.clone(), wrong_loader.clone(), newer_rel.clone()];
+        let picked = pick_latest_compatible_curseforge_update(
+            &candidates,
+            &current,
+            "1.21.1",
+            LoaderKind::NeoForge,
+        )
+        .expect("应选中更新的 NeoForge 1.21.1 版本");
+        assert_eq!(picked.id, 120);
+
+        // 仅含旧版或不同加载器版本时，应判定已是最新（返回 None）
+        assert!(
+            pick_latest_compatible_curseforge_update(
+                &[older_same, wrong_loader, current.clone()],
+                &current,
+                "1.21.1",
+                LoaderKind::NeoForge,
+            )
+            .is_none()
+        );
     }
 }

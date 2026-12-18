@@ -14,24 +14,17 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use sha1::{Digest, Sha1};
-use tokio::io::AsyncWriteExt;
-use tokio::sync::{Semaphore, mpsc};
-use tokio::task::JoinSet;
+use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::download::control::DownloadControl;
-use crate::download::event::DownloadEvent;
-use crate::download::scheduler::{DownloadScheduler, DownloadTask, part_file_path};
-use crate::download::source::DownloadSource;
-use crate::download::verify::{hex_lower, is_file_valid};
+use crate::download::{
+    BatchOptions, Checksum, DownloadControl, DownloadEngine, DownloadEvent, DownloadSource,
+    FileDownloadRequest, InstallDirGuard, SourceStrategy, TransferPolicy, rewrite_cdn_url_to_mcim,
+};
 use crate::error::{CoreError, Result};
-use crate::instance::{InstanceLayout, VersionSettings, detach_all_junctions_in_dir};
+use crate::instance::{InstanceLayout, VersionSettings};
 use crate::loader::{LoaderKind, install_instance_with_loader, sanitize_instance_dir_name};
 use crate::platform::curseforge::{
     CurseForgeFile, CurseForgeModDetail, build_edge_cdn_url, builtin_curseforge_api_key,
@@ -219,7 +212,7 @@ pub async fn import_modpack(
         .unwrap_or(&parsed.preview.name);
     let instance_name = sanitize_instance_dir_name(raw_name);
     let instance_dir = mc_dir.join("versions").join(&instance_name);
-    let existed_before = instance_dir.exists();
+    let mut dir_guard = InstallDirGuard::begin(instance_dir.clone());
     let concurrency = options.concurrency.max(1);
     let cf_api_key = options
         .curseforge_api_key
@@ -270,8 +263,9 @@ pub async fn import_modpack(
             .ensure_directories_for(loader_kind != LoaderKind::Vanilla, false)?;
 
         // 阶段 2：下载缺失 Mod / 远程资源
+        let engine = DownloadEngine::with_client(client.clone());
         let mut restricted_mods: Vec<RestrictedModInfo> = Vec::new();
-        let mut direct_tasks: Vec<DownloadTask> = Vec::new();
+        let mut direct_requests: Vec<FileDownloadRequest> = Vec::new();
         let mut cf_specs: Vec<(u64, u64, bool)> = Vec::new();
 
         for spec in &parsed.remote_files {
@@ -282,20 +276,31 @@ pub async fn import_modpack(
                     sha1,
                     size,
                 } => {
-                    let Some(url) = urls.first() else {
+                    if urls.is_empty() {
                         continue;
-                    };
+                    }
                     let Some(safe_dest) = safe_join(&instance_dir, rel_path) else {
                         continue;
                     };
-                    direct_tasks.push(DownloadTask {
-                        name: format!("modpack/{rel_path}"),
-                        url: url.clone(),
-                        fallback_url: urls.get(1).cloned(),
-                        dest: safe_dest,
-                        sha1: sha1.clone(),
-                        size: *size,
-                    });
+                    // 对 Modrinth / CurseForge 官方 CDN 链接自动前置 MCIM 国内镜像并保留全部原始备链
+                    let mut candidate_urls: Vec<String> = Vec::with_capacity(urls.len() + 1);
+                    if let Some(first) = urls.first()
+                        && let Some(mcim) = rewrite_cdn_url_to_mcim(first)
+                    {
+                        candidate_urls.push(mcim);
+                    }
+                    candidate_urls.extend(urls.iter().cloned());
+
+                    let mut req = FileDownloadRequest::new(
+                        format!("modpack/{rel_path}"),
+                        SourceStrategy::sequential(candidate_urls, 1),
+                        safe_dest,
+                    )
+                    .with_size(*size);
+                    if let Some(h) = sha1.as_deref().filter(|s| !s.trim().is_empty()) {
+                        req = req.with_checksum(Checksum::Sha1(h.to_string()));
+                    }
+                    direct_requests.push(req);
                 }
                 RemoteModSpec::CurseForge {
                     project_id,
@@ -307,21 +312,25 @@ pub async fn import_modpack(
             }
         }
 
-        // 2a. Modrinth 直链并发下载（完全复用现有 DownloadScheduler）
-        if !direct_tasks.is_empty() {
+        // 2a. Modrinth / 直链整合包文件并发下载（经统一核心引擎）
+        if !direct_requests.is_empty() {
             emit_stage(
                 &stage_tx,
                 ModpackStageEvent::DownloadingMods {
                     done: 0,
-                    total: direct_tasks.len(),
+                    total: direct_requests.len(),
                 },
             );
-            let dl_summary = DownloadScheduler::new(client.clone(), concurrency)
-                .with_control(control.clone())
-                .run(direct_tasks, download_event_tx.clone())
+            let batch_report = engine
+                .download_batch(
+                    direct_requests,
+                    BatchOptions::new(concurrency),
+                    control.clone(),
+                    download_event_tx.clone(),
+                )
                 .await?;
-            total_downloaded += dl_summary.downloaded_files;
-            total_skipped += dl_summary.skipped_files;
+            total_downloaded += batch_report.downloaded_files;
+            total_skipped += batch_report.skipped_files;
         }
 
         if let Some(ctrl) = &control {
@@ -410,20 +419,17 @@ pub async fn import_modpack(
     }
     .await;
 
-    // 取消或异常失败时统一清理本次新建的半成品实例目录，杜绝脏文件残留
-    if run_res.is_err() && !existed_before && instance_dir.exists() {
-        let reason = if matches!(run_res, Err(CoreError::Cancelled)) {
-            "取消"
-        } else {
-            "异常失败"
-        };
-        info!(
-            dir = %instance_dir.display(),
-            reason,
-            "整合包导入未完成，自动清理半成品实例文件夹"
-        );
-        let _ = detach_all_junctions_in_dir(&instance_dir);
-        let _ = tokio::fs::remove_dir_all(&instance_dir).await;
+    // 取消或异常失败时通过统一事务守卫自动清理本次新建的半成品实例目录，杜绝脏文件残留
+    match &run_res {
+        Ok(_) => dir_guard.commit(),
+        Err(err) => {
+            let reason = if matches!(err, CoreError::Cancelled) {
+                "整合包导入取消"
+            } else {
+                "整合包导入异常失败"
+            };
+            dir_guard.rollback_if_uncommitted(reason).await;
+        }
     }
 
     run_res
@@ -490,8 +496,8 @@ async fn download_curseforge_modpack_files(
         .map(|(pid, fid, _)| (*pid, *fid))
         .collect();
     if !missing_pairs.is_empty() {
-        let sem = Arc::new(Semaphore::new(8));
-        let mut js = JoinSet::new();
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+        let mut js = tokio::task::JoinSet::new();
         for (pid, fid) in missing_pairs {
             let permit = sem.clone().acquire_owned().await.ok();
             let cli = client.clone();
@@ -586,7 +592,6 @@ async fn download_curseforge_modpack_files(
     }
 
     let total_files = prepared.len();
-    let total_bytes: u64 = prepared.iter().filter_map(|p| p.size).sum();
     emit_stage(
         &stage_tx,
         ModpackStageEvent::DownloadingMods {
@@ -594,329 +599,134 @@ async fn download_curseforge_modpack_files(
             total: total_files,
         },
     );
-    emit_dl(
-        &event_tx,
-        DownloadEvent::Started {
-            total_files,
-            total_bytes,
-        },
-    );
 
-    let sem = Arc::new(Semaphore::new(concurrency.max(1)));
-    let done_counter = Arc::new(AtomicUsize::new(0));
-    let downloaded_count = Arc::new(AtomicUsize::new(0));
-    let skipped_count = Arc::new(AtomicUsize::new(0));
-    let mut join_set = JoinSet::new();
-    let mut dispatched_parts: Vec<PathBuf> = Vec::with_capacity(prepared.len());
-    let mut cancelled = false;
+    let mut item_by_id: HashMap<String, PreparedCfDownload> = HashMap::with_capacity(total_files);
+    let mut requests: Vec<FileDownloadRequest> = Vec::with_capacity(total_files);
 
     for item in prepared {
-        if let Some(ctrl) = &control
-            && ctrl.checkpoint().await.is_err()
-        {
-            cancelled = true;
-            join_set.abort_all();
-            break;
-        }
-        let Ok(permit) = sem.clone().acquire_owned().await else {
-            break;
+        let req_id = format!("cf-{}", item.file_id);
+        let mut candidate_urls: Vec<String> = Vec::new();
+        let retries_per_url = if let Some(primary) = &item.primary_url {
+            if let Some(mcim) = rewrite_cdn_url_to_mcim(primary) {
+                candidate_urls.push(mcim);
+            }
+            candidate_urls.push(primary.clone());
+            if let Some(mcim_edge) = rewrite_cdn_url_to_mcim(&item.edge_cdn_url) {
+                candidate_urls.push(mcim_edge);
+            }
+            candidate_urls.push(item.edge_cdn_url.clone());
+            1
+        } else {
+            // 作者未开放 API 直链时，仅做单次 Edge CDN 探测；遇 403/404 即刻短路归入受限清单
+            if let Some(mcim_edge) = rewrite_cdn_url_to_mcim(&item.edge_cdn_url) {
+                candidate_urls.push(mcim_edge);
+            }
+            candidate_urls.push(item.edge_cdn_url.clone());
+            0
         };
-        if let Some(ctrl) = &control
-            && ctrl.checkpoint().await.is_err()
-        {
-            drop(permit);
-            cancelled = true;
-            join_set.abort_all();
-            break;
+
+        let mut req = FileDownloadRequest::new(
+            format!("{}/{}", item.subdir, item.file_name),
+            SourceStrategy::sequential(candidate_urls, retries_per_url),
+            item.dest.clone(),
+        )
+        .with_id(req_id.clone())
+        .with_size(item.size)
+        .with_policy(TransferPolicy::default().with_fail_fast_statuses(vec![
+            reqwest::StatusCode::FORBIDDEN,
+            reqwest::StatusCode::NOT_FOUND,
+        ]));
+        if let Some(sha1) = item.sha1.as_deref().filter(|s| !s.trim().is_empty()) {
+            req = req.with_checksum(Checksum::Sha1(sha1.to_string()));
         }
+        item_by_id.insert(req_id, item);
+        requests.push(req);
+    }
 
-        dispatched_parts.push(part_file_path(&item.dest));
+    // 透传核心下载事件的同时，统计已完成文件数驱动整合包阶段进度条
+    let (inner_tx, mut inner_rx) = mpsc::unbounded_channel::<DownloadEvent>();
+    let outer_dl_tx = event_tx.clone();
+    let outer_stage_tx = stage_tx.clone();
+    let forward_task = tokio::spawn(async move {
+        let mut done = 0usize;
+        while let Some(ev) = inner_rx.recv().await {
+            if matches!(
+                ev,
+                DownloadEvent::FileCompleted { .. } | DownloadEvent::FileSkipped { .. }
+            ) {
+                done = done.saturating_add(1);
+                emit_stage(
+                    &outer_stage_tx,
+                    ModpackStageEvent::DownloadingMods {
+                        done,
+                        total: total_files,
+                    },
+                );
+            }
+            emit_dl(&outer_dl_tx, ev);
+        }
+    });
 
-        let cli = client.clone();
-        let ctrl = control.clone();
-        let dl_tx = event_tx.clone();
-        let st_tx = stage_tx.clone();
-        let done_c = Arc::clone(&done_counter);
-        let dl_c = Arc::clone(&downloaded_count);
-        let skip_c = Arc::clone(&skipped_count);
+    let engine = DownloadEngine::with_client(client.clone());
+    let batch_report = engine
+        .download_batch(
+            requests,
+            BatchOptions::new(concurrency).best_effort(),
+            control,
+            Some(inner_tx),
+        )
+        .await?;
+    let _ = forward_task.await;
 
-        join_set.spawn(async move {
-            let _permit = permit;
-            let outcome = download_single_cf_item(&cli, &item, ctrl.as_ref(), &dl_tx).await;
-            let finished_now = done_c.fetch_add(1, Ordering::Relaxed) + 1;
-            emit_stage(
-                &st_tx,
-                ModpackStageEvent::DownloadingMods {
-                    done: finished_now,
-                    total: total_files,
-                },
+    for fail in batch_report.failures {
+        if let Some(item) = item_by_id.remove(&fail.request.id) {
+            let is_forbidden = matches!(
+                fail.status_code,
+                Some(reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND)
             );
-            match outcome {
-                Ok(CfDownloadOutcome::Downloaded) => {
-                    dl_c.fetch_add(1, Ordering::Relaxed);
-                    Ok(None)
-                }
-                Ok(CfDownloadOutcome::Skipped) => {
-                    skip_c.fetch_add(1, Ordering::Relaxed);
-                    Ok(None)
-                }
-                Ok(CfDownloadOutcome::Restricted(reason)) => Ok(Some(RestrictedModInfo {
-                    mod_name: item.mod_name,
-                    file_name: item.file_name,
-                    project_id: item.project_id,
-                    file_id: item.file_id,
-                    download_page_url: item.download_page_url,
-                    subdir: item.subdir,
-                    target_dir: item.target_dir,
-                    reason,
-                })),
-                Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
-                Err(err) => {
-                    warn!(
-                        mod_name = %item.mod_name,
-                        file = %item.file_name,
-                        error = %err,
-                        "CurseForge 整合包单个 Mod 下载失败，归入手动补齐清单以避免整包崩溃"
-                    );
-                    Ok(Some(RestrictedModInfo {
-                        mod_name: item.mod_name,
-                        file_name: item.file_name,
-                        project_id: item.project_id,
-                        file_id: item.file_id,
-                        download_page_url: item.download_page_url,
-                        subdir: item.subdir,
-                        target_dir: item.target_dir,
-                        reason: format!("自动下载失败（{err}）"),
-                    }))
-                }
-            }
-        });
-    }
-
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok(Ok(Some(rest_info))) => restricted.push(rest_info),
-            Ok(Ok(None)) => {}
-            Ok(Err(CoreError::Cancelled)) => {
-                cancelled = true;
-                join_set.abort_all();
-            }
-            Ok(Err(_)) | Err(_) => {}
+            let reason = if item.primary_url.is_none() {
+                "作者禁止第三方启动器自动下载（CurseForge 未开放直链）".to_string()
+            } else if is_forbidden {
+                format!(
+                    "文件下载被拒绝或不可用（HTTP {}）",
+                    fail.status_code.map(|s| s.as_u16()).unwrap_or(403)
+                )
+            } else {
+                warn!(
+                    mod_name = %item.mod_name,
+                    file = %item.file_name,
+                    error = %fail.error,
+                    "CurseForge 整合包单个 Mod 下载失败，归入手动补齐清单以避免整包崩溃"
+                );
+                format!("自动下载失败（{}）", fail.error)
+            };
+            restricted.push(RestrictedModInfo {
+                mod_name: item.mod_name,
+                file_name: item.file_name,
+                project_id: item.project_id,
+                file_id: item.file_id,
+                download_page_url: item.download_page_url,
+                subdir: item.subdir,
+                target_dir: item.target_dir,
+                reason,
+            });
         }
     }
 
-    if cancelled {
-        for part in dispatched_parts {
-            if part.exists() {
-                let _ = tokio::fs::remove_file(&part).await;
-            }
-        }
-        return Err(CoreError::Cancelled);
-    }
-
-    let dl = downloaded_count.load(Ordering::Relaxed);
-    let skip = skipped_count.load(Ordering::Relaxed);
-    emit_dl(
-        &event_tx,
-        DownloadEvent::Finished {
-            downloaded_files: dl,
-            skipped_files: skip,
-            total_bytes,
+    emit_stage(
+        &stage_tx,
+        ModpackStageEvent::DownloadingMods {
+            done: total_files,
+            total: total_files,
         },
     );
 
     restricted.sort_by_key(|a| a.mod_name.to_lowercase());
-    Ok((dl, skip, restricted))
-}
-
-enum CfDownloadOutcome {
-    Downloaded,
-    Skipped,
-    Restricted(String),
-}
-
-async fn download_single_cf_item(
-    client: &reqwest::Client,
-    item: &PreparedCfDownload,
-    control: Option<&DownloadControl>,
-    tx: &Option<mpsc::UnboundedSender<DownloadEvent>>,
-) -> Result<CfDownloadOutcome> {
-    if let Some(ctrl) = control {
-        ctrl.checkpoint().await?;
-    }
-
-    if is_file_valid(&item.dest, item.sha1.as_deref(), item.size).await? {
-        let bytes = item
-            .size
-            .unwrap_or_else(|| std::fs::metadata(&item.dest).map(|m| m.len()).unwrap_or(0));
-        emit_dl(
-            tx,
-            DownloadEvent::FileSkipped {
-                name: format!("{}/{}", item.subdir, item.file_name),
-                path: item.dest.clone(),
-                bytes,
-            },
-        );
-        return Ok(CfDownloadOutcome::Skipped);
-    }
-
-    tokio::fs::create_dir_all(&item.target_dir).await?;
-
-    // 若 CurseForge API 返回 downloadUrl 为空，先尝试一次 Edge CDN 兜底；
-    // 若遭遇 403/404 则立即认定为作者禁止第三方分发，不反复重试，归入手动补齐清单。
-    let candidate_urls: Vec<(&str, bool)> = match &item.primary_url {
-        Some(primary) => {
-            if primary == &item.edge_cdn_url {
-                vec![(primary.as_str(), false)]
-            } else {
-                vec![
-                    (primary.as_str(), false),
-                    (item.edge_cdn_url.as_str(), true),
-                ]
-            }
-        }
-        None => vec![(item.edge_cdn_url.as_str(), true)],
-    };
-
-    let tmp_path = part_file_path(&item.dest);
-    let mut last_err = String::new();
-    let mut hit_forbidden = item.primary_url.is_none();
-
-    for (url, is_edge_fallback) in candidate_urls {
-        let max_attempts = if item.primary_url.is_none() || is_edge_fallback {
-            1
-        } else {
-            2
-        };
-
-        for attempt in 0..max_attempts {
-            if let Some(ctrl) = control {
-                ctrl.checkpoint().await?;
-            }
-
-            let resp_res = tokio::time::timeout(Duration::from_secs(15), client.get(url).send())
-                .await
-                .map_err(|_| CoreError::Download("连接超时".into()));
-
-            let resp = match resp_res {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    last_err = e.to_string();
-                    continue;
-                }
-                Err(e) => {
-                    last_err = e.to_string();
-                    continue;
-                }
-            };
-
-            let status = resp.status();
-            if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::NOT_FOUND
-            {
-                hit_forbidden = true;
-                last_err = format!("HTTP {status}");
-                break;
-            }
-            if !status.is_success() {
-                last_err = format!("HTTP {status}");
-                if attempt + 1 < max_attempts {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                }
-                continue;
-            }
-
-            match stream_cf_response_to_file(resp, item, &tmp_path, control, tx).await {
-                Ok(bytes) => {
-                    emit_dl(
-                        tx,
-                        DownloadEvent::FileCompleted {
-                            name: format!("{}/{}", item.subdir, item.file_name),
-                            bytes,
-                        },
-                    );
-                    return Ok(CfDownloadOutcome::Downloaded);
-                }
-                Err(CoreError::Cancelled) => {
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                    return Err(CoreError::Cancelled);
-                }
-                Err(e) => {
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                    last_err = e.to_string();
-                    if attempt + 1 < max_attempts {
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                    }
-                }
-            }
-        }
-    }
-
-    let _ = tokio::fs::remove_file(&tmp_path).await;
-    let reason = if item.primary_url.is_none() {
-        "作者禁止第三方启动器自动下载（CurseForge 未开放直链）".to_string()
-    } else if hit_forbidden {
-        format!("文件下载被拒绝或不可用（{last_err}）")
-    } else {
-        format!("下载失败（{last_err}）")
-    };
-    Ok(CfDownloadOutcome::Restricted(reason))
-}
-
-async fn stream_cf_response_to_file(
-    mut resp: reqwest::Response,
-    item: &PreparedCfDownload,
-    tmp_path: &Path,
-    control: Option<&DownloadControl>,
-    tx: &Option<mpsc::UnboundedSender<DownloadEvent>>,
-) -> Result<u64> {
-    let mut file = tokio::fs::File::create(tmp_path).await?;
-    let mut hasher = Sha1::new();
-    let mut written: u64 = 0;
-
-    loop {
-        if let Some(ctrl) = control {
-            ctrl.checkpoint().await?;
-        }
-        let chunk_opt = tokio::time::timeout(Duration::from_secs(15), resp.chunk())
-            .await
-            .map_err(|_| CoreError::Download("下载流读取超时".into()))??;
-        let Some(chunk) = chunk_opt else {
-            break;
-        };
-        file.write_all(&chunk).await?;
-        hasher.update(&chunk);
-        let len = chunk.len() as u64;
-        written += len;
-        emit_dl(
-            tx,
-            DownloadEvent::FileProgress {
-                name: format!("{}/{}", item.subdir, item.file_name),
-                downloaded_delta: len,
-            },
-        );
-    }
-    file.flush().await?;
-    drop(file);
-
-    if let Some(expected_size) = item.size
-        && written != expected_size
-    {
-        return Err(CoreError::Download(format!(
-            "文件大小不匹配（期望 {expected_size}，实际 {written}）"
-        )));
-    }
-    if let Some(expected_sha1) = &item.sha1 {
-        let actual = hex_lower(&hasher.finalize());
-        if !actual.eq_ignore_ascii_case(expected_sha1) {
-            return Err(CoreError::Download("SHA1 校验失败".into()));
-        }
-    }
-
-    if item.dest.exists() {
-        let _ = tokio::fs::remove_file(&item.dest).await;
-    }
-    tokio::fs::rename(tmp_path, &item.dest).await?;
-    Ok(written)
+    Ok((
+        batch_report.downloaded_files,
+        batch_report.skipped_files,
+        restricted,
+    ))
 }
 
 fn sanitize_single_file_name(raw: &str, file_id: u64) -> String {

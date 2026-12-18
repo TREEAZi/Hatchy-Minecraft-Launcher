@@ -15,6 +15,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,7 +24,8 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Child;
-use tracing::{info, warn};
+use tokio::sync::Notify;
+use tracing::{debug, info, warn};
 
 use crate::multiplayer::mc_guard::ExtraPortProtocol;
 use crate::multiplayer::signaling::PublicNodeEntry;
@@ -248,6 +250,13 @@ pub struct GuestForwardRule {
 }
 
 /// 构造房主端受限 EasyTier 命令行参数（纯函数，便于安全审计单元测试）。
+///
+/// 网络策略说明：
+/// - `--no-tun true`：无 TUN 虚拟网卡，免修改系统路由表，由应用层端口映射 + 系统防火墙放行保障连通；
+/// - `--p2p-only true`、`--private-mode true`：仅允许同房间网络 P2P 直连，拒绝为无关网络中转流量；
+/// - `--tcp-whitelist` / `--udp-whitelist`：EasyTier 自动生成的入站 ACL 链默认动作为 `Allow`，
+///   仅拦截未在白名单内的 TCP/UDP 端口，**不会拦截 ICMP（ping）探测包**；
+/// - `--console-log-level info`：确保 Release 构建同样能实时捕获 EasyTier 对等节点上下线事件。
 #[allow(clippy::too_many_arguments)]
 pub fn build_host_easytier_args(
     network_name: &str,
@@ -265,6 +274,8 @@ pub fn build_host_easytier_args(
         "true".to_string(),
         "--p2p-only".to_string(),
         "true".to_string(),
+        "--private-mode".to_string(),
+        "true".to_string(),
         "--ipv4".to_string(),
         host_ip.to_string(),
         "--network-name".to_string(),
@@ -277,11 +288,7 @@ pub fn build_host_easytier_args(
         format!("tcp://0.0.0.0:{listener_tcp_port}"),
         format!("udp://0.0.0.0:{listener_udp_port}"),
         "--console-log-level".to_string(),
-        if cfg!(debug_assertions) {
-            "info".to_string()
-        } else {
-            "warn".to_string()
-        },
+        "info".to_string(),
     ];
 
     args.push("--tcp-whitelist".to_string());
@@ -309,7 +316,7 @@ pub fn build_host_easytier_args(
     args
 }
 
-/// 构造访客端受限 EasyTier 命令行参数（禁止全部入站，仅配置单向 `--port-forward`）。
+/// 构造访客端受限 EasyTier 命令行参数（禁止业务端口入站，仅配置单向 `--port-forward`，不拦截 ICMP）。
 #[allow(clippy::too_many_arguments)]
 pub fn build_guest_easytier_args(
     network_name: &str,
@@ -327,6 +334,8 @@ pub fn build_guest_easytier_args(
         "true".to_string(),
         "--p2p-only".to_string(),
         "true".to_string(),
+        "--private-mode".to_string(),
+        "true".to_string(),
         "--ipv4".to_string(),
         guest_ip.to_string(),
         "--network-name".to_string(),
@@ -339,11 +348,7 @@ pub fn build_guest_easytier_args(
         format!("tcp://0.0.0.0:{listener_tcp_port}"),
         format!("udp://0.0.0.0:{listener_udp_port}"),
         "--console-log-level".to_string(),
-        if cfg!(debug_assertions) {
-            "info".to_string()
-        } else {
-            "warn".to_string()
-        },
+        "info".to_string(),
         "--tcp-whitelist".to_string(),
         "0".to_string(),
         "--udp-whitelist".to_string(),
@@ -373,6 +378,16 @@ pub struct EasyTierProcess {
     child: Child,
     /// 记录子进程最近一条 ERROR / stderr 输出，便于意外退出时直接展示在 UI 与日志页中。
     last_error_line: Arc<Mutex<Option<String>>>,
+    /// 当 EasyTier 输出节点离线/连接断开事件（`peer removed` / `peer connection removed`）时立即唤醒监控任务。
+    peer_offline_notify: Arc<Notify>,
+    /// EasyTier 报告对等节点离线/连接移除事件的累计次数。
+    peer_removed_count: Arc<AtomicU64>,
+}
+
+/// 判断 EasyTier 日志行是否指示对等节点或连接已离线/断开。
+pub(crate) fn is_easytier_peer_offline_log(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("peer removed") || lower.contains("peer connection removed")
 }
 
 impl EasyTierProcess {
@@ -391,24 +406,41 @@ impl EasyTierProcess {
             .map_err(|e| CoreError::Multiplayer(format!("启动 EasyTier 子进程失败: {e}")))?;
 
         let last_error_line: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let peer_offline_notify = Arc::new(Notify::new());
+        let peer_removed_count = Arc::new(AtomicU64::new(0));
 
         if let Some(stdout) = child.stdout.take() {
             let err_slot = Arc::clone(&last_error_line);
+            let offline_notify = Arc::clone(&peer_offline_notify);
+            let removed_count = Arc::clone(&peer_removed_count);
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        if trimmed.contains("ERROR") {
-                            if let Ok(mut guard) = err_slot.lock() {
-                                *guard = Some(trimmed.to_string());
-                            }
-                            warn!("[EasyTier] {trimmed}");
-                        } else if trimmed.contains("WARN") {
-                            warn!("[EasyTier] {trimmed}");
-                        } else {
-                            info!("[EasyTier] {trimmed}");
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if is_easytier_peer_offline_log(trimmed) {
+                        removed_count.fetch_add(1, Ordering::Relaxed);
+                        offline_notify.notify_waiters();
+                        info!("[EasyTier] 检测到虚拟局域网节点断开: {trimmed}");
+                        continue;
+                    }
+                    if trimmed.contains("ERROR") {
+                        if let Ok(mut guard) = err_slot.lock() {
+                            *guard = Some(trimmed.to_string());
                         }
+                        warn!("[EasyTier] {trimmed}");
+                    } else if trimmed.contains("WARN") {
+                        warn!("[EasyTier] {trimmed}");
+                    } else if cfg!(debug_assertions)
+                        || trimmed.contains("new peer added")
+                        || trimmed.contains("new peer connection added")
+                        || trimmed.contains("new listener added")
+                    {
+                        info!("[EasyTier] {trimmed}");
+                    } else {
+                        debug!("[EasyTier] {trimmed}");
                     }
                 }
             });
@@ -430,13 +462,25 @@ impl EasyTierProcess {
         }
 
         info!(
-            "EasyTier 受限子进程已启动（PID: {:?}，--no-tun --p2p-only 沙箱模式）",
+            "EasyTier 受限子进程已启动（PID: {:?}，--no-tun --p2p-only --private-mode 沙箱模式）",
             child.id()
         );
         Ok(Self {
             child,
             last_error_line,
+            peer_offline_notify,
+            peer_removed_count,
         })
+    }
+
+    /// 获取 EasyTier 对等节点离线事件通知句柄（供访客监控任务即时加速探活）。
+    pub fn peer_offline_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.peer_offline_notify)
+    }
+
+    /// 获取 EasyTier 对等节点离线事件计数器句柄。
+    pub fn peer_removed_count(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.peer_removed_count)
     }
 
     /// 检查子进程是否已异常退出（附带捕获到的最近一条错误输出）。
@@ -459,10 +503,17 @@ impl EasyTierProcess {
         }
     }
 
-    /// 立即终止 EasyTier 子进程。
+    /// 立即终止 EasyTier 子进程（关闭租约 stdin，若 3 秒内未退出则强制 kill）。
     pub async fn stop(&mut self) {
         drop(self.child.stdin.take());
-        let _ = self.child.wait().await;
+        if tokio::time::timeout(Duration::from_secs(3), self.child.wait())
+            .await
+            .is_err()
+        {
+            warn!("等待 EasyTier 子进程退出超时，执行强制终止");
+            let _ = self.child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        }
     }
 }
 
@@ -538,8 +589,15 @@ mod tests {
         );
         assert!(args.windows(2).any(|w| w == ["--no-tun", "true"]));
         assert!(args.windows(2).any(|w| w == ["--p2p-only", "true"]));
+        assert!(args.windows(2).any(|w| w == ["--private-mode", "true"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--console-log-level", "info"])
+        );
         assert!(args.windows(2).any(|w| w == ["--tcp-whitelist", "45001"]));
         assert!(args.windows(2).any(|w| w == ["--udp-whitelist", "0"]));
+        // 确认未配置自定义默认拒绝 ACL（EasyTier 白名单链默认动作允许 ICMP ping 通过）
+        assert!(!args.iter().any(|a| a == "--config-file"));
         for forbidden in FORBIDDEN_FLAGS {
             assert!(
                 !args.iter().any(|a| a == forbidden),
@@ -574,6 +632,11 @@ mod tests {
         );
         assert!(args.windows(2).any(|w| w == ["--no-tun", "true"]));
         assert!(args.windows(2).any(|w| w == ["--p2p-only", "true"]));
+        assert!(args.windows(2).any(|w| w == ["--private-mode", "true"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--console-log-level", "info"])
+        );
         assert!(args.windows(2).any(|w| w == ["--tcp-whitelist", "0"]));
         assert!(args.windows(2).any(|w| w == ["--udp-whitelist", "0"]));
         assert!(
@@ -590,6 +653,19 @@ mod tests {
                 "访客参数不得包含危险标志 {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn peer_offline_log_detector_matches_easytier_events() {
+        assert!(is_easytier_peer_offline_log(
+            "2026-12-17 INFO [abc] peer removed peer_id=12345"
+        ));
+        assert!(is_easytier_peer_offline_log(
+            "2026-12-17 INFO [abc] peer connection removed conn_info=..."
+        ));
+        assert!(!is_easytier_peer_offline_log(
+            "2026-12-17 INFO [abc] new peer added peer_id=12345"
+        ));
     }
 
     #[test]

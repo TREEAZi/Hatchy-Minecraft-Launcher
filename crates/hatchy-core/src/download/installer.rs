@@ -6,9 +6,13 @@ use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use tracing::{debug, info};
 
+use crate::download::atomic::{InstallDirGuard, write_file_atomic};
+use crate::download::checksum::Checksum;
 use crate::download::control::DownloadControl;
+use crate::download::engine::{BatchOptions, BytesDownloadRequest, DownloadEngine, FileDownloadRequest};
 use crate::download::event::DownloadEvent;
-use crate::download::scheduler::{DownloadScheduler, DownloadSummary, DownloadTask};
+use crate::download::mirror::SourceStrategy;
+use crate::download::scheduler::DownloadSummary;
 use crate::download::source::DownloadSource;
 use crate::error::{CoreError, Result};
 use crate::meta::{
@@ -74,9 +78,9 @@ pub async fn install_version_controlled(
         .unwrap_or(version_id);
 
     let version_dir = mc_dir.join("versions").join(target_dir_name);
-    let version_dir_existed = version_dir.exists();
+    let mut dir_guard = InstallDirGuard::begin(version_dir.clone());
     let version_json_path = version_dir.join(format!("{target_dir_name}.json"));
-    let mut created_parent_dirs: Vec<PathBuf> = Vec::new();
+    let engine = DownloadEngine::with_client(client.clone());
 
     let run_res: Result<InstallReport> = async {
         if !version_json_path.exists() {
@@ -91,10 +95,17 @@ pub async fn install_version_controlled(
             if target_dir_name == version_id {
                 fetch_and_save_version_meta(client, source, mc_dir, summary).await?;
             } else {
-                // 自定义名称的原版实例：拉取原版 JSON 后把 `id` 写为目标目录名、保留基础版本号供扫描识别
-                let url = source.rewrite_url(&summary.url);
-                let resp = client.get(&url).send().await?.error_for_status()?;
-                let mut val: serde_json::Value = resp.json().await?;
+                // 自定义名称的原版实例：经由统一引擎拉取（含镜像回退与 SHA1 校验）并原子写盘
+                let mut req = BytesDownloadRequest::new(
+                    format!("meta/{version_id}.json"),
+                    SourceStrategy::from_download_source(source, &summary.url),
+                    16 * 1024 * 1024,
+                );
+                if let Some(sha1) = summary.sha1.as_deref().filter(|s| !s.trim().is_empty()) {
+                    req = req.with_checksums(vec![Checksum::Sha1(sha1.to_string())]);
+                }
+                let raw_bytes = engine.download_bytes(&req, control.as_ref()).await?;
+                let mut val: serde_json::Value = serde_json::from_slice(&raw_bytes)?;
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert(
                         "id".to_string(),
@@ -105,19 +116,20 @@ pub async fn install_version_controlled(
                         serde_json::Value::String(version_id.to_string()),
                     );
                 }
-                tokio::fs::create_dir_all(&version_dir).await?;
-                tokio::fs::write(&version_json_path, serde_json::to_string_pretty(&val)?).await?;
+                let pretty = serde_json::to_string_pretty(&val)?;
+                write_file_atomic(&version_json_path, pretty.as_bytes()).await?;
             }
         }
 
-        created_parent_dirs =
+        let created_parent_dirs =
             ensure_parent_json_recursive(client, source, mc_dir, target_dir_name, control.as_ref())
                 .await?;
+        dir_guard.track_created_dirs(created_parent_dirs);
 
         let meta = load_resolved_version_meta(mc_dir, target_dir_name)?;
         let rule_ctx = RuleContext::current_host();
 
-        let mut tasks: Vec<DownloadTask> = Vec::new();
+        let mut requests: Vec<FileDownloadRequest> = Vec::new();
         let mut seen_dests: HashSet<PathBuf> = HashSet::new();
         let mut native_jars_to_extract: Vec<(PathBuf, Vec<String>)> = Vec::new();
 
@@ -129,14 +141,16 @@ pub async fn install_version_controlled(
                 .join(jar_id)
                 .join(format!("{jar_id}.jar"));
             if seen_dests.insert(client_dest.clone()) {
-                tasks.push(DownloadTask {
-                    name: format!("client/{jar_id}.jar"),
-                    url: source.rewrite_url(&client_artifact.url),
-                    fallback_url: Some(client_artifact.url.clone()),
-                    dest: client_dest,
-                    sha1: client_artifact.sha1.clone(),
-                    size: client_artifact.size,
-                });
+                let mut req = FileDownloadRequest::new(
+                    format!("client/{jar_id}.jar"),
+                    SourceStrategy::from_download_source(source, &client_artifact.url),
+                    client_dest,
+                )
+                .with_size(client_artifact.size);
+                if let Some(sha1) = &client_artifact.sha1 {
+                    req = req.with_checksum(Checksum::Sha1(sha1.clone()));
+                }
+                requests.push(req);
             }
         }
 
@@ -150,14 +164,16 @@ pub async fn install_version_controlled(
             if let Some((rel_path, Some(artifact))) = lib.resolve_main_artifact() {
                 let dest = libraries_dir.join(&rel_path);
                 if seen_dests.insert(dest.clone()) {
-                    tasks.push(DownloadTask {
-                        name: format!("lib/{}", lib.name),
-                        url: source.rewrite_url(&artifact.url),
-                        fallback_url: Some(artifact.url),
+                    let mut req = FileDownloadRequest::new(
+                        format!("lib/{}", lib.name),
+                        SourceStrategy::from_download_source(source, &artifact.url),
                         dest,
-                        sha1: artifact.sha1,
-                        size: artifact.size,
-                    });
+                    )
+                    .with_size(artifact.size);
+                    if let Some(sha1) = artifact.sha1 {
+                        req = req.with_checksum(Checksum::Sha1(sha1));
+                    }
+                    requests.push(req);
                 }
             }
 
@@ -171,14 +187,16 @@ pub async fn install_version_controlled(
                 native_jars_to_extract.push((dest.clone(), excludes));
 
                 if seen_dests.insert(dest.clone()) {
-                    tasks.push(DownloadTask {
-                        name: format!("native/{}", lib.name),
-                        url: source.rewrite_url(&native_artifact.url),
-                        fallback_url: Some(native_artifact.url),
+                    let mut req = FileDownloadRequest::new(
+                        format!("native/{}", lib.name),
+                        SourceStrategy::from_download_source(source, &native_artifact.url),
                         dest,
-                        sha1: native_artifact.sha1,
-                        size: native_artifact.size,
-                    });
+                    )
+                    .with_size(native_artifact.size);
+                    if let Some(sha1) = native_artifact.sha1 {
+                        req = req.with_checksum(Checksum::Sha1(sha1));
+                    }
+                    requests.push(req);
                 }
             }
         }
@@ -200,14 +218,14 @@ pub async fn install_version_controlled(
                 let dest = objects_dir.join(prefix).join(&obj.hash);
                 if seen_dests.insert(dest.clone()) {
                     let official_url = format!("{OFFICIAL_ASSET_BASE_URL}/{prefix}/{}", obj.hash);
-                    tasks.push(DownloadTask {
-                        name: format!("asset/{logical_name}"),
-                        url: source.rewrite_url(&official_url),
-                        fallback_url: Some(official_url),
+                    let req = FileDownloadRequest::new(
+                        format!("asset/{logical_name}"),
+                        SourceStrategy::from_download_source(source, &official_url),
                         dest,
-                        sha1: Some(obj.hash.clone()),
-                        size: Some(obj.size),
-                    });
+                    )
+                    .with_size(Some(obj.size))
+                    .with_checksum(Checksum::Sha1(obj.hash.clone()));
+                    requests.push(req);
                 }
             }
         }
@@ -215,14 +233,24 @@ pub async fn install_version_controlled(
         info!(
             version = target_dir_name,
             source = source.name(),
-            task_count = tasks.len(),
+            task_count = requests.len(),
             concurrency,
             "开始校验并并发补全游戏资源"
         );
 
-        let scheduler =
-            DownloadScheduler::new(client.clone(), concurrency).with_control(control.clone());
-        let download_summary = scheduler.run(tasks, event_tx).await?;
+        let batch_report = engine
+            .download_batch(
+                requests,
+                BatchOptions::new(concurrency),
+                control.clone(),
+                event_tx,
+            )
+            .await?;
+        let download_summary = DownloadSummary {
+            downloaded_files: batch_report.downloaded_files,
+            skipped_files: batch_report.skipped_files,
+            total_bytes: batch_report.total_bytes,
+        };
 
         if let Some(ctrl) = &control {
             ctrl.checkpoint().await?;
@@ -239,17 +267,15 @@ pub async fn install_version_controlled(
     }
     .await;
 
-    if matches!(run_res, Err(CoreError::Cancelled)) {
-        // 取消新建安装时，彻底清理本次新建的版本文件夹与顺带创建的半成品父版本目录
-        if !version_dir_existed && version_dir.exists() {
-            info!(dir = %version_dir.display(), "下载已取消，清理新建的版本文件夹");
-            let _ = tokio::fs::remove_dir_all(&version_dir).await;
-        }
-        for parent_dir in created_parent_dirs {
-            if parent_dir.exists() {
-                info!(dir = %parent_dir.display(), "下载已取消，清理本次新建的父版本临时目录");
-                let _ = tokio::fs::remove_dir_all(&parent_dir).await;
-            }
+    match &run_res {
+        Ok(_) => dir_guard.commit(),
+        Err(err) => {
+            let reason = if matches!(err, CoreError::Cancelled) {
+                "用户取消下载"
+            } else {
+                "版本下载或安装失败"
+            };
+            dir_guard.rollback_if_uncommitted(reason).await;
         }
     }
 
@@ -445,5 +471,116 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn download_failure_cleans_newly_created_version_dir_but_preserves_existing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 启动本地 Mock HTTP 服务：清单和版本 JSON 成功返回，但 client.jar 返回 500 模拟下载失败
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let manifest_body = format!(
+            r#"{{"latest":{{"release":"1.21.4","snapshot":"1.21.4"}},"versions":[{{"id":"1.21.4","type":"release","url":"http://{addr}/meta/1.21.4.json","time":"2025-01-01T00:00:00Z","releaseTime":"2025-01-01T00:00:00Z"}}]}}"#
+        );
+        let version_body = format!(
+            r#"{{"id":"1.21.4","type":"release","mainClass":"net.minecraft.client.main.Main","downloads":{{"client":{{"url":"http://{addr}/dl/client.jar","size":128}}}},"libraries":[]}}"#
+        );
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let m_body = manifest_body.clone();
+                let v_body = version_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let resp = if first.contains("version_manifest_v2.json") {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            m_body.len(),
+                            m_body
+                        )
+                    } else if first.contains("/meta/1.21.4.json") {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            v_body.len(),
+                            v_body
+                        )
+                    } else {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail".to_string()
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        struct MockSource(String);
+        impl DownloadSource for MockSource {
+            fn name(&self) -> &'static str {
+                "MockSource"
+            }
+            fn rewrite_url(&self, official_url: &str) -> String {
+                if official_url.contains("version_manifest_v2.json") {
+                    format!("{}/version_manifest_v2.json", self.0)
+                } else {
+                    official_url.to_string()
+                }
+            }
+        }
+
+        let base = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let source = MockSource(format!("http://{addr}"));
+
+        // 1. 新建版本下载 client.jar 失败：已写入的版本 JSON 文件夹必须被自动清理
+        let fresh_dir = base.path().join("versions").join("Fresh-Fail-1.21.4");
+        let res = install_version_controlled(
+            &client,
+            &source,
+            base.path(),
+            "1.21.4",
+            Some("Fresh-Fail-1.21.4"),
+            2,
+            None,
+            None,
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(
+            !fresh_dir.exists(),
+            "新建版本下载失败后必须删除残留的版本文件夹"
+        );
+
+        // 2. 已存在版本补全下载失败：不得误删用户原有文件夹
+        let existing_dir = base.path().join("versions").join("Keep-Existing");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        let existing_json = format!(
+            r#"{{"id":"Keep-Existing","type":"release","mainClass":"net.minecraft.client.main.Main","downloads":{{"client":{{"url":"http://{addr}/dl/client.jar","size":128}}}},"libraries":[]}}"#
+        );
+        std::fs::write(existing_dir.join("Keep-Existing.json"), existing_json).unwrap();
+        let res2 = install_version_controlled(
+            &client,
+            &source,
+            base.path(),
+            "1.21.4",
+            Some("Keep-Existing"),
+            2,
+            None,
+            None,
+        )
+        .await;
+        assert!(res2.is_err());
+        assert!(
+            existing_dir.join("Keep-Existing.json").is_file(),
+            "已有版本补全失败时不得误删原有版本文件夹"
+        );
+
+        server.abort();
     }
 }

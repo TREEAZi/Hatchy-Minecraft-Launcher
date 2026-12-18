@@ -1,0 +1,126 @@
+name: Sync Server Properties Schema to R2
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - "assets/server-properties-schema.json"
+  workflow_dispatch:
+
+env:
+  R2_BUCKET: hatchy-releases
+  CDN_PUBLIC_BASE_URL: https://dl.cdn.hatchy.top
+  R2_PUBLIC_BASE_URL: https://dl.hatchy.top
+  SCHEMA_FILE: assets/server-properties-schema.json
+  R2_OBJECT_KEY: server-properties-schema.json
+  META_FILE: dist/server-properties-schema.meta.json
+  R2_META_OBJECT_KEY: server-properties-schema.meta.json
+
+jobs:
+  validate-and-upload:
+    name: Validate & Upload Schema to Cloudflare R2
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate server-properties-schema.json & generate meta.json
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+
+          path = "assets/server-properties-schema.json"
+          with open(path, "rb") as f:
+              raw_bytes = f.read()
+          data = json.loads(raw_bytes.decode("utf-8"))
+
+          assert isinstance(data.get("schema_version"), int) and data["schema_version"] >= 1, "schema_version 必须为正整数"
+          categories = data.get("categories")
+          assert isinstance(categories, list) and len(categories) > 0, "categories 不能为空"
+          cat_ids = set()
+          for cat in categories:
+              cid = cat.get("id", "").strip()
+              assert cid and cid not in cat_ids, f"重复或空的 category id: {cid}"
+              assert cat.get("label", "").strip(), f"category 缺少 label: {cid}"
+              cat_ids.add(cid)
+
+          props = data.get("properties")
+          assert isinstance(props, list) and len(props) > 0, "properties 不能为空"
+          keys = set()
+          for p in props:
+              key = p.get("key", "").strip()
+              assert key and key not in keys, f"重复或空的 key: {key}"
+              keys.add(key)
+              assert p.get("label", "").strip(), f"{key} 缺少 label"
+              assert p.get("category") in cat_ids, f"{key} 引用了不存在的 category: {p.get('category')}"
+              ptype = p.get("type")
+              default = p.get("default")
+              assert isinstance(default, str), f"{key} 的 default 必须为字符串"
+              if ptype == "bool":
+                  assert default in ("true", "false"), f"{key} 布尔默认值非法: {default}"
+              elif ptype == "int":
+                  lo, hi = p["min"], p["max"]
+                  assert isinstance(lo, int) and isinstance(hi, int) and lo <= hi, f"{key} 范围非法"
+                  val = int(default)
+                  assert lo <= val <= hi, f"{key} 默认值 {val} 不在 [{lo}, {hi}]"
+              elif ptype == "enum":
+                  opts = p.get("options", [])
+                  assert isinstance(opts, list) and len(opts) > 0, f"{key} 缺少枚举选项"
+                  opt_vals = [o["value"] for o in opts]
+                  if not p.get("allow_custom", False):
+                      assert default in opt_vals, f"{key} 默认值 {default} 不在枚举选项中"
+              elif ptype == "string":
+                  assert "\n" not in default and "\r" not in default, f"{key} 默认值不能包含换行"
+              else:
+                  raise AssertionError(f"{key} 未知类型: {ptype}")
+
+          meta = {
+              "schema_version": data["schema_version"],
+              "mc_version_range": data.get("mc_version_range", ""),
+              "updated_at": data.get("updated_at", ""),
+              "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+              "size": len(raw_bytes),
+          }
+          os.makedirs("dist", exist_ok=True)
+          with open("dist/server-properties-schema.meta.json", "w", encoding="utf-8", newline="\n") as f:
+              json.dump(meta, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+
+          print(f"Schema 校验通过：{len(categories)} 个分组，{len(props)} 个配置项")
+          print("已生成版本清单:", json.dumps(meta, ensure_ascii=False))
+          PY
+
+      - name: Upload schema & meta.json to Cloudflare R2
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_EC2_METADATA_DISABLED: "true"
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          if [ -z "$R2_ACCOUNT_ID" ] || [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
+            echo "R2 Secrets 未完整配置，跳过上传至 Cloudflare R2。"
+            exit 0
+          fi
+
+          ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          # 先上传 Schema 本体，再上传 .meta.json 版本清单，避免客户端先读到新清单却拉到旧本体
+          aws s3 cp "${SCHEMA_FILE}" "s3://${R2_BUCKET}/${R2_OBJECT_KEY}" \
+            --endpoint-url "${ENDPOINT}" \
+            --content-type "application/json; charset=utf-8" \
+            --cache-control "public, max-age=604800"
+
+          aws s3 cp "${META_FILE}" "s3://${R2_BUCKET}/${R2_META_OBJECT_KEY}" \
+            --endpoint-url "${ENDPOINT}" \
+            --content-type "application/json; charset=utf-8" \
+            --cache-control "no-cache, max-age=60"
+
+          echo "已成功同步至 Cloudflare R2："
+          echo "  Meta CDN: ${CDN_PUBLIC_BASE_URL}/${R2_META_OBJECT_KEY}"
+          echo "  Meta R2 : ${R2_PUBLIC_BASE_URL}/${R2_META_OBJECT_KEY}"
+          echo "  JSON CDN: ${CDN_PUBLIC_BASE_URL}/${R2_OBJECT_KEY}"
+          echo "  JSON R2 : ${R2_PUBLIC_BASE_URL}/${R2_OBJECT_KEY}"

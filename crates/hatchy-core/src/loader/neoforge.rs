@@ -17,10 +17,10 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::download::control::DownloadControl;
-use crate::download::event::DownloadEvent;
-use crate::download::scheduler::{DownloadScheduler, DownloadTask};
-use crate::download::source::DownloadSource;
+use crate::download::{
+    BatchOptions, BytesDownloadRequest, Checksum, DownloadControl, DownloadEngine, DownloadEvent,
+    DownloadSource, FileDownloadRequest, MirrorSource, SourceStrategy, write_file_atomic,
+};
 use crate::error::{CoreError, Result};
 use crate::java::{discover_java_installations, required_java_major, select_best_java};
 use crate::loader::{LoaderKind, LoaderVersionOption};
@@ -42,35 +42,59 @@ struct NeoForgeMavenVersions {
     versions: Vec<String>,
 }
 
-/// 查询指定 MC 版本可用的 NeoForge 版本列表（优先 BMCLAPI，失败回退官方 Maven API）。
+/// 查询指定 MC 版本可用的 NeoForge 版本列表（默认优先 BMCLAPI，失败回退官方 Maven API）。
 pub async fn list_neoforge_versions(
     client: &reqwest::Client,
     mc_version: &str,
 ) -> Result<Vec<LoaderVersionOption>> {
-    let bmcl_url = format!("https://bmclapi2.bangbang93.com/neoforge/list/{mc_version}");
-    if let Ok(resp) = client.get(&bmcl_url).send().await
-        && resp.status().is_success()
-        && let Ok(items) = resp.json::<Vec<BmclNeoForgeItem>>().await
-    {
-        let mut versions: Vec<LoaderVersionOption> = items
-            .into_iter()
-            .map(|i| {
-                let stable = !i.version.contains("beta") && !i.version.contains("alpha");
-                LoaderVersionOption {
-                    version: i.version,
-                    stable,
-                }
-            })
-            .collect();
-        versions.reverse();
-        return Ok(versions);
+    list_neoforge_versions_with_mirror(client, mc_version, MirrorSource::Bmclapi).await
+}
+
+/// 按指定 `MirrorSource` 查询 NeoForge 可用版本列表（`Official` 直连官方，不请求 BMCLAPI）。
+pub async fn list_neoforge_versions_with_mirror(
+    client: &reqwest::Client,
+    mc_version: &str,
+    mirror: MirrorSource,
+) -> Result<Vec<LoaderVersionOption>> {
+    let engine = DownloadEngine::with_client(client.clone());
+    if mirror == MirrorSource::Bmclapi {
+        let bmcl_url = format!("https://bmclapi2.bangbang93.com/neoforge/list/{mc_version}");
+        let bmcl_req = BytesDownloadRequest::new(
+            format!("neoforge/list/{mc_version}"),
+            SourceStrategy::Direct {
+                url: bmcl_url,
+                max_retries: 0,
+            },
+            4 * 1024 * 1024,
+        );
+        if let Ok(bytes) = engine.download_bytes(&bmcl_req, None).await
+            && let Ok(items) = serde_json::from_slice::<Vec<BmclNeoForgeItem>>(&bytes)
+        {
+            let mut versions: Vec<LoaderVersionOption> = items
+                .into_iter()
+                .map(|i| {
+                    let stable = !i.version.contains("beta") && !i.version.contains("alpha");
+                    LoaderVersionOption {
+                        version: i.version,
+                        stable,
+                    }
+                })
+                .collect();
+            versions.reverse();
+            return Ok(versions);
+        }
     }
 
-    // 兜底：从官方 NeoForged Maven API 按前缀筛选（如 `1.21.4` 对应 `21.4.`，`26.3` 对应 `26.3.`）
+    // 官方 NeoForged Maven API 按前缀筛选（如 `1.21.4` 对应 `21.4.`，`26.3` 对应 `26.3.`）
     let official_url =
         "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge";
-    let resp = client.get(official_url).send().await?.error_for_status()?;
-    let parsed: NeoForgeMavenVersions = resp.json().await?;
+    let req = BytesDownloadRequest::new(
+        "neoforge/official-versions",
+        SourceStrategy::direct(official_url),
+        8 * 1024 * 1024,
+    );
+    let bytes = engine.download_bytes(&req, None).await?;
+    let parsed: NeoForgeMavenVersions = serde_json::from_slice(&bytes)?;
     let prefix = neoforge_prefix_for_mc(mc_version);
 
     let mut matched: Vec<LoaderVersionOption> = parsed
@@ -86,26 +110,82 @@ pub async fn list_neoforge_versions(
     Ok(matched)
 }
 
-/// 查询指定 MC 版本可用的 Forge 版本列表（基于 BMCLAPI Forge 元数据接口）。
+/// 查询指定 MC 版本可用的 Forge 版本列表（默认优先 BMCLAPI，失败回退官方 Forge Maven XML）。
 pub async fn list_forge_versions(
     client: &reqwest::Client,
     mc_version: &str,
 ) -> Result<Vec<LoaderVersionOption>> {
-    let url = format!("https://bmclapi2.bangbang93.com/forge/minecraft/{mc_version}");
-    debug!(mc_version, url = %url, "正在查询 Forge 可用版本");
+    list_forge_versions_with_mirror(client, mc_version, MirrorSource::Bmclapi).await
+}
 
-    let resp = client.get(&url).send().await?.error_for_status()?;
-    let items: Vec<BmclForgeItem> = resp.json().await?;
+/// 按指定 `MirrorSource` 查询 Forge 可用版本列表（`Official` 直连官方 Forge Maven XML）。
+pub async fn list_forge_versions_with_mirror(
+    client: &reqwest::Client,
+    mc_version: &str,
+    mirror: MirrorSource,
+) -> Result<Vec<LoaderVersionOption>> {
+    let engine = DownloadEngine::with_client(client.clone());
+    if mirror == MirrorSource::Bmclapi {
+        let url = format!("https://bmclapi2.bangbang93.com/forge/minecraft/{mc_version}");
+        debug!(mc_version, url = %url, "正在查询 Forge 可用版本（BMCLAPI）");
+        let bmcl_req = BytesDownloadRequest::new(
+            format!("forge/list/{mc_version}"),
+            SourceStrategy::Direct {
+                url,
+                max_retries: 0,
+            },
+            4 * 1024 * 1024,
+        );
+        if let Ok(bytes) = engine.download_bytes(&bmcl_req, None).await
+            && let Ok(items) = serde_json::from_slice::<Vec<BmclForgeItem>>(&bytes)
+        {
+            let mut versions: Vec<LoaderVersionOption> = items
+                .into_iter()
+                .map(|i| LoaderVersionOption {
+                    version: i.version,
+                    stable: true,
+                })
+                .collect();
+            versions.reverse();
+            return Ok(versions);
+        }
+    }
 
-    let mut versions: Vec<LoaderVersionOption> = items
-        .into_iter()
-        .map(|i| LoaderVersionOption {
-            version: i.version,
-            stable: true,
-        })
-        .collect();
-    versions.reverse();
-    Ok(versions)
+    // 官方 Forge Maven 元数据 XML 兜底
+    let xml_req = BytesDownloadRequest::new(
+        "forge/maven-metadata.xml",
+        SourceStrategy::direct(
+            "https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml",
+        ),
+        16 * 1024 * 1024,
+    );
+    let xml_bytes = engine.download_bytes(&xml_req, None).await?;
+    let xml = String::from_utf8_lossy(&xml_bytes);
+    let prefix = format!("{mc_version}-");
+    let mut list: Vec<LoaderVersionOption> = Vec::new();
+    let mut rest = xml.as_ref();
+    while let Some(start) = rest.find("<version>") {
+        rest = &rest[start + "<version>".len()..];
+        let Some(end) = rest.find("</version>") else {
+            break;
+        };
+        let raw = rest[..end].trim();
+        rest = &rest[end + "</version>".len()..];
+        if let Some(forge_ver) = raw.strip_prefix(&prefix) {
+            let clean = forge_ver
+                .strip_suffix(&format!("-{mc_version}"))
+                .unwrap_or(forge_ver)
+                .trim();
+            if !clean.is_empty() && !list.iter().any(|item| item.version == clean) {
+                list.push(LoaderVersionOption {
+                    version: clean.to_string(),
+                    stable: true,
+                });
+            }
+        }
+    }
+    list.reverse();
+    Ok(list)
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,22 +256,19 @@ pub async fn install_neoforge_or_forge(
         }
     };
 
-    // 1. 下载 Installer JAR 至临时目录
+    // 1. 经统一引擎下载 Installer JAR 至临时目录
     let cache_dir = mc_dir.join(".hatchy-installer-cache");
     tokio::fs::create_dir_all(&cache_dir).await?;
     let installer_path = cache_dir.join(&installer_name);
 
-    let installer_task = DownloadTask {
-        name: installer_name.clone(),
-        url: source.rewrite_url(&official_url),
-        fallback_url: Some(official_url),
-        dest: installer_path.clone(),
-        sha1: None,
-        size: None,
-    };
-    DownloadScheduler::new(client.clone(), 1)
-        .with_control(control.clone())
-        .run(vec![installer_task], None)
+    let engine = DownloadEngine::with_client(client.clone());
+    let installer_req = FileDownloadRequest::new(
+        installer_name.clone(),
+        SourceStrategy::from_download_source(source, &official_url),
+        installer_path.clone(),
+    );
+    engine
+        .download_file(&installer_req, control.as_ref(), None)
         .await?;
 
     // 2. 解压 install_profile.json、version.json、内嵌 data 与 maven/ 目录
@@ -286,35 +363,41 @@ pub async fn install_neoforge_or_forge(
     }
 
     let version_dir = mc_dir.join("versions").join(instance_name);
-    tokio::fs::create_dir_all(&version_dir).await?;
-    tokio::fs::write(
-        version_dir.join(format!("{instance_name}.json")),
-        serde_json::to_string_pretty(&version_json_val)?,
+    let pretty_json = serde_json::to_string_pretty(&version_json_val)?;
+    write_file_atomic(
+        &version_dir.join(format!("{instance_name}.json")),
+        pretty_json.as_bytes(),
     )
     .await?;
 
-    // 4. 下载 install_profile.json 中的处理器依赖库
-    let mut proc_lib_tasks = Vec::new();
+    // 4. 经统一引擎并发下载 install_profile.json 中的处理器依赖库
+    let mut proc_lib_reqs = Vec::new();
     let lib_root = mc_dir.join("libraries");
     for lib in &profile.libraries {
         if let Some((rel, Some(artifact))) = lib.resolve_main_artifact() {
             if artifact.url.trim().is_empty() {
                 continue;
             }
-            proc_lib_tasks.push(DownloadTask {
-                name: format!("installer-lib/{}", lib.name),
-                url: source.rewrite_url(&artifact.url),
-                fallback_url: Some(artifact.url),
-                dest: lib_root.join(rel),
-                sha1: artifact.sha1,
-                size: artifact.size,
-            });
+            let mut req = FileDownloadRequest::new(
+                format!("installer-lib/{}", lib.name),
+                SourceStrategy::from_download_source(source, &artifact.url),
+                lib_root.join(rel),
+            )
+            .with_size(artifact.size);
+            if let Some(sha1) = artifact.sha1 {
+                req = req.with_checksum(Checksum::Sha1(sha1));
+            }
+            proc_lib_reqs.push(req);
         }
     }
-    if !proc_lib_tasks.is_empty() {
-        DownloadScheduler::new(client.clone(), concurrency)
-            .with_control(control.clone())
-            .run(proc_lib_tasks, None)
+    if !proc_lib_reqs.is_empty() {
+        engine
+            .download_batch(
+                proc_lib_reqs,
+                BatchOptions::new(concurrency),
+                control.clone(),
+                event_tx.clone(),
+            )
             .await?;
     }
 

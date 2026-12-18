@@ -9,6 +9,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+use crate::download::atomic::InstallDirGuard;
 use crate::download::control::DownloadControl;
 use crate::download::event::DownloadEvent;
 use crate::download::installer::{InstallReport, install_version_controlled};
@@ -112,18 +113,38 @@ pub fn sanitize_instance_dir_name(raw: &str) -> String {
     }
 }
 
-/// 查询指定 Minecraft 版本对应的可用加载器版本列表。
+/// 查询指定 Minecraft 版本对应的可用加载器版本列表（默认优先 BMCLAPI 并自动回退官方源）。
 pub async fn list_loader_versions(
     client: &reqwest::Client,
     mc_version: &str,
     loader_kind: LoaderKind,
 ) -> Result<Vec<LoaderVersionOption>> {
+    list_loader_versions_with_mirror(
+        client,
+        mc_version,
+        loader_kind,
+        crate::download::MirrorSource::Bmclapi,
+    )
+    .await
+}
+
+/// 按全局 `MirrorSource` 查询指定 Minecraft 版本对应的可用加载器版本列表。
+pub async fn list_loader_versions_with_mirror(
+    client: &reqwest::Client,
+    mc_version: &str,
+    loader_kind: LoaderKind,
+    mirror: crate::download::MirrorSource,
+) -> Result<Vec<LoaderVersionOption>> {
     match loader_kind {
         LoaderKind::Vanilla => Ok(Vec::new()),
         LoaderKind::Fabric => fabric::list_fabric_versions(client, mc_version).await,
         LoaderKind::Quilt => quilt::list_quilt_versions(client, mc_version).await,
-        LoaderKind::NeoForge => neoforge::list_neoforge_versions(client, mc_version).await,
-        LoaderKind::Forge => neoforge::list_forge_versions(client, mc_version).await,
+        LoaderKind::NeoForge => {
+            neoforge::list_neoforge_versions_with_mirror(client, mc_version, mirror).await
+        }
+        LoaderKind::Forge => {
+            neoforge::list_forge_versions_with_mirror(client, mc_version, mirror).await
+        }
     }
 }
 
@@ -143,7 +164,7 @@ pub async fn install_instance_with_loader(
 ) -> Result<InstallReport> {
     let safe_name = sanitize_instance_dir_name(instance_name);
     let version_dir = mc_dir.join("versions").join(&safe_name);
-    let existed_before = version_dir.exists();
+    let mut dir_guard = InstallDirGuard::begin(version_dir.clone());
     let installer_cache_dir = mc_dir.join(".hatchy-installer-cache");
 
     let res: Result<InstallReport> = async {
@@ -256,12 +277,16 @@ pub async fn install_instance_with_loader(
         let _ = tokio::fs::remove_dir_all(&installer_cache_dir).await;
     }
 
-    if matches!(res, Err(CoreError::Cancelled)) && !existed_before && version_dir.exists() {
-        tracing::info!(
-            dir = %version_dir.display(),
-            "安装已取消，已清理本次新建的加载器版本文件夹"
-        );
-        let _ = tokio::fs::remove_dir_all(&version_dir).await;
+    match &res {
+        Ok(_) => dir_guard.commit(),
+        Err(err) => {
+            let reason = if matches!(err, CoreError::Cancelled) {
+                "用户取消安装"
+            } else {
+                "加载器安装或下载失败"
+            };
+            dir_guard.rollback_if_uncommitted(reason).await;
+        }
     }
 
     res

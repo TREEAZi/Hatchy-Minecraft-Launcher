@@ -1,15 +1,17 @@
 use super::*;
 use crate::{
-    download::{DownloadControl, DownloadSource, MirrorSource, build_http_client},
+    download::{
+        BytesDownloadRequest, Checksum, DownloadControl, DownloadEngine, DownloadSource,
+        FileDownloadRequest, MirrorSource, SourceStrategy, TransferProgress, build_http_client,
+    },
+    error::CoreError,
     meta::{VersionMeta, fetch_version_manifest},
 };
 use serde::Deserialize;
 use serde_json::Value;
-use sha1::{Digest, Sha1};
-use sha2::Sha256;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
 
 const USER_AGENT: &str = concat!(
@@ -129,35 +131,22 @@ struct NeoForgeMavenVersions {
     versions: Vec<String>,
 }
 
-/// 按全局下载源配置发起 JSON GET 请求：
+/// 按全局下载源配置经统一引擎发起 JSON GET 请求：
 /// - `MirrorSource::Official`：直连官方地址；
-/// - `MirrorSource::Bmclapi`：优先请求镜像地址，失败时自动回退官方地址。
+/// - `MirrorSource::Bmclapi`：优先请求镜像地址，失败时自动回退官方地址并重试。
 async fn fetch_json_with_mirror<T: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     official_url: &str,
     mirror: MirrorSource,
 ) -> Result<T> {
-    let primary = mirror.rewrite_url(official_url);
-    if mirror == MirrorSource::Bmclapi && primary != official_url {
-        if let Ok(resp) = client
-            .get(&primary)
-            .header("User-Agent", USER_AGENT)
-            .send()
-            .await
-            && resp.status().is_success()
-            && let Ok(parsed) = resp.json::<T>().await
-        {
-            return Ok(parsed);
-        }
-    }
-    let parsed = client
-        .get(official_url)
-        .header("User-Agent", USER_AGENT)
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<T>()
-        .await?;
+    let engine = DownloadEngine::with_client(client.clone());
+    let req = BytesDownloadRequest::new(
+        "server-meta-json",
+        SourceStrategy::from_download_source(&mirror, official_url),
+        16 * 1024 * 1024,
+    );
+    let bytes = engine.download_bytes(&req, None).await?;
+    let parsed: T = serde_json::from_slice(&bytes)?;
     Ok(parsed)
 }
 
@@ -509,11 +498,11 @@ async fn fetch_latest_quilt_installer_version(client: &reqwest::Client) -> Resul
     anyhow::bail!("无法解析最新 Quilt Installer 版本号")
 }
 
-/// 下载单个文件至目标路径：
+/// 经统一核心下载引擎下载单个服务端核心/安装器至目标路径：
 /// - 优先主 URL，若配置了 `fallback_url`（仅镜像模式）则在失败时自动回退官方源；
 /// - 实时汇报下载字节数、总大小、瞬时速率与映射后的阶段总进度百分比；
-/// - 支持运行时暂停/继续（暂停恢复若遇远端断流自动尝试 Range 断点续传或无感重下）与毫秒级取消；
-/// - 完成后执行可选 SHA1 / SHA256 校验。
+/// - 支持运行时暂停/继续（暂停速率清零，恢复自动 Range 断点续传）与毫秒级取消；
+/// - 完成后执行可选 SHA1 / SHA256 多算法流式校验与原子落盘。
 #[allow(clippy::too_many_arguments)]
 async fn download_with_progress(
     client: &reqwest::Client,
@@ -530,212 +519,74 @@ async fn download_with_progress(
 ) -> Result<()> {
     check_control(control).await?;
 
-    let mut urls: Vec<&str> = vec![primary_url];
-    if let Some(fb) = fallback_url
-        && fb != primary_url
-    {
-        urls.push(fb);
+    let mut checksums = Vec::new();
+    if let Some(s) = sha1.map(str::trim).filter(|s| !s.is_empty()) {
+        checksums.push(Checksum::Sha1(s.to_string()));
+    }
+    if let Some(s) = sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        checksums.push(Checksum::Sha256(s.to_string()));
     }
 
-    let mut last_err: Option<anyhow::Error> = None;
+    let req = FileDownloadRequest::new(
+        stage_label.to_string(),
+        SourceStrategy::with_optional_fallback(
+            primary_url.to_string(),
+            fallback_url.map(str::to_string),
+            3,
+        ),
+        dest.to_path_buf(),
+    )
+    .with_checksums(checksums)
+    .with_skip_if_valid(false);
 
-    for url in urls {
-        check_control(control).await?;
-        let attempt = download_single_url(
-            client,
-            url,
-            dest,
-            sha1,
-            sha256,
-            stage_label,
-            pct_start,
-            pct_end,
-            control,
-            progress_tx,
-        )
-        .await;
-        match attempt {
-            Ok(()) => return Ok(()),
-            Err(e) if e.downcast_ref::<ServerInstallCancelled>().is_some() => return Err(e),
-            Err(e) => {
-                last_err = Some(e);
-            }
-        }
-    }
-
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("下载失败")))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn download_single_url(
-    client: &reqwest::Client,
-    url: &str,
-    dest: &Path,
-    sha1: Option<&str>,
-    sha256: Option<&str>,
-    stage_label: &str,
-    pct_start: u8,
-    pct_end: u8,
-    control: &Option<DownloadControl>,
-    progress_tx: &Option<UnboundedSender<ServerInstallProgress>>,
-) -> Result<()> {
-    let mut downloaded: u64 = 0;
-    let mut total_bytes: Option<u64> = None;
-    let mut file = tokio::fs::File::create(dest).await?;
-    let mut h1 = Sha1::new();
-    let mut h256 = Sha256::new();
-    let mut reconnect_budget: u8 = 3;
-
+    let engine = DownloadEngine::with_client(client.clone());
+    let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<TransferProgress>();
     let pct_span = pct_end.saturating_sub(pct_start) as f64;
-    let mut last_emit = Instant::now() - Duration::from_secs(1);
-    let mut window_start = Instant::now();
-    let mut window_bytes: u64 = 0;
+    let stage_owned = stage_label.to_string();
 
-    'transfer: loop {
-        check_control(control).await?;
+    let dl_fut = async {
+        let res = engine
+            .download_file(&req, control.as_ref(), Some(&ptx))
+            .await;
+        drop(ptx);
+        res
+    };
 
-        let mut req = client.get(url).header("User-Agent", USER_AGENT);
-        let requesting_range = downloaded > 0;
-        if requesting_range {
-            req = req.header(reqwest::header::RANGE, format!("bytes={downloaded}-"));
-        }
-
-        let resp = run_cancellable(control, async {
-            let r = req.send().await?;
-            Ok(r.error_for_status()?)
-        })
-        .await?;
-
-        // 若尝试 Range 断点续传但服务端未返回 206 Partial Content，则重置文件与校验器从头写入
-        if requesting_range && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-            file = tokio::fs::File::create(dest).await?;
-            downloaded = 0;
-            h1 = Sha1::new();
-            h256 = Sha256::new();
-            total_bytes = resp.content_length();
-        } else if total_bytes.is_none() {
-            total_bytes = resp
-                .content_length()
-                .map(|len| len.saturating_add(downloaded));
-        }
-
-        let mut response = resp;
-        emit_progress(
-            progress_tx,
-            ServerInstallProgress {
-                stage: stage_label.to_string(),
-                percent: compute_stage_percent(pct_start, pct_span, downloaded, total_bytes),
-                downloaded_bytes: downloaded,
-                total_bytes,
-                speed_bps: 0,
-                can_pause: true,
-            },
-        );
-
-        loop {
-            if let Some(ctrl) = control {
-                if ctrl.is_cancelled() {
-                    return Err(anyhow::Error::new(ServerInstallCancelled));
-                }
-                if ctrl.is_paused() {
-                    // 暂停时将速度归零并刷新 UI，避免界面残留过期速率
-                    emit_progress(
-                        progress_tx,
-                        ServerInstallProgress {
-                            stage: stage_label.to_string(),
-                            percent: compute_stage_percent(
-                                pct_start,
-                                pct_span,
-                                downloaded,
-                                total_bytes,
-                            ),
-                            downloaded_bytes: downloaded,
-                            total_bytes,
-                            speed_bps: 0,
-                            can_pause: true,
-                        },
-                    );
-                    check_control(control).await?;
-                    window_start = Instant::now();
-                    window_bytes = 0;
-                }
-            }
-
-            let chunk_res = run_cancellable(control, async { Ok(response.chunk().await) }).await?;
-            match chunk_res {
-                Ok(Some(bytes)) => {
-                    file.write_all(&bytes).await?;
-                    h1.update(&bytes);
-                    h256.update(&bytes);
-                    let n = bytes.len() as u64;
-                    downloaded = downloaded.saturating_add(n);
-                    window_bytes = window_bytes.saturating_add(n);
-
-                    let now = Instant::now();
-                    if now.duration_since(last_emit) >= Duration::from_millis(120) {
-                        let elapsed = now.duration_since(window_start).as_secs_f64();
-                        let speed = if elapsed > 0.05 {
-                            (window_bytes as f64 / elapsed) as u64
-                        } else {
-                            0
-                        };
-                        if elapsed >= 0.8 {
-                            window_start = now;
-                            window_bytes = 0;
-                        }
-                        last_emit = now;
-                        emit_progress(
-                            progress_tx,
-                            ServerInstallProgress {
-                                stage: stage_label.to_string(),
-                                percent: compute_stage_percent(
-                                    pct_start,
-                                    pct_span,
-                                    downloaded,
-                                    total_bytes,
-                                ),
-                                downloaded_bytes: downloaded,
-                                total_bytes,
-                                speed_bps: speed,
-                                can_pause: true,
-                            },
-                        );
-                    }
-                }
-                Ok(None) => break 'transfer,
-                Err(err) => {
-                    // 若因长时间暂停导致远端关闭连接，允许用 Range 断点续传重连
-                    if reconnect_budget > 0 && downloaded > 0 {
-                        reconnect_budget -= 1;
-                        continue 'transfer;
-                    }
-                    return Err(err.into());
-                }
+    let progress_fut = async {
+        while let Some(p) = prx.recv().await {
+            if p.verifying {
+                emit_progress(
+                    progress_tx,
+                    ServerInstallProgress {
+                        stage: format!("{stage_owned}（正在校验完整性）"),
+                        percent: pct_end,
+                        downloaded_bytes: p.downloaded,
+                        total_bytes: p.total.or(Some(p.downloaded)),
+                        speed_bps: 0,
+                        can_pause: false,
+                    },
+                );
+            } else {
+                emit_progress(
+                    progress_tx,
+                    ServerInstallProgress {
+                        stage: stage_owned.clone(),
+                        percent: compute_stage_percent(pct_start, pct_span, p.downloaded, p.total),
+                        downloaded_bytes: p.downloaded,
+                        total_bytes: p.total,
+                        speed_bps: p.speed_bps,
+                        can_pause: true,
+                    },
+                );
             }
         }
-    }
+    };
 
-    file.flush().await?;
-    drop(file);
-
-    emit_progress(
-        progress_tx,
-        ServerInstallProgress {
-            stage: format!("{stage_label}（正在校验完整性）"),
-            percent: pct_end,
-            downloaded_bytes: downloaded,
-            total_bytes: total_bytes.or(Some(downloaded)),
-            speed_bps: 0,
-            can_pause: false,
-        },
-    );
-
-    ensure!(
-        sha1.is_none_or(|s| format!("{:x}", h1.finalize()).eq_ignore_ascii_case(s))
-            && sha256.is_none_or(|s| format!("{:x}", h256.finalize()).eq_ignore_ascii_case(s)),
-        "核心下载校验失败"
-    );
-    Ok(())
+    let (dl_res, ()) = tokio::join!(dl_fut, progress_fut);
+    dl_res.map(|_| ()).map_err(|err| match err {
+        CoreError::Cancelled => anyhow::Error::new(ServerInstallCancelled),
+        other => anyhow::Error::new(other),
+    })
 }
 
 fn compute_stage_percent(

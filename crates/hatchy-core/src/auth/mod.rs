@@ -30,7 +30,8 @@ pub use skin_3d::{
 pub use yggdrasil::{
     StoredYggdrasilSecret, YggdrasilAuthSession, YggdrasilProfile, YggdrasilServerMeta,
     authenticate_yggdrasil, build_authlib_jvm_args, ensure_authlib_injector_jar,
-    normalize_yggdrasil_url, resolve_yggdrasil_api_root, validate_or_refresh_yggdrasil,
+    ensure_authlib_injector_jar_with_mirror, normalize_yggdrasil_url, resolve_yggdrasil_api_root,
+    validate_or_refresh_yggdrasil,
 };
 
 /// 账号类型。

@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
@@ -15,7 +16,8 @@ use gpui_kit::{Context, EventEmitter, Task};
 use hatchy_core::download::MirrorSource;
 use hatchy_core::multiplayer::{HostRoomParams, validate_extra_ports};
 use hatchy_core::server::{
-    self, Core, CoreVersionOption, Instance, ServerInstallProgress, Settings, properties,
+    self, Core, CoreVersionOption, Instance, ServerInstallProgress, Settings,
+    properties::{self, ServerPropertiesCatalog},
 };
 
 use crate::runtime::{CoreBridge, CoreCommand, format_speed};
@@ -147,6 +149,8 @@ pub struct ServerManager {
     pub last_logged_server: Option<PathBuf>,
     /// 最近一次复制的房间码及时间戳（2 秒内显示「已复制 ✓」）
     pub copied_code: Option<(String, Instant)>,
+    /// 当前生效的 `server.properties` 动态元数据 Schema（内嵌 + 远程热更新 + 用户覆盖）
+    pub properties_catalog: Arc<ServerPropertiesCatalog>,
     /// 房间码复制提示恢复定时器任务（由 Manager 持有，绝不放入页面）
     _copied_timer_task: Option<Task<()>>,
 }
@@ -175,8 +179,19 @@ impl ServerManager {
             console_log_epoch: 0,
             last_logged_server: None,
             copied_code: None,
+            properties_catalog: Arc::new(properties::embedded_catalog().clone()),
             _copied_timer_task: None,
         }
+    }
+
+    /// 更新当前生效的 `server.properties` 动态 Schema 目录。
+    pub fn on_properties_schema_loaded(
+        &mut self,
+        catalog: Arc<ServerPropertiesCatalog>,
+        cx: &mut Context<Self>,
+    ) {
+        self.properties_catalog = catalog;
+        cx.notify();
     }
 
     pub fn busy(&self) -> bool {

@@ -93,7 +93,9 @@ async fn supervise(
         _ = commands.recv() => return Ok("启动已取消".into()),
     };
     let raw = properties::read(&instance.path)?;
-    let port = properties::values(&raw)[0]
+    let port = properties::value(&raw, "server-port")
+        .unwrap_or_else(|| "25565".to_string())
+        .trim()
         .parse::<u16>()
         .context("server-port 无效")?;
     let mut child = hatchy_core::supervised::command(&java)?
@@ -138,7 +140,9 @@ async fn supervise(
                     }
                     Ok(Control::Unshare) if opening.is_some() => {cancel_open=true;}
                     Ok(Control::Unshare) => {
-                        if let Some(session) = room.take() { session.shutdown().await; }
+                        if let Some(session) = room.take() {
+                            session.shutdown_with_reason("房主已关闭服务器联机房间").await;
+                        }
                         let _ = send(Event::Room(None)).await;
                     }
                     Ok(Control::Share(_)) => (),
@@ -151,7 +155,11 @@ async fn supervise(
                         stopping = true;
                         let _ = send(Event::Stopping).await;
                         let _ = tokio::time::timeout(Duration::from_secs(1),input.write_all(b"stop\n")).await;
-                        if let Some(session) = room.take() {closing=Some(tokio::spawn(session.shutdown()));}
+                        if let Some(session) = room.take() {
+                            closing = Some(tokio::spawn(async move {
+                                session.shutdown_with_reason("房主服务器已停止，房间已关闭").await;
+                            }));
+                        }
                     }
                 }
             }
@@ -194,7 +202,9 @@ async fn supervise(
         }
     };
     if let Some(session) = room {
-        session.shutdown().await;
+        session
+            .shutdown_with_reason("房主服务器已退出，房间已关闭")
+            .await;
     }
     if let Some(task) = opening
         && let Ok(Ok(session)) = task.await

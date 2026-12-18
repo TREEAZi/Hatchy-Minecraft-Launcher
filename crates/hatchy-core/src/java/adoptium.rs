@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use tokio::io::AsyncWriteExt;
 use tracing::{debug, info};
 
-use crate::download::DownloadControl;
+use crate::download::{
+    BytesDownloadRequest, Checksum, DownloadControl, DownloadEngine, FileDownloadRequest,
+    SourceStrategy, TransferPolicy, TransferProgress,
+};
 use crate::error::{CoreError, Result};
 use crate::java::{JavaInstallation, probe_java_executable};
 
@@ -208,6 +210,8 @@ struct AdoptiumPackage {
     link: String,
     #[serde(default)]
     size: u64,
+    #[serde(default)]
+    checksum: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -384,6 +388,17 @@ struct ResolvedTemurinPackage {
     download_url: String,
     display_version: String,
     expected_size: u64,
+    expected_sha256: Option<String>,
+}
+
+/// 解析 `.sha256.txt` 首段 64 位十六进制 SHA-256 摘要。
+fn parse_sha256_txt(text: &str) -> Option<String> {
+    let token = text.split_whitespace().next()?.trim();
+    if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 async fn resolve_from_mirror(
@@ -394,6 +409,7 @@ async fn resolve_from_mirror(
     arch: &str,
     control: Option<&DownloadControl>,
 ) -> Result<Option<ResolvedTemurinPackage>> {
+    let engine = DownloadEngine::with_client(client.clone());
     for image_type in ["jre", "jdk"] {
         let Some(dir_url) = mirror.build_mirror_dir_url(major_version, image_type, arch, os) else {
             return Ok(None);
@@ -405,24 +421,50 @@ async fn resolve_from_mirror(
             url = %dir_url,
             "尝试从国内镜像目录解析 Adoptium 压缩包"
         );
-        let html_opt: Option<String> = run_cancellable(control, async {
-            let resp = client
-                .get(&dir_url)
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await?;
-            if !resp.status().is_success() {
-                return Ok(None);
-            }
-            let text = resp.text().await?;
-            Ok(Some(text))
-        })
-        .await?;
+        let dir_req = BytesDownloadRequest::new(
+            format!("adoptium-mirror/{major_version}/{image_type}"),
+            SourceStrategy::Direct {
+                url: dir_url.clone(),
+                max_retries: 0,
+            },
+            4 * 1024 * 1024,
+        )
+        .with_policy(
+            TransferPolicy::default()
+                .without_resume()
+                .with_timeouts(Duration::from_secs(10), Duration::from_secs(10)),
+        );
+        let html_opt = match engine.download_bytes(&dir_req, control).await {
+            Ok(bytes) => String::from_utf8(bytes).ok(),
+            Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+            Err(_) => None,
+        };
 
         if let Some(html) = html_opt
             && let Some(file_name) = pick_latest_zip_from_mirror_index(&html, image_type)
         {
             let download_url = format!("{dir_url}{file_name}");
+            // 镜像目录通常附带同名 `.sha256.txt`，快速获取用于完整性校验（缺失时不阻断）
+            let sha_url = format!("{download_url}.sha256.txt");
+            let sha_req = BytesDownloadRequest::new(
+                format!("adoptium-mirror/{file_name}.sha256.txt"),
+                SourceStrategy::Direct {
+                    url: sha_url,
+                    max_retries: 0,
+                },
+                16 * 1024,
+            )
+            .with_policy(
+                TransferPolicy::default()
+                    .without_resume()
+                    .with_timeouts(Duration::from_secs(6), Duration::from_secs(6)),
+            );
+            let expected_sha256 = match engine.download_bytes(&sha_req, control).await {
+                Ok(b) => String::from_utf8(b).ok().and_then(|s| parse_sha256_txt(&s)),
+                Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+                Err(_) => None,
+            };
+
             let display_version = format!(
                 "{major_version} ({}, {})",
                 image_type.to_ascii_uppercase(),
@@ -433,6 +475,7 @@ async fn resolve_from_mirror(
                 download_url,
                 display_version,
                 expected_size: 0,
+                expected_sha256,
             }));
         }
     }
@@ -480,6 +523,11 @@ async fn resolve_from_official(
         download_url: chosen.binary.package.link,
         display_version: chosen.version.semver,
         expected_size: chosen.binary.package.size,
+        expected_sha256: chosen
+            .binary
+            .package
+            .checksum
+            .and_then(|s| parse_sha256_txt(&s)),
     })
 }
 
@@ -586,47 +634,44 @@ pub async fn download_temurin_jre_with_options(
     tokio::fs::create_dir_all(runtimes_dir).await?;
     let archive_path = runtimes_dir.join(&resolved.package_name);
     let target_dir = runtimes_dir.join(format!("temurin-{major_version}"));
-    let part_path = archive_path.with_extension("zip.part");
 
     on_progress(
         &format!("正在下载 Temurin {} ...", resolved.display_version),
         12,
     );
 
-    let mut dl_resp = run_cancellable(control.as_ref(), async {
-        let resp = client
-            .get(&resolved.download_url)
-            .send()
-            .await?
-            .error_for_status()?;
-        Ok(resp)
-    })
-    .await?;
+    let engine = DownloadEngine::with_client(client.clone());
+    let mut dl_req = FileDownloadRequest::new(
+        format!("java/{}", resolved.package_name),
+        SourceStrategy::direct(resolved.download_url.clone()),
+        archive_path.clone(),
+    )
+    .with_size((resolved.expected_size > 0).then_some(resolved.expected_size))
+    .with_skip_if_valid(resolved.expected_sha256.is_some());
+    if let Some(sha256) = &resolved.expected_sha256 {
+        dl_req = dl_req.with_checksum(Checksum::Sha256(sha256.clone()));
+    }
 
-    let total_bytes = dl_resp.content_length().unwrap_or(resolved.expected_size);
-    let mut downloaded: u64 = 0;
-
-    let mut file = tokio::fs::File::create(&part_path).await?;
-    let download_res: Result<()> = async {
-        loop {
-            let chunk_opt = run_cancellable(control.as_ref(), async {
-                let c = dl_resp.chunk().await?;
-                Ok(c)
-            })
-            .await?;
-            let Some(chunk) = chunk_opt else {
-                break;
-            };
-            file.write_all(&chunk).await?;
-            downloaded = downloaded.saturating_add(chunk.len() as u64);
-            if total_bytes > 0 {
-                let ratio = downloaded.saturating_mul(73) / total_bytes;
+    let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel::<TransferProgress>();
+    let dl_fut = async {
+        let res = engine
+            .download_file(&dl_req, control.as_ref(), Some(&ptx))
+            .await;
+        drop(ptx);
+        res
+    };
+    let display_ver = resolved.display_version.clone();
+    let progress_fut = async {
+        while let Some(p) = prx.recv().await {
+            if p.verifying {
+                on_progress(&format!("正在校验 Temurin {display_ver} 完整性..."), 85);
+            } else if let Some(total_bytes) = p.total.filter(|&t| t > 0) {
+                let ratio = p.downloaded.saturating_mul(73) / total_bytes;
                 let pct = 12 + ratio.min(73) as u8;
                 on_progress(
                     &format!(
-                        "正在下载 Temurin {} ({:.1} / {:.1} MB)",
-                        resolved.display_version,
-                        downloaded as f64 / (1024.0 * 1024.0),
+                        "正在下载 Temurin {display_ver} ({:.1} / {:.1} MB)",
+                        p.downloaded as f64 / (1024.0 * 1024.0),
                         total_bytes as f64 / (1024.0 * 1024.0)
                     ),
                     pct,
@@ -634,36 +679,24 @@ pub async fn download_temurin_jre_with_options(
             } else {
                 on_progress(
                     &format!(
-                        "正在下载 Temurin {} ({:.1} MB)",
-                        resolved.display_version,
-                        downloaded as f64 / (1024.0 * 1024.0)
+                        "正在下载 Temurin {display_ver} ({:.1} MB)",
+                        p.downloaded as f64 / (1024.0 * 1024.0)
                     ),
                     40,
                 );
             }
         }
-        file.flush().await?;
-        Ok(())
-    }
-    .await;
+    };
 
-    drop(file);
-    if let Err(err) = download_res {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(err);
-    }
+    let (dl_res, ()) = tokio::join!(dl_fut, progress_fut);
+    dl_res?;
 
     if let Some(ctrl) = control.as_ref()
         && ctrl.is_cancelled()
     {
-        let _ = tokio::fs::remove_file(&part_path).await;
+        let _ = tokio::fs::remove_file(&archive_path).await;
         return Err(CoreError::Cancelled);
     }
-
-    if archive_path.exists() {
-        let _ = tokio::fs::remove_file(&archive_path).await;
-    }
-    tokio::fs::rename(&part_path, &archive_path).await?;
 
     on_progress(
         &format!("正在解压 Temurin {} ...", resolved.display_version),

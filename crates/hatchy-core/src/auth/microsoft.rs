@@ -16,8 +16,7 @@ use std::time::Duration;
 use image::imageops::FilterType;
 use image::{ImageFormat, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
-use sha1::{Digest, Sha1};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -384,37 +383,13 @@ pub fn texture_url_cache_key(raw_url: &str) -> String {
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
         .unwrap_or(trimmed);
-    let digest = Sha1::digest(canonical.as_bytes());
-    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+    let hex = crate::download::compute_bytes_sha1(canonical.as_bytes());
+    hex.chars().take(16).collect()
 }
 
-/// 原子写入磁盘文件（写入带随机后缀的 `.tmp` 临时文件后再 `rename`，避免中断留下半截损坏缓存）。
+/// 原子写入磁盘文件（委托至统一核心下载模块的原子落盘实现，含 Windows 重命名冲突短退避重试）。
 pub async fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let mut rand_buf = [0u8; 4];
-    let _ = getrandom::fill(&mut rand_buf);
-    let suffix: String = rand_buf.iter().map(|b| format!("{b:02x}")).collect();
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("cache");
-    let tmp = path.with_file_name(format!("{file_name}.{suffix}.tmp"));
-    tokio::fs::write(&tmp, bytes).await?;
-    if let Err(err) = tokio::fs::rename(&tmp, path).await {
-        // Windows 下目标文件偶发瞬时占用时先尝试删除旧目标再 rename
-        let _ = tokio::fs::remove_file(path).await;
-        if let Err(err2) = tokio::fs::rename(&tmp, path).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(CoreError::Io(if err2.kind() == std::io::ErrorKind::NotFound {
-                err
-            } else {
-                err2
-            }));
-        }
-    }
-    Ok(())
+    crate::download::write_file_atomic(path, bytes).await
 }
 
 /// 1. 绑定本地回环监听并生成 PKCE + state 参数，准备微软正版浏览器登录会话。
@@ -1382,51 +1357,56 @@ pub fn is_valid_png_bytes(bytes: &[u8]) -> bool {
     bytes[tail_start..].windows(4).any(|w| w == b"IEND")
 }
 
-/// 下载 Mojang 官方纹理（皮肤或披风 PNG 字节，优先 HTTPS + 轻量退避重试，失败回退原始 HTTP 并记录诊断日志）。
+/// 下载 Mojang 官方纹理（经统一核心引擎下载皮肤或披风 PNG 字节，优先 HTTPS + 退避重试，失败回退原始 HTTP 并校验 PNG 完整性）。
 pub async fn download_mojang_texture_bytes(
     client: &reqwest::Client,
     raw_url: &str,
 ) -> Option<Vec<u8>> {
+    const MAX_TEXTURE_BYTES: usize = 8 * 1024 * 1024;
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let mut urls: Vec<(String, usize)> = Vec::new();
-    if let Some(rest) = trimmed.strip_prefix("http://") {
-        urls.push((format!("https://{rest}"), 1));
-        urls.push((trimmed.to_string(), 1));
+
+    let engine = crate::download::DownloadEngine::with_client(client.clone());
+    let urls: Vec<(String, u32)> = if let Some(rest) = trimmed.strip_prefix("http://") {
+        vec![(format!("https://{rest}"), 1), (trimmed.to_string(), 1)]
     } else {
-        urls.push((trimmed.to_string(), 2));
-    }
+        vec![(trimmed.to_string(), 2)]
+    };
 
     let mut last_err = String::new();
     for (u, retries) in urls {
-        match send_with_transient_retry("下载 Mojang 纹理", retries, || {
-            client.get(&u).timeout(Duration::from_secs(8))
-        })
-        .await
-        {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(bytes) => {
-                    let vec = bytes.to_vec();
-                    if is_valid_png_bytes(&vec) {
-                        return Some(vec);
-                    }
-                    last_err = format!("响应体非有效 PNG（{} 字节）", vec.len());
-                    warn!(url = %u, error = %last_err, "下载 Mojang 纹理校验失败");
-                }
-                Err(err) => {
-                    last_err = err.to_string();
-                    warn!(url = %u, error = %err, "读取 Mojang 纹理响应体失败");
-                }
+        let req = crate::download::BytesDownloadRequest::new(
+            "mojang-texture",
+            crate::download::SourceStrategy::Direct {
+                url: u.clone(),
+                max_retries: retries,
             },
-            Ok(resp) => {
-                last_err = format!("HTTP {}", resp.status());
-                warn!(url = %u, status = %resp.status(), "下载 Mojang 纹理返回非成功状态");
+            MAX_TEXTURE_BYTES,
+        )
+        .with_policy(
+            crate::download::TransferPolicy::default()
+                .without_resume()
+                .with_timeouts(Duration::from_secs(8), Duration::from_secs(8))
+                .with_fail_fast_statuses(vec![
+                    reqwest::StatusCode::BAD_REQUEST,
+                    reqwest::StatusCode::FORBIDDEN,
+                    reqwest::StatusCode::NOT_FOUND,
+                ]),
+        );
+
+        match engine.download_bytes(&req, None).await {
+            Ok(vec) => {
+                if is_valid_png_bytes(&vec) {
+                    return Some(vec);
+                }
+                last_err = format!("响应体非有效 PNG（{} 字节）", vec.len());
+                warn!(url = %u, error = %last_err, "下载 Mojang 纹理校验失败");
             }
             Err(err) => {
                 last_err = err.to_string();
-                warn!(url = %u, error = %err, "下载 Mojang 纹理网络失败");
+                warn!(url = %u, error = %err, "下载 Mojang 纹理失败");
             }
         }
     }
@@ -1771,22 +1751,16 @@ async fn save_avatar_png_bytes(
     let clean_uuid = uuid.trim().replace('-', "").to_ascii_lowercase();
 
     // 使用内容 SHA1 前 8 位命名并原子写入，换肤或修复损坏头像后立即刷新 GPUI 纹理缓存
-    let mut hasher = Sha1::new();
-    hasher.update(png_bytes);
-    let digest = hasher.finalize();
-    let hash8: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    let sha1_hex = crate::download::compute_bytes_sha1(png_bytes);
+    let hash8: String = sha1_hex.chars().take(8).collect();
     let filename = format!("{clean_uuid}_{hash8}.png");
     let dest = avatars_dir.join(&filename);
 
-    if !is_valid_png_file(&dest) {
-        let tmp = avatars_dir.join(format!("{clean_uuid}_{hash8}.png.tmp"));
-        tokio::fs::write(&tmp, png_bytes).await?;
-        if let Err(err) = tokio::fs::rename(&tmp, &dest).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            if !is_valid_png_file(&dest) {
-                return Err(CoreError::Io(err));
-            }
-        }
+    if !is_valid_png_file(&dest)
+        && let Err(err) = write_file_atomic(&dest, png_bytes).await
+        && !is_valid_png_file(&dest)
+    {
+        return Err(err);
     }
 
     // 清理同一 UUID 的旧头像缓存文件（兼容历史 `<uuid>.png` 与旧哈希文件）

@@ -6,19 +6,19 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
-use crate::download::control::DownloadControl;
-use crate::download::scheduler::{DownloadScheduler, DownloadTask};
-use crate::download::verify::compute_file_sha1;
+use crate::download::{
+    BatchOptions, Checksum, DownloadControl, DownloadEngine, FileDownloadRequest, SourceStrategy,
+    compute_file_sha1,
+};
 use crate::error::{CoreError, Result};
 use crate::instance::ModFileEntry;
 use crate::loader::LoaderKind;
+use crate::platform::curseforge::CurseForgeFile;
 use crate::platform::mcmod::{McmodDatabase, extract_zh_prefix, format_mod_filename_with_zh};
 use crate::platform::mod_search::{
-    ModSearchPlatform, execute_hedged_request, fetch_json_get, global_mod_search_service,
+    ModSearchPlatform, execute_hedged_request, fetch_json_get, fetch_json_post,
+    global_mod_search_service,
 };
-use crate::platform::rewrite_asset_url_to_mcim;
-
-const MODRINTH_API_BASE: &str = "https://api.modrinth.com/v2";
 
 /// Modrinth 资源项目类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -231,6 +231,27 @@ pub async fn get_version_by_id(
     Ok(ver)
 }
 
+/// 通过统一核心引擎下载单个 Modrinth 文件至指定路径（自动启用 MCIM 国内镜像加速、官方源回退及多算法哈希校验）。
+pub async fn download_modrinth_file_to_path(
+    client: &reqwest::Client,
+    file: &ModrinthFile,
+    dest: &Path,
+    control: Option<&DownloadControl>,
+) -> Result<()> {
+    let req = FileDownloadRequest::new(
+        format!("modrinth/{}", file.filename),
+        SourceStrategy::from_mcim_cdn(&file.url),
+        dest.to_path_buf(),
+    )
+    .with_size((file.size > 0).then_some(file.size))
+    .with_checksums(Checksum::from_hash_map(&file.hashes));
+
+    DownloadEngine::with_client(client.clone())
+        .download_file(&req, control, None)
+        .await?;
+    Ok(())
+}
+
 /// 下载指定的 Modrinth 模组 Release 版本至目标目录，按用户勾选的前置项目集合递归下载对应前置依赖。
 ///
 /// - 当 `selected_dep_project_ids` 为 `None` 或空集合时，仅下载主模组本身；
@@ -278,7 +299,7 @@ pub async fn install_mod_version_with_dependencies(
     let mut visited_projects: HashSet<String> = HashSet::new();
     visited_projects.insert(version.project_id.clone());
 
-    let mut tasks: Vec<DownloadTask> = Vec::new();
+    let mut requests: Vec<FileDownloadRequest> = Vec::new();
     let mut installed_names: Vec<String> = Vec::new();
     let mut queue: VecDeque<(Option<String>, Option<String>)> = VecDeque::new();
     let mut resolved_deps: Vec<ModrinthVersion> = Vec::new();
@@ -291,18 +312,15 @@ pub async fn install_mod_version_with_dependencies(
             .unwrap_or_else(|| format_mod_filename_with_zh(root_zh_name, &file.filename));
         let dest = mods_dir.join(&saved_name);
         installed_names.push(saved_name.clone());
-        let (dl_url, fb_url) = match rewrite_asset_url_to_mcim(&file.url) {
-            Some(mcim) => (mcim, Some(file.url.clone())),
-            None => (file.url.clone(), None),
-        };
-        tasks.push(DownloadTask {
-            name: format!("mod/{saved_name}"),
-            url: dl_url,
-            fallback_url: fb_url,
-            dest,
-            sha1: file.hashes.get("sha1").cloned(),
-            size: (file.size > 0).then_some(file.size),
-        });
+        requests.push(
+            FileDownloadRequest::new(
+                format!("mod/{saved_name}"),
+                SourceStrategy::from_mcim_cdn(&file.url),
+                dest,
+            )
+            .with_size((file.size > 0).then_some(file.size))
+            .with_checksums(Checksum::from_hash_map(&file.hashes)),
+        );
     }
 
     let selected_count = selected_dep_project_ids.map_or(0, HashSet::len);
@@ -389,29 +407,25 @@ pub async fn install_mod_version_with_dependencies(
             let dest = mods_dir.join(&saved_name);
             if !installed_names.contains(&saved_name) {
                 installed_names.push(saved_name.clone());
-                let (dl_url, fb_url) = match rewrite_asset_url_to_mcim(&file.url) {
-                    Some(mcim) => (mcim, Some(file.url.clone())),
-                    None => (file.url.clone(), None),
-                };
-                tasks.push(DownloadTask {
-                    name: format!("mod/{saved_name}"),
-                    url: dl_url,
-                    fallback_url: fb_url,
-                    dest,
-                    sha1: file.hashes.get("sha1").cloned(),
-                    size: (file.size > 0).then_some(file.size),
-                });
+                requests.push(
+                    FileDownloadRequest::new(
+                        format!("mod/{saved_name}"),
+                        SourceStrategy::from_mcim_cdn(&file.url),
+                        dest,
+                    )
+                    .with_size((file.size > 0).then_some(file.size))
+                    .with_checksums(Checksum::from_hash_map(&file.hashes)),
+                );
             }
         }
     }
 
-    if tasks.is_empty() {
+    if requests.is_empty() {
         return Err(CoreError::Loader("所选版本没有可下载的 Mod 文件".into()));
     }
 
-    DownloadScheduler::new(client.clone(), 16)
-        .with_control(control)
-        .run(tasks, None)
+    DownloadEngine::with_client(client.clone())
+        .download_batch(requests, BatchOptions::new(16), control, None)
         .await?;
 
     info!(
@@ -497,7 +511,7 @@ pub async fn install_mod_with_dependencies(
     queue.push_back((Some(project_id.to_string()), None));
 
     let mut visited_projects: HashSet<String> = HashSet::new();
-    let mut tasks: Vec<DownloadTask> = Vec::new();
+    let mut requests: Vec<FileDownloadRequest> = Vec::new();
     let mut installed_names: Vec<String> = Vec::new();
 
     while let Some((pid_opt, vid_opt)) = queue.pop_front() {
@@ -528,14 +542,15 @@ pub async fn install_mod_with_dependencies(
         if let Some(file) = resolved_ver.primary_file() {
             let dest = mods_dir.join(&file.filename);
             installed_names.push(file.filename.clone());
-            tasks.push(DownloadTask {
-                name: format!("mod/{}", file.filename),
-                url: file.url.clone(),
-                fallback_url: None,
-                dest,
-                sha1: file.hashes.get("sha1").cloned(),
-                size: (file.size > 0).then_some(file.size),
-            });
+            requests.push(
+                FileDownloadRequest::new(
+                    format!("mod/{}", file.filename),
+                    SourceStrategy::from_mcim_cdn(&file.url),
+                    dest,
+                )
+                .with_size((file.size > 0).then_some(file.size))
+                .with_checksums(Checksum::from_hash_map(&file.hashes)),
+            );
         }
 
         if include_dependencies {
@@ -552,13 +567,12 @@ pub async fn install_mod_with_dependencies(
         }
     }
 
-    if tasks.is_empty() {
+    if requests.is_empty() {
         return Err(CoreError::Loader("该项目没有可下载的 Mod 文件".into()));
     }
 
-    DownloadScheduler::new(client.clone(), 16)
-        .with_control(control)
-        .run(tasks, None)
+    DownloadEngine::with_client(client.clone())
+        .download_batch(requests, BatchOptions::new(16), control, None)
         .await?;
 
     info!(
@@ -570,21 +584,105 @@ pub async fn install_mod_with_dependencies(
     Ok(installed_names)
 }
 
-/// 本地 Mod 文件通过 SHA1 在 Modrinth 反查到的项目信息与更新状态。
+/// 本地 Mod 识别与更新来源平台。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModUpdateSource {
+    #[default]
+    Modrinth,
+    CurseForge,
+}
+
+impl ModUpdateSource {
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Modrinth => "Modrinth",
+            Self::CurseForge => "CurseForge",
+        }
+    }
+}
+
+/// 本地 Mod 待安装的目标更新包（统一封装 Modrinth 与 CurseForge 双源更新）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ModUpdateTarget {
+    Modrinth(ModrinthVersion),
+    CurseForge {
+        file: CurseForgeFile,
+        mod_slug: String,
+        mod_name: String,
+    },
+}
+
+impl ModUpdateTarget {
+    /// 返回用于界面按钮/Toast 的简洁目标版本号文案。
+    pub fn version_label(&self) -> String {
+        match self {
+            Self::Modrinth(ver) => ver.version_number.clone(),
+            Self::CurseForge { file, .. } => format_curseforge_version_label(file),
+        }
+    }
+
+    /// 返回该更新目标所属平台。
+    pub const fn source(&self) -> ModUpdateSource {
+        match self {
+            Self::Modrinth(_) => ModUpdateSource::Modrinth,
+            Self::CurseForge { .. } => ModUpdateSource::CurseForge,
+        }
+    }
+}
+
+/// 从 CurseForge 发布文件的 `display_name` / `file_name` 提取简洁可读的版本标识。
+pub(crate) fn format_curseforge_version_label(file: &CurseForgeFile) -> String {
+    let raw = if !file.display_name.trim().is_empty() {
+        file.display_name.trim()
+    } else {
+        file.file_name.trim()
+    };
+    let stripped = raw
+        .strip_suffix(".jar")
+        .or_else(|| raw.strip_suffix(".JAR"))
+        .unwrap_or(raw)
+        .trim();
+    if stripped.chars().count() <= 28 {
+        return stripped.to_string();
+    }
+    // 过长时优先截取最后一个 `-` / `+` / 空格 后的版本号片段
+    if let Some(tail) = stripped
+        .rsplit(['-', ' '])
+        .find(|seg| seg.chars().any(|c| c.is_ascii_digit()))
+        && !tail.is_empty()
+        && tail.chars().count() <= 24
+    {
+        return tail.to_string();
+    }
+    let truncated: String = stripped.chars().take(26).collect();
+    format!("{truncated}…")
+}
+
+/// 本地 Mod 文件通过哈希/指纹在 Modrinth 或 CurseForge 反查到的项目信息与更新状态。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalModUpdateInfo {
     /// 本地 Mod 绝对路径
     pub file_path: PathBuf,
-    /// Modrinth 项目 ID
+    /// 识别与更新来源平台（Modrinth / CurseForge）
+    #[serde(default)]
+    pub source: ModUpdateSource,
+    /// 平台项目 ID（Modrinth 为字符串 ID，CurseForge 为数值 ID 字符串）
     pub project_id: String,
-    /// 可读项目名称（如 `Sodium`）
+    /// 平台项目 slug（用于精确查 MC 百科词条）
+    #[serde(default)]
+    pub project_slug: String,
+    /// 可读项目名称（如 `Sodium`、`JEI`）
     pub project_title: String,
-    /// 当前本地安装的版本 ID
+    /// 远程图标 URL（本地 JAR 无内置图标时兜底展示）
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    /// 当前本地安装的版本/文件 ID
     pub current_version_id: String,
-    /// 当前本地安装的版本号
+    /// 当前本地安装的版本号展示文案
     pub current_version_number: String,
-    /// 若存在更新的兼容版本，则为目标新版本详情；否则为 `None`（已是最新）
-    pub latest_version: Option<ModrinthVersion>,
+    /// 若存在更新的兼容版本，则为目标更新包；否则为 `None`（已是最新）
+    pub latest_version: Option<ModUpdateTarget>,
 }
 
 impl LocalModUpdateInfo {
@@ -663,70 +761,164 @@ pub async fn fetch_project_slug_title_map(
         .collect()
 }
 
-/// 批量计算本地 Mod 的 SHA1 哈希，反查 Modrinth 项目信息并检查目标 MC 版本/加载器的最新更新。
-pub async fn check_local_mods_updates(
-    client: &reqwest::Client,
-    mods: &[ModFileEntry],
-    mc_version: &str,
-    loader: LoaderKind,
-) -> Result<HashMap<PathBuf, LocalModUpdateInfo>> {
-    if mods.is_empty() {
-        return Ok(HashMap::new());
+/// 并行批量计算多个本地文件的 SHA1 哈希（在 `spawn_blocking` 中调用，避免阻塞异步运行时）。
+async fn compute_files_sha1_parallel(paths: Vec<PathBuf>) -> Vec<(String, PathBuf)> {
+    if paths.is_empty() {
+        return Vec::new();
     }
-
-    // 1. 在阻塞线程池计算本地文件 SHA1，不阻塞异步调度线程
-    let paths: Vec<PathBuf> = mods.iter().map(|m| m.path.clone()).collect();
-    let computed = tokio::task::spawn_blocking(move || {
-        let mut pairs = Vec::new();
-        for p in paths {
-            if let Ok(sha1) = compute_file_sha1(&p) {
-                pairs.push((sha1.to_ascii_lowercase(), p));
+    tokio::task::spawn_blocking(move || {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let worker_count = paths.len().min(4).max(1);
+        let next_idx = AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let tx = tx.clone();
+                let paths_ref = &paths;
+                let next_idx_ref = &next_idx;
+                scope.spawn(move || {
+                    loop {
+                        let i = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(p) = paths_ref.get(i) else {
+                            break;
+                        };
+                        if let Ok(sha1) = compute_file_sha1(p) {
+                            let _ = tx.send((sha1.to_ascii_lowercase(), p.clone()));
+                        }
+                    }
+                });
             }
-        }
-        pairs
+            drop(tx);
+        });
+        rx.into_iter().collect()
     })
     .await
-    .unwrap_or_default();
+    .unwrap_or_default()
+}
 
-    let mut hash_to_path: HashMap<String, PathBuf> = HashMap::new();
+/// 通过 MCIM 镜像优先 + 自适应阶梯竞速官方源，批量反查 SHA1 对应的 Modrinth 版本（分片每批 60 个）。
+async fn post_version_files_hedged(
+    client: &reqwest::Client,
+    hashes: &[String],
+) -> Result<HashMap<String, ModrinthVersion>> {
+    let svc = global_mod_search_service();
+    let primary_url = svc.endpoints().modrinth_url(true, "version_files");
+    let fallback_url = svc.endpoints().modrinth_url(false, "version_files");
+
+    let mut out = HashMap::new();
+    let mut last_err: Option<CoreError> = None;
+    let mut any_ok = false;
+
+    for chunk in hashes.chunks(60) {
+        let body = serde_json::json!({
+            "hashes": chunk,
+            "algorithm": "sha1",
+        });
+        let delay = svc.effective_hedge_delay(ModSearchPlatform::Modrinth);
+        match execute_hedged_request(
+            fetch_json_post::<_, HashMap<String, ModrinthVersion>>(client, &primary_url, &body, None),
+            Some(|| {
+                fetch_json_post::<_, HashMap<String, ModrinthVersion>>(
+                    client,
+                    &fallback_url,
+                    &body,
+                    None,
+                )
+            }),
+            delay,
+        )
+        .await
+        {
+            Ok((chunk_map, winner)) => {
+                svc.record_hedge_winner(ModSearchPlatform::Modrinth, winner);
+                any_ok = true;
+                out.extend(chunk_map);
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    if any_ok {
+        Ok(out)
+    } else if let Some(err) = last_err {
+        Err(err)
+    } else {
+        Ok(out)
+    }
+}
+
+/// 批量按本地 Mod 文件 SHA1 静默反查 Modrinth 项目元信息（`slug` / `title` / `icon_url`）。
+///
+/// 走 MCIM 镜像优先 + 官方源阶梯竞速，网络异常或部分批次失败时静默返回已成功部分，绝不阻断 UI。
+pub async fn lookup_local_mods_remote_meta(
+    client: &reqwest::Client,
+    paths: &[PathBuf],
+) -> HashMap<PathBuf, ModrinthProjectMeta> {
+    if paths.is_empty() {
+        return HashMap::new();
+    }
+
+    let computed = compute_files_sha1_parallel(paths.to_vec()).await;
+    let mut hash_to_paths: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let mut hashes: Vec<String> = Vec::new();
     for (lower, p) in computed {
-        hash_to_path.insert(lower.clone(), p);
-        hashes.push(lower);
+        let entry = hash_to_paths.entry(lower.clone()).or_default();
+        if entry.is_empty() {
+            hashes.push(lower);
+        }
+        entry.push(p);
     }
     if hashes.is_empty() {
-        return Ok(HashMap::new());
+        return HashMap::new();
     }
 
-    // 2. 批量通过 SHA1 识别本地已安装的 Modrinth 版本
-    let current_resp = client
-        .post(format!("{MODRINTH_API_BASE}/version_files"))
-        .json(&serde_json::json!({
-            "hashes": hashes,
-            "algorithm": "sha1",
-        }))
-        .send()
-        .await?
-        .error_for_status()?;
-    let current_map: HashMap<String, ModrinthVersion> = current_resp.json().await?;
+    let Ok(current_map) = post_version_files_hedged(client, &hashes).await else {
+        return HashMap::new();
+    };
     if current_map.is_empty() {
-        return Ok(HashMap::new());
+        return HashMap::new();
     }
 
-    // 3. 批量拉取已识别项目的可读标题（失败不影响主流程）
     let project_ids: Vec<String> = current_map
         .values()
         .map(|v| v.project_id.clone())
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let project_titles: HashMap<String, String> = fetch_project_meta_map(client, &project_ids)
-        .await
-        .into_iter()
-        .map(|(id, meta)| (id, meta.title))
-        .collect();
+    let project_metas = fetch_project_meta_map(client, &project_ids).await;
 
-    // 4. 批量探测最新兼容版本（按目标 MC 版本与 Loader）
+    let mut result = HashMap::new();
+    for (hash, ver) in current_map {
+        let Some(meta) = project_metas.get(&ver.project_id) else {
+            continue;
+        };
+        if let Some(file_paths) = hash_to_paths.get(&hash) {
+            for p in file_paths {
+                result.insert(p.clone(), meta.clone());
+            }
+        }
+    }
+    result
+}
+
+/// 流式分片查询 Modrinth 本地 Mod 更新（每片 15 个，每完成一小批立即通过 `on_batch` 推送结果与已处理数）。
+pub async fn check_local_mods_updates_streaming<F>(
+    client: &reqwest::Client,
+    mods: &[ModFileEntry],
+    mc_version: &str,
+    loader: LoaderKind,
+    mut on_batch: F,
+) -> Result<HashMap<PathBuf, LocalModUpdateInfo>>
+where
+    F: FnMut(HashMap<PathBuf, LocalModUpdateInfo>, usize),
+{
+    const CHUNK_SIZE: usize = 15;
+    if mods.is_empty() {
+        return Ok(HashMap::new());
+    }
+
     let loaders: Vec<&str> = if loader == LoaderKind::Vanilla {
         Vec::new()
     } else {
@@ -737,56 +929,148 @@ pub async fn check_local_mods_updates(
     } else {
         vec![mc_version.trim()]
     };
-    let recognized_hashes: Vec<String> = current_map.keys().cloned().collect();
-    let latest_map: HashMap<String, ModrinthVersion> = match client
-        .post(format!("{MODRINTH_API_BASE}/version_files/update"))
-        .json(&serde_json::json!({
+    let svc = global_mod_search_service();
+    let upd_primary = svc.endpoints().modrinth_url(true, "version_files/update");
+    let upd_fallback = svc.endpoints().modrinth_url(false, "version_files/update");
+
+    let mut all_results = HashMap::new();
+    let mut any_ok = false;
+    let mut last_err: Option<CoreError> = None;
+
+    for chunk in mods.chunks(CHUNK_SIZE) {
+        let chunk_len = chunk.len();
+        let paths: Vec<PathBuf> = chunk.iter().map(|m| m.path.clone()).collect();
+        let computed = compute_files_sha1_parallel(paths).await;
+
+        let mut hash_to_paths: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut hashes: Vec<String> = Vec::new();
+        for (lower, p) in computed {
+            let entry = hash_to_paths.entry(lower.clone()).or_default();
+            if entry.is_empty() {
+                hashes.push(lower);
+            }
+            entry.push(p);
+        }
+        if hashes.is_empty() {
+            on_batch(HashMap::new(), chunk_len);
+            continue;
+        }
+
+        let current_map = match post_version_files_hedged(client, &hashes).await {
+            Ok(m) => {
+                any_ok = true;
+                m
+            }
+            Err(err) => {
+                last_err = Some(err);
+                on_batch(HashMap::new(), chunk_len);
+                continue;
+            }
+        };
+        if current_map.is_empty() {
+            on_batch(HashMap::new(), chunk_len);
+            continue;
+        }
+
+        let project_ids: Vec<String> = current_map
+            .values()
+            .map(|v| v.project_id.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let recognized_hashes: Vec<String> = current_map.keys().cloned().collect();
+        let update_body = serde_json::json!({
             "hashes": recognized_hashes,
             "algorithm": "sha1",
             "loaders": loaders,
             "game_versions": game_versions,
-        }))
-        .send()
-        .await
-    {
-        Ok(resp) => match resp.error_for_status() {
-            Ok(ok) => ok.json().await.unwrap_or_default(),
-            Err(_) => HashMap::new(),
-        },
-        Err(_) => HashMap::new(),
-    };
-
-    // 5. 组装结果映射（按本地文件路径索引）
-    let mut result = HashMap::new();
-    for (hash, cur_ver) in current_map {
-        let Some(file_path) = hash_to_path.get(&hash).cloned() else {
-            continue;
-        };
-        let project_title = project_titles
-            .get(&cur_ver.project_id)
-            .cloned()
-            .unwrap_or_else(|| cur_ver.name.clone());
-        let latest_version = latest_map.get(&hash).and_then(|cand| {
-            if cand.id != cur_ver.id && cand.primary_file().is_some() {
-                Some(cand.clone())
-            } else {
-                None
-            }
         });
-        result.insert(
-            file_path.clone(),
-            LocalModUpdateInfo {
-                file_path,
-                project_id: cur_ver.project_id,
-                project_title,
-                current_version_id: cur_ver.id,
-                current_version_number: cur_ver.version_number,
-                latest_version,
-            },
+        let delay = svc.effective_hedge_delay(ModSearchPlatform::Modrinth);
+
+        // 并发拉取项目元数据与最新兼容版本，比串行省去一整轮 RTT
+        let (project_metas, latest_res) = tokio::join!(
+            fetch_project_meta_map(client, &project_ids),
+            execute_hedged_request(
+                fetch_json_post::<_, HashMap<String, ModrinthVersion>>(
+                    client,
+                    &upd_primary,
+                    &update_body,
+                    None,
+                ),
+                Some(|| {
+                    fetch_json_post::<_, HashMap<String, ModrinthVersion>>(
+                        client,
+                        &upd_fallback,
+                        &update_body,
+                        None,
+                    )
+                }),
+                delay,
+            )
         );
+
+        let latest_map = match latest_res {
+            Ok((m, winner)) => {
+                svc.record_hedge_winner(ModSearchPlatform::Modrinth, winner);
+                m
+            }
+            Err(_) => HashMap::new(),
+        };
+
+        let mut batch_map = HashMap::new();
+        for (hash, cur_ver) in current_map {
+            let Some(file_paths) = hash_to_paths.get(&hash) else {
+                continue;
+            };
+            let meta = project_metas.get(&cur_ver.project_id);
+            let project_slug = meta.map(|m| m.slug.clone()).unwrap_or_default();
+            let project_title = meta
+                .map(|m| m.title.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| cur_ver.name.clone());
+            let icon_url = meta.and_then(|m| m.icon_url.clone());
+            let latest_version = latest_map.get(&hash).and_then(|cand| {
+                if cand.id != cur_ver.id && cand.primary_file().is_some() {
+                    Some(ModUpdateTarget::Modrinth(cand.clone()))
+                } else {
+                    None
+                }
+            });
+            for file_path in file_paths {
+                let info = LocalModUpdateInfo {
+                    file_path: file_path.clone(),
+                    source: ModUpdateSource::Modrinth,
+                    project_id: cur_ver.project_id.clone(),
+                    project_slug: project_slug.clone(),
+                    project_title: project_title.clone(),
+                    icon_url: icon_url.clone(),
+                    current_version_id: cur_ver.id.clone(),
+                    current_version_number: cur_ver.version_number.clone(),
+                    latest_version: latest_version.clone(),
+                };
+                all_results.insert(file_path.clone(), info.clone());
+                batch_map.insert(file_path.clone(), info);
+            }
+        }
+
+        on_batch(batch_map, chunk_len);
     }
 
-    Ok(result)
+    if any_ok || last_err.is_none() {
+        Ok(all_results)
+    } else {
+        Err(last_err.unwrap())
+    }
+}
+
+/// 批量计算本地 Mod 的 SHA1 哈希，反查 Modrinth 项目信息并检查目标 MC 版本/加载器的最新更新。
+pub async fn check_local_mods_updates(
+    client: &reqwest::Client,
+    mods: &[ModFileEntry],
+    mc_version: &str,
+    loader: LoaderKind,
+) -> Result<HashMap<PathBuf, LocalModUpdateInfo>> {
+    check_local_mods_updates_streaming(client, mods, mc_version, loader, |_, _| {}).await
 }
 
 /// 根据原文件路径（保留 `.disabled` 启用/禁用后缀）计算更新后的目标文件路径。
@@ -843,19 +1127,7 @@ pub async fn apply_local_mod_update(
         keep_existing_zh_prefix,
     );
 
-    DownloadScheduler::new(client.clone(), 4)
-        .run(
-            vec![DownloadTask {
-                name: format!("mod-update/{}", file.filename),
-                url: file.url.clone(),
-                fallback_url: None,
-                dest: dest.clone(),
-                sha1: file.hashes.get("sha1").cloned(),
-                size: (file.size > 0).then_some(file.size),
-            }],
-            None,
-        )
-        .await?;
+    download_modrinth_file_to_path(client, file, &dest, None).await?;
 
     // 下载校验成功后再移除旧文件，避免网络失败破坏原有 Mod
     if old_path != dest && old_path.is_file() {

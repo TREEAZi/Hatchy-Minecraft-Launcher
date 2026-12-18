@@ -6,6 +6,7 @@
 //! 3. `POST /authserver/authenticate` 登录、`POST /authserver/validate` 校验与 `POST /authserver/refresh` 刷新；
 //! 4. 自动从 BMCLAPI / 官方镜像下载并缓存最新版 `authlib-injector.jar`。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,10 @@ use tracing::info;
 
 use crate::auth::microsoft::format_dashed_uuid;
 use crate::auth::{Account, AccountType};
-use crate::download::scheduler::{DownloadScheduler, DownloadTask};
+use crate::download::{
+    BytesDownloadRequest, Checksum, DownloadEngine, FileDownloadRequest, MirrorSource,
+    SourceStrategy,
+};
 use crate::error::{CoreError, Result};
 
 const BMCLAPI_AUTHLIB_LATEST_URL: &str =
@@ -114,6 +118,8 @@ struct AuthlibArtifactMeta {
     download_url: String,
     #[serde(default)]
     version: String,
+    #[serde(default)]
+    checksums: HashMap<String, String>,
 }
 
 /// 规范化用户输入的皮肤站 URL（自动补全 `https://` 并去除末尾多余斜杠）。
@@ -323,10 +329,19 @@ pub async fn validate_or_refresh_yggdrasil(
     ))
 }
 
-/// 确保本地已缓存最新版 `authlib-injector.jar`（优先 BMCLAPI 镜像，失败自动回退官方源）。
+/// 确保本地已缓存最新版 `authlib-injector.jar`（默认优先 BMCLAPI 镜像，失败自动回退官方源）。
 pub async fn ensure_authlib_injector_jar(
     client: &reqwest::Client,
     cache_dir: &Path,
+) -> Result<PathBuf> {
+    ensure_authlib_injector_jar_with_mirror(client, cache_dir, MirrorSource::Bmclapi).await
+}
+
+/// 按全局 `MirrorSource` 策略确保本地已缓存最新版 `authlib-injector.jar`（尊重官方源直连设置，开启 SHA-256 校验与镜像回退）。
+pub async fn ensure_authlib_injector_jar_with_mirror(
+    client: &reqwest::Client,
+    cache_dir: &Path,
+    mirror: MirrorSource,
 ) -> Result<PathBuf> {
     tokio::fs::create_dir_all(cache_dir).await?;
     let jar_path = cache_dir.join("authlib-injector.jar");
@@ -338,25 +353,42 @@ pub async fn ensure_authlib_injector_jar(
         return Ok(jar_path);
     }
 
-    // 优先 BMCLAPI 镜像，失败回退官方源
-    let meta = match fetch_authlib_meta(client, BMCLAPI_AUTHLIB_LATEST_URL).await {
-        Ok(m) => m,
-        Err(_) => fetch_authlib_meta(client, OFFICIAL_AUTHLIB_LATEST_URL).await?,
+    let engine = DownloadEngine::with_client(client.clone());
+    let meta_urls = match mirror {
+        MirrorSource::Bmclapi => vec![
+            BMCLAPI_AUTHLIB_LATEST_URL.to_string(),
+            OFFICIAL_AUTHLIB_LATEST_URL.to_string(),
+        ],
+        MirrorSource::Official => vec![OFFICIAL_AUTHLIB_LATEST_URL.to_string()],
     };
+    let meta_req = BytesDownloadRequest::new(
+        "authlib-injector/latest.json",
+        SourceStrategy::sequential(meta_urls, 1),
+        1024 * 1024,
+    );
+    let meta_bytes = engine.download_bytes(&meta_req, None).await?;
+    let meta: AuthlibArtifactMeta = serde_json::from_slice(&meta_bytes)?;
 
-    DownloadScheduler::new(client.clone(), 1)
-        .run(
-            vec![DownloadTask {
-                name: format!("authlib-injector-{}.jar", meta.version),
-                url: meta.download_url,
-                fallback_url: None,
-                dest: jar_path.clone(),
-                sha1: None,
-                size: None,
-            }],
-            None,
-        )
-        .await?;
+    // 若命中 BMCLAPI 下载地址，自动构造官方源作为失败兜底
+    let fallback_url = meta
+        .download_url
+        .strip_prefix("https://bmclapi2.bangbang93.com/mirrors/authlib-injector")
+        .map(|rest| format!("https://authlib-injector.yushi.moe{rest}"));
+    let mut dl_req = FileDownloadRequest::new(
+        format!("authlib-injector-{}.jar", meta.version),
+        SourceStrategy::with_optional_fallback(meta.download_url, fallback_url, 3),
+        jar_path.clone(),
+    );
+    if let Some(sha256) = meta
+        .checksums
+        .get("sha256")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        dl_req = dl_req.with_checksum(Checksum::Sha256(sha256.to_string()));
+    }
+
+    engine.download_file(&dl_req, None, None).await?;
 
     info!(
         version = %meta.version,
@@ -364,11 +396,6 @@ pub async fn ensure_authlib_injector_jar(
         "authlib-injector.jar 下载缓存完成"
     );
     Ok(jar_path)
-}
-
-async fn fetch_authlib_meta(client: &reqwest::Client, url: &str) -> Result<AuthlibArtifactMeta> {
-    let resp = client.get(url).send().await?.error_for_status()?;
-    Ok(resp.json().await?)
 }
 
 /// 组装 Authlib-Injector 所需的 `-javaagent` 与可选元数据预取 JVM 启动参数。

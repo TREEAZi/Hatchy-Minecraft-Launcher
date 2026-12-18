@@ -1,5 +1,7 @@
 //! Cloudflare Workers 联机信令客户端（零自建服务器控制面）。
 
+use std::time::Duration;
+
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
@@ -80,6 +82,18 @@ pub struct JoinRoomResponse {
 #[derive(Debug, Deserialize)]
 struct ApiErrorBody {
     error: Option<String>,
+    code: Option<String>,
+}
+
+/// 访客向信令服务查询房间存活状态的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomStatusCheck {
+    /// 信令确认房间仍在存活
+    Alive,
+    /// 信令明确返回 `ROOM_NOT_FOUND`（房主已关闭或心跳超时过期）
+    Closed,
+    /// 网络异常、超时或旧版信令未提供 `/status` 路由（无法判定，交由直连心跳决定）
+    Unknown,
 }
 
 /// 联机信令 HTTP 客户端封装。
@@ -176,6 +190,41 @@ impl SignalingClient {
             .map_err(|e| CoreError::Multiplayer(format!("房间心跳续期失败: {e}")))?;
         let _: serde_json::Value = parse_json_response(resp).await?;
         Ok(())
+    }
+
+    /// 访客端查询指定房间是否仍然存活（用于房主关房或失联时的控制面兜底确认）。
+    pub async fn check_room_status(&self, room_code: &str) -> RoomStatusCheck {
+        let clean = normalize_room_code(room_code);
+        if clean.len() != 6 {
+            return RoomStatusCheck::Unknown;
+        }
+        let url = format!("{}/api/mp/rooms/{clean}/status", self.base_url);
+        let resp = match self
+            .http
+            .get(&url)
+            .timeout(Duration::from_secs(4))
+            .header(
+                "X-Hatchy-Client",
+                concat!("hatchy/", env!("CARGO_PKG_VERSION")),
+            )
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => return RoomStatusCheck::Unknown,
+        };
+        let status = resp.status();
+        if status.is_success() {
+            return RoomStatusCheck::Alive;
+        }
+        if status == reqwest::StatusCode::NOT_FOUND
+            && let Ok(text) = resp.text().await
+            && let Ok(body) = serde_json::from_str::<ApiErrorBody>(&text)
+            && body.code.as_deref() == Some("ROOM_NOT_FOUND")
+        {
+            return RoomStatusCheck::Closed;
+        }
+        RoomStatusCheck::Unknown
     }
 
     pub async fn close_room(&self, room_code: &str, host_token: &str) -> Result<()> {

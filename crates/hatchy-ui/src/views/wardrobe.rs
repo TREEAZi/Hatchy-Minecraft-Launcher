@@ -67,6 +67,17 @@ impl WardrobePage {
         }
     }
 
+    fn set_skin_variant(&mut self, variant: SkinModelVariant, cx: &mut Context<Self>) {
+        let repo = self.store.read(cx).state.skin_library_repo();
+        if let Err(err) = self
+            .wardrobe
+            .update(cx, |w, cx| w.set_variant(&repo, variant, cx))
+        {
+            self.store
+                .update(cx, |s, cx| s.show_error_toast("保存手臂模型失败", err, cx));
+        }
+    }
+
     fn preview_saved_skin(&mut self, skin_id: &str, cx: &mut Context<Self>) {
         let res = self
             .wardrobe
@@ -404,7 +415,7 @@ fn render_skin_manage_card(
     window: &mut Window,
     cx: &mut Context<WardrobePage>,
 ) -> AnyElement {
-    let (busy, variant_idx, previewing_local_entry, sync_summary) = {
+    let (busy, variant_idx, previewing_local_entry, has_unsynced, has_cloud_profile, sync_summary) = {
         let wm = page.wardrobe.read(cx);
         let wardrobe = &wm.state;
         let busy = wardrobe.busy || wardrobe.loading;
@@ -416,12 +427,35 @@ fn render_skin_manage_card(
             .previewing_local_skin_id
             .as_deref()
             .and_then(|id| wm.saved_skins.iter().find(|s| s.id == id).cloned());
-        let sync_summary = format!(
-            "当前皮肤：{} · {}",
-            wardrobe.current_skin_label,
-            wardrobe.selected_variant.display_zh()
-        );
-        (busy, variant_idx, previewing_local_entry, sync_summary)
+        let has_cloud_profile = wardrobe.profile.is_some();
+        let has_unsynced = is_ms && wm.has_unsynced_changes();
+        let sync_summary = if has_unsynced {
+            format!(
+                "待同步预览：{} · {}（尚未同步到云端，游戏内未生效）",
+                wardrobe.current_skin_label,
+                wardrobe.selected_variant.display_zh()
+            )
+        } else if is_ms && has_cloud_profile {
+            format!(
+                "已与云端同步：{} · {}",
+                wardrobe.current_skin_label,
+                wardrobe.selected_variant.display_zh()
+            )
+        } else {
+            format!(
+                "当前预览：{} · {}",
+                wardrobe.current_skin_label,
+                wardrobe.selected_variant.display_zh()
+            )
+        };
+        (
+            busy,
+            variant_idx,
+            previewing_local_entry,
+            has_unsynced,
+            has_cloud_profile,
+            sync_summary,
+        )
     };
     let variant_items = [
         (
@@ -443,7 +477,7 @@ fn render_skin_manage_card(
         label,
         width_px,
         on_click: Box::new(cx.listener(move |this, _, _, cx| {
-            this.wardrobe.update(cx, |w, cx| w.set_variant(var, cx));
+            this.set_skin_variant(var, cx);
         })),
     })
     .collect();
@@ -586,9 +620,17 @@ fn render_skin_manage_card(
                 .px(px(11.))
                 .py(px(7.))
                 .rounded(px(9.))
-                .bg(colors.sidebar)
+                .bg(if has_unsynced {
+                    colors.beak.opacity(0.12)
+                } else {
+                    colors.sidebar
+                })
                 .border_1()
-                .border_color(colors.border.opacity(0.7))
+                .border_color(if has_unsynced {
+                    colors.beak.opacity(0.45)
+                } else {
+                    colors.border.opacity(0.7)
+                })
                 .flex()
                 .flex_row()
                 .items_center()
@@ -596,15 +638,59 @@ fn render_skin_manage_card(
                 .gap(px(8.))
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .text_color(colors.muted)
-                        .truncate()
-                        .child(sync_summary),
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .when(has_unsynced, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .bg(colors.beak.opacity(0.2))
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(colors.beak)
+                                    .child("未同步"),
+                            )
+                        })
+                        .when(!has_unsynced && is_ms && has_cloud_profile, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .bg(colors.mint_soft)
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(colors.mint)
+                                    .child("云端生效中"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(11.5))
+                                .text_color(if has_unsynced {
+                                    colors.text
+                                } else {
+                                    colors.muted
+                                })
+                                .truncate()
+                                .child(sync_summary),
+                        ),
                 )
-                .when(is_ms && previewing_local_entry.is_some(), |el| {
+                .when(is_ms && (previewing_local_entry.is_some() || has_unsynced), |el| {
                     el.child(
                         div()
                             .id("wardrobe-restore-cloud-preview")
+                            .flex_shrink_0()
                             .px(px(8.))
                             .py(px(3.))
                             .rounded(px(6.))
@@ -623,6 +709,15 @@ fn render_skin_manage_card(
                     )
                 }),
         )
+        // 正版云端同步提示（自动保护旧云端皮肤）
+        .when(is_ms, |el| {
+            el.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(colors.muted)
+                    .child("提示：点击下方本地皮肤库仅用于 3D 预览，需点击「同步当前皮肤到云端」才会改变游戏内皮肤；覆盖前若本地尚无旧云端皮肤，将自动为你备份一张。"),
+            )
+        })
         // 非正版账号友好说明
         .when(!is_ms, |el| {
             let tip = match acc_kind {
@@ -630,7 +725,7 @@ fn render_skin_manage_card(
                     "当前使用外置皮肤站账号：请点击右上角「前往皮肤站修改 ↗」在皮肤站网页更换云端皮肤与披风；你仍可在下方本地皮肤库自由切换并 3D 查看。"
                 }
                 _ => {
-                    "当前使用离线本地账号，无法直接同步云端皮肤与披风。你仍可在下方本地皮肤库（含 9 款官方默认皮肤）或导入本地 PNG 进行本地应用与 3D 查看。"
+                    "当前使用离线本地账号，无法直接同步云端皮肤与披风。你仍可在下方本地皮肤库（含 9 款官方默认皮肤）或导入本地 PNG 进行本地管理与 3D 预览。"
                 }
             };
             el.child(
@@ -1050,7 +1145,11 @@ fn render_saved_skins_card(
                                     )
                                     .child(
                                         div().text_size(px(10.5)).text_color(colors.muted).child(
-                                            format!("{} · 点击应用", item.variant.display_zh()),
+                                            if is_previewing {
+                                                format!("{} · 正在 3D 预览", item.variant.display_zh())
+                                            } else {
+                                                format!("{} · 点击预览", item.variant.display_zh())
+                                            },
                                         ),
                                     ),
                             ),
@@ -1068,13 +1167,13 @@ fn render_saved_skins_card(
                                         .px(px(7.))
                                         .py(px(2.))
                                         .rounded(px(6.))
-                                        .bg(colors.mint_soft)
+                                        .bg(colors.beak.opacity(0.16))
                                         .border_1()
-                                        .border_color(colors.mint.opacity(0.45))
+                                        .border_color(colors.beak.opacity(0.45))
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.mint)
-                                        .child("已应用"),
+                                        .text_color(colors.beak)
+                                        .child("预览中"),
                                 )
                             })
                             .when(!is_default, |el| {
